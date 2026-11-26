@@ -40,6 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.diff.outputs.code }}
+      containerfiles: ${{ steps.diff.outputs.containerfiles }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -51,6 +52,11 @@ jobs:
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+          if git diff --name-only "origin/${{ github.base_ref }}" HEAD | grep -Eq '^containerfiles/'; then
+            echo "containerfiles=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "containerfiles=false" >> "$GITHUB_OUTPUT"
           fi
 
   e2e:
@@ -69,3 +75,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v10.4.0
       - run: cargo test -p fromager-cli --features e2e
+
+  builder-image:
+    name: builder-image
+    needs: [changes]
+    if: |
+      !cancelled() && (
+        github.event_name == 'workflow_dispatch' ||
+        contains(github.event.pull_request.labels.*.name, 'builder-image') ||
+        needs.changes.outputs.containerfiles == 'true'
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build builder image
+        run: podman build -f containerfiles/builder-rust.Containerfile -t fromager-rust-builder:ci .
+      - name: Smoke-test builder image
+        run: |
+          set -euo pipefail
+          podman run --rm fromager-rust-builder:ci sh -c '
+          set -e
+          python3 --version
+          uv --version
+          rustc --version
+          cargo --version
+          pkg-config --modversion openssl
+          cmake --version | head -1
+          '
