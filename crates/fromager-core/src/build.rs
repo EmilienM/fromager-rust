@@ -485,8 +485,7 @@ fn reusable_wheel(
     version: &Version,
     expected_tag: &str,
 ) -> Result<bool> {
-    let prefix = format!("{}-{version}-", canonical.replace('-', "_"));
-    for path in matching_wheels(index, &prefix)? {
+    for path in matching_wheels(index, canonical, version)? {
         if parse_wheel_filename(&path)?.build_tag.as_deref() == Some(expected_tag) {
             return Ok(true);
         }
@@ -494,10 +493,19 @@ fn reusable_wheel(
     Ok(false)
 }
 
-/// List the wheels in `index` whose name starts with `prefix`.
+/// Whether the wheel at `path` belongs to `canonical` at `version`.
+///
+/// The distribution name in the file name is canonicalized before comparison,
+/// because backends may preserve the project's case (for example `PyYAML`).
+fn wheel_matches(path: &Path, canonical: &str, version: &Version) -> Result<bool> {
+    let parsed = parse_wheel_filename(path)?;
+    Ok(canonicalize(&parsed.dist_name) == canonical && parsed.version == *version)
+}
+
+/// List the wheels in `index` belonging to `canonical` at `version`.
 ///
 /// A missing index yields no wheels, so the first build has nothing to reuse.
-fn matching_wheels(index: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
+fn matching_wheels(index: &Path, canonical: &str, version: &Version) -> Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(index) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -513,7 +521,7 @@ fn matching_wheels(index: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
         let Some(name) = path.file_name().and_then(OsStr::to_str) else {
             continue;
         };
-        if path.is_file() && name.starts_with(prefix) && name.ends_with(".whl") {
+        if path.is_file() && name.ends_with(".whl") && wheel_matches(&path, canonical, version)? {
             wheels.push(path);
         }
     }
@@ -577,33 +585,34 @@ async fn install_requires(
 
 /// Move a tagged wheel into the flat index after checking its name.
 ///
-/// Wheel filenames normalize the distribution name to lowercase with `-`, `.`,
-/// and `_` collapsed to `_`, so the canonical name is compared in that form.
-/// Wheels of the same package and version carrying an older build tag are
-/// removed now that the new build has succeeded.
+/// The distribution name is compared in canonical form, because a backend may
+/// preserve the project's case in the wheel file name. Wheels of the same
+/// package and version carrying an older build tag are removed now that the new
+/// build has succeeded.
 fn publish_wheel(artifact: &Path, canonical: &str, version: &Version, index: &Path) -> Result<()> {
     let file_name = artifact
         .file_name()
         .and_then(OsStr::to_str)
         .with_context(|| format!("built artifact {} has no filename", artifact.display()))?;
-    let underscored = canonical.replace('-', "_");
-    let expected = format!("{underscored}-");
+    let parsed = parse_wheel_filename(artifact)
+        .with_context(|| format!("parsing the built wheel {}", artifact.display()))?;
     ensure!(
-        file_name.starts_with(&expected),
-        "built wheel {file_name} does not start with the canonical package name {expected}"
+        canonicalize(&parsed.dist_name) == canonical,
+        "built wheel {file_name} is for {}, not the canonical package name {canonical}",
+        parsed.dist_name
     );
-    remove_stale_wheels(index, &format!("{underscored}-{version}-"))?;
+    remove_stale_wheels(index, canonical, version)?;
     let destination = index.join(file_name);
     fs::rename(artifact, &destination)
         .with_context(|| format!("moving {} to {}", artifact.display(), destination.display()))
 }
 
-/// Remove every wheel in `index` whose name starts with `prefix`.
+/// Remove every wheel in `index` belonging to `canonical` at `version`.
 ///
-/// The prefix names one package at one version, so it covers wheels built under
-/// any earlier build tag.
-fn remove_stale_wheels(index: &Path, prefix: &str) -> Result<()> {
-    for path in matching_wheels(index, prefix)? {
+/// The match covers any build tag or distribution-name casing, so it removes
+/// the wheels of every earlier build of this package version.
+fn remove_stale_wheels(index: &Path, canonical: &str, version: &Version) -> Result<()> {
+    for path in matching_wheels(index, canonical, version)? {
         fs::remove_file(&path)
             .with_context(|| format!("removing stale wheel {}", path.display()))?;
     }

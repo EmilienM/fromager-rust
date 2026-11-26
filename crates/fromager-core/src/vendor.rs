@@ -24,6 +24,15 @@ const CARGO_CONFIG_FILE: &str = "config.toml";
 /// Checksum manifest written by `cargo vendor` for each crate.
 const CHECKSUM_FILE: &str = ".cargo-checksum.json";
 
+/// Cargo manifests to vendor and the directory cargo treats as their project
+/// root.
+struct ManifestSet {
+    /// Manifest paths passed to `cargo vendor`.
+    manifests: Vec<PathBuf>,
+    /// Directory receiving `vendor/` and `.cargo/config.toml`.
+    rust_root: PathBuf,
+}
+
 /// A Rust build backend that cargo vendoring supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RustBackend {
@@ -85,9 +94,10 @@ fn rust_backend(pyproject: &toml::Table) -> Option<RustBackend> {
 /// Returns false without changing anything when the package is not a Rust
 /// package (no `pyproject.toml`, no maturin or setuptools-rust build backend)
 /// or when no cargo manifest can be found. Otherwise `cargo vendor` copies the
-/// crates into `<source_dir>/vendor`, precompiled archives are shrunk, and
-/// `.cargo/config.toml` is made to build from that directory. Vendoring writes
-/// nothing into the wheel itself.
+/// crates into the Rust project root's `vendor` directory, precompiled archives
+/// are shrunk, and `.cargo/config.toml` is made to build from that directory.
+/// The root is `source_dir`, or `source_dir/rust` for maturin's alternate src
+/// layout. Vendoring writes nothing into the wheel itself.
 pub fn vendor_rust(source_dir: &Path) -> Result<bool> {
     let pyproject_path = source_dir.join("pyproject.toml");
     if !pyproject_path.is_file() {
@@ -101,7 +111,10 @@ pub fn vendor_rust(source_dir: &Path) -> Result<bool> {
     let Some(backend) = rust_backend(&pyproject) else {
         return Ok(false);
     };
-    let manifests = resolve_manifests(source_dir, &pyproject, backend);
+    let ManifestSet {
+        manifests,
+        rust_root,
+    } = resolve_manifests(source_dir, &pyproject, backend);
     if manifests.is_empty() {
         eprintln!(
             "warning: {} uses {}, but no Cargo.toml manifest was found; skipping cargo vendoring",
@@ -112,26 +125,31 @@ pub fn vendor_rust(source_dir: &Path) -> Result<bool> {
     }
 
     verify_cargo()?;
-    let vendor_dir = source_dir.join(VENDOR_DIR);
+    let vendor_dir = rust_root.join(VENDOR_DIR);
     fs::create_dir_all(&vendor_dir)
         .with_context(|| format!("creating {}", vendor_dir.display()))?;
-    cargo_vendor(&manifests, &vendor_dir, source_dir)?;
+    cargo_vendor(&manifests, &vendor_dir, &rust_root)?;
     shrink_vendor_dir(&vendor_dir)?;
-    write_cargo_config(source_dir)?;
+    write_cargo_config(&rust_root)?;
     Ok(true)
 }
 
-/// Resolve the cargo manifests that `cargo vendor` should vendor.
+/// Resolve the cargo manifests that `cargo vendor` should vendor and the root
+/// directory holding them.
 ///
 /// `tool.maturin.manifest-path` wins for maturin; setuptools-rust uses the
 /// `path` of every `tool.setuptools-rust.ext-modules` entry. With neither, the
-/// root `Cargo.toml` is used when present.
+/// root `Cargo.toml` is used when present. Maturin's alternate src layout,
+/// where the crate lives in `rust/Cargo.toml`, is the last resort; the vendor
+/// directory and cargo config then land in `rust/` so cargo finds them relative
+/// to the manifest.
 fn resolve_manifests(
     source_dir: &Path,
     pyproject: &toml::Table,
     backend: RustBackend,
-) -> Vec<PathBuf> {
+) -> ManifestSet {
     let mut manifests = Vec::new();
+    let mut rust_root = source_dir.to_path_buf();
     match backend {
         RustBackend::Maturin => {
             if let Some(path) =
@@ -152,11 +170,18 @@ fn resolve_manifests(
     }
     if manifests.is_empty() {
         let root = source_dir.join("Cargo.toml");
+        let rust_manifest = source_dir.join("rust").join("Cargo.toml");
         if root.is_file() {
             manifests.push(root);
+        } else if backend == RustBackend::Maturin && rust_manifest.is_file() {
+            rust_root = source_dir.join("rust");
+            manifests.push(rust_manifest);
         }
     }
-    manifests
+    ManifestSet {
+        manifests,
+        rust_root,
+    }
 }
 
 /// The value at `tool.<tool>.<key>` of `pyproject`.
@@ -182,9 +207,10 @@ fn verify_cargo() -> Result<()> {
 
 /// Run `cargo vendor` to copy the manifests' crates into `vendor_dir`.
 ///
+/// `rust_root` holds the manifests and receives the vendored sources.
 /// `--locked` is deliberately not passed: a dependency-free package may have no
 /// lockfile yet, and the prepare phase may use the network.
-fn cargo_vendor(manifests: &[PathBuf], vendor_dir: &Path, source_dir: &Path) -> Result<()> {
+fn cargo_vendor(manifests: &[PathBuf], vendor_dir: &Path, rust_root: &Path) -> Result<()> {
     let (first, rest) = manifests
         .split_first()
         .context("no cargo manifest to vendor")?;
@@ -201,11 +227,11 @@ fn cargo_vendor(manifests: &[PathBuf], vendor_dir: &Path, source_dir: &Path) -> 
         .envs(filtered_parent_env());
     let output = command
         .output()
-        .with_context(|| format!("running `cargo vendor` for {}", source_dir.display()))?;
+        .with_context(|| format!("running `cargo vendor` for {}", rust_root.display()))?;
     ensure!(
         output.status.success(),
         "`cargo vendor` for {} failed: {}",
-        source_dir.display(),
+        rust_root.display(),
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(())
@@ -308,13 +334,14 @@ fn checksum_key(crate_dir: &Path, file: &Path) -> String {
         .join("/")
 }
 
-/// Write or merge `.cargo/config.toml` so cargo builds from `vendor`.
+/// Write or merge `<rust_root>/.cargo/config.toml` so cargo builds from
+/// `vendor`.
 ///
 /// Other tables of an existing configuration are preserved. The `[source]`
 /// table is replaced, matching fromager, so `crates-io` always resolves through
 /// `vendored-sources`.
-fn write_cargo_config(source_dir: &Path) -> Result<()> {
-    let cargo_dir = source_dir.join(CARGO_CONFIG_DIR);
+fn write_cargo_config(rust_root: &Path) -> Result<()> {
+    let cargo_dir = rust_root.join(CARGO_CONFIG_DIR);
     let config_path = cargo_dir.join(CARGO_CONFIG_FILE);
     fs::create_dir_all(&cargo_dir).with_context(|| format!("creating {}", cargo_dir.display()))?;
     let mut config = if config_path.is_file() {

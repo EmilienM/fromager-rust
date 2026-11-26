@@ -1,0 +1,7 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "rust-src-layout"
+version = "0.1.0"

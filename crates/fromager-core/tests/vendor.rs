@@ -8,9 +8,9 @@ use std::process::Command;
 use fromager_core::vendor::{detect_rust_backend, shrink_vendor_dir, vendor_rust};
 use tempfile::TempDir;
 
-/// The zero-dependency maturin fixture package.
-fn fixture() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rust-pkg")
+/// The test fixtures directory.
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
 /// Recursively copy `from` into `to`.
@@ -27,11 +27,11 @@ fn copy_dir_all(from: &Path, to: &Path) {
     }
 }
 
-/// Copy the fixture package into a fresh temporary directory.
-fn fixture_copy() -> (TempDir, PathBuf) {
+/// Copy the fixture package named `name` into a fresh temporary directory.
+fn fixture_copy(name: &str) -> (TempDir, PathBuf) {
     let temp = TempDir::new().unwrap();
-    let source = temp.path().join("rust-pkg");
-    copy_dir_all(&fixture(), &source);
+    let source = temp.path().join(name);
+    copy_dir_all(&fixtures().join(name), &source);
     (temp, source)
 }
 
@@ -69,7 +69,7 @@ fn test_detect_rust_backend() {
 #[test]
 fn test_vendor_no_dep_crate() {
     // Arrange
-    let (_temp, source) = fixture_copy();
+    let (_temp, source) = fixture_copy("rust-pkg");
 
     // Act
     let vendored = vendor_rust(&source).unwrap();
@@ -87,6 +87,33 @@ fn test_vendor_no_dep_crate() {
         config["source"]["crates-io"]["replace-with"].as_str(),
         Some("vendored-sources")
     );
+    assert_eq!(
+        config["source"]["vendored-sources"]["directory"].as_str(),
+        Some("vendor")
+    );
+}
+
+#[test]
+fn test_vendor_src_layout_roots_under_rust() {
+    // Arrange: maturin's alternate src layout, with the crate in rust/.
+    let (_temp, source) = fixture_copy("rust-src-layout");
+
+    // Act
+    let vendored = vendor_rust(&source).unwrap();
+
+    // Assert: the vendor directory and cargo config land beside the manifest,
+    // so cargo finds them relative to rust/Cargo.toml.
+    assert!(vendored, "the fixture declares the maturin backend");
+    assert!(
+        source.join("rust/vendor").is_dir(),
+        "the vendor directory must land in rust/"
+    );
+    assert!(
+        !source.join("vendor").exists(),
+        "the vendor directory must not land at the source root"
+    );
+    let config_path = source.join("rust/.cargo/config.toml");
+    let config: toml::Table = fs::read_to_string(&config_path).unwrap().parse().unwrap();
     assert_eq!(
         config["source"]["vendored-sources"]["directory"].as_str(),
         Some("vendor")
@@ -143,7 +170,7 @@ fn test_shrink_updates_checksums() {
 #[test]
 fn test_offline_build_of_vendored_fixture() {
     // Arrange: vendor the fixture package's crates.
-    let (_temp, source) = fixture_copy();
+    let (_temp, source) = fixture_copy("rust-pkg");
     assert!(vendor_rust(&source).unwrap());
 
     // Act: build the fixture with networking disabled.

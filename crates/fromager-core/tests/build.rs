@@ -450,3 +450,83 @@ async fn test_build_order_dependency_first() {
     assert!(work.join("index/stub_a-1.0.0-0-py3-none-any.whl").is_file());
     assert!(work.join("index/stub_b-1.0.0-0-py3-none-any.whl").is_file());
 }
+
+#[tokio::test]
+async fn test_build_case_preserved_wheel() {
+    // Arrange: a backend that preserves the project's case, as plain
+    // setuptools does, so the wheel is named after `Stub_Case` verbatim.
+    let fixture = setup(&[PackageSpec {
+        name: "stub-case",
+        project_name: "Stub_Case",
+        requires: &[],
+    }]);
+    let work = fixture.work();
+    fs::write(work.join("sources/stub-case-1.0.0/preserve_case.txt"), "").unwrap();
+
+    // Act: the first build publishes the wheel under its verbatim name.
+    build(work, &hermetic_settings(), None, false)
+        .await
+        .unwrap();
+
+    // Assert
+    let old_wheel = work.join("index/Stub_Case-1.0.0-0-py3-none-any.whl");
+    assert!(
+        old_wheel.is_file(),
+        "the case-preserved wheel must publish to the flat index"
+    );
+    assert!(
+        !work
+            .join("index/stub_case-1.0.0-0-py3-none-any.whl")
+            .exists(),
+        "the wheel file must keep its verbatim name"
+    );
+
+    // Act: a second build with the same tag must reuse the case-preserved
+    // wheel, proving the cache gate matches it.
+    build(work, &hermetic_settings(), None, false)
+        .await
+        .unwrap();
+
+    // Assert
+    assert_eq!(
+        read_build_order(work)[0]["reused"],
+        true,
+        "the cache gate must reuse the case-preserved wheel"
+    );
+
+    // Act: a changelog entry bumps the tag to 1, so the build reruns and the
+    // stale tag-0 wheel must be cleaned up.
+    let settings_dir = TempDir::new().unwrap();
+    fs::write(
+        settings_dir.path().join("stub-case.yaml"),
+        "changelog:\n  \"1.0.0\":\n    - \"first change\"\n",
+    )
+    .unwrap();
+    build(work, &hermetic_settings(), Some(settings_dir.path()), false)
+        .await
+        .unwrap();
+
+    // Assert
+    let new_wheel = work.join("index/Stub_Case-1.0.0-1-py3-none-any.whl");
+    assert!(
+        new_wheel.is_file(),
+        "the rebuild must publish a tag-1 wheel"
+    );
+    assert!(
+        !old_wheel.exists(),
+        "the stale case-preserved wheel must be removed"
+    );
+    assert_eq!(read_build_order(work)[0]["reused"], false);
+
+    // Act: collect the artifacts.
+    let artifact = fixture._root.path().join("artifact");
+    finish(work, &artifact).await.unwrap();
+
+    // Assert: finish collects the case-preserved wheel and sdist.
+    assert!(
+        artifact
+            .join("Stub_Case-1.0.0-1-py3-none-any.whl")
+            .is_file()
+    );
+    assert!(artifact.join("Stub_Case-1.0.0.tar.gz").is_file());
+}

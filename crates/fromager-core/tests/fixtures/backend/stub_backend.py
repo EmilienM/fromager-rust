@@ -11,6 +11,7 @@ FAIL_ENV = "STUB_BACKEND_FAIL"
 RETURN_ENV = "STUB_BACKEND_RETURN"
 REQUIRED_ENV_FILE = "require_env.txt"
 CONFIG_SETTINGS_FILE = "config_settings.json"
+PRESERVE_CASE_FILE = "preserve_case.txt"
 
 # Distinct requirement sets so tests can tell which hook supplied which set.
 WHEEL_REQUIREMENTS = ["stub-dep>=1"]
@@ -46,8 +47,15 @@ def _project_metadata():
 
 
 def _dist_name(name):
-    """Wheel-normalize a project name per PEP 427."""
-    return re.sub(r"[-_.]+", "_", name).lower()
+    """Wheel-normalize a project name per PEP 427.
+
+    Backends such as setuptools preserve the project's case; the marker file
+    lets the tests exercise that behavior.
+    """
+    normalized = re.sub(r"[-_.]+", "_", name)
+    if os.path.isfile(PRESERVE_CASE_FILE):
+        return normalized
+    return normalized.lower()
 
 
 def _record_config_settings(directory, hook, config_settings):

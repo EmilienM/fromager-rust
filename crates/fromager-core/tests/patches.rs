@@ -89,7 +89,8 @@ fn test_patch_failure_errors() {
     )
     .unwrap_err();
 
-    // Assert: the error names both the patch file and the package.
+    // Assert: the error names both the patch file and the package, and keeps
+    // patch's hunk failure text, which it reports on stdout.
     let message = error.to_string();
     assert!(
         message.contains("10-broken.patch"),
@@ -98,6 +99,10 @@ fn test_patch_failure_errors() {
     assert!(
         message.contains("stub-pkg"),
         "error must name the package, got: {message}"
+    );
+    assert!(
+        message.contains("hunk FAILED"),
+        "error must keep patch's hunk failure text, got: {message}"
     );
 }
 

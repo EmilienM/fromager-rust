@@ -294,11 +294,14 @@ fn apply_patch(patch: &Path, source_dir: &Path, package: &str, version: &Version
                 patch.display()
             )
         })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     ensure!(
         output.status.success(),
-        "applying patch {} to {package} {version} failed: {}",
+        "applying patch {} to {package} {version} failed\nstdout: {}\nstderr: {}",
         patch.display(),
-        String::from_utf8_lossy(&output.stderr).trim()
+        stdout.trim(),
+        stderr.trim()
     );
     Ok(())
 }

@@ -6,7 +6,7 @@
 
 A fast, simple, reliable Rust tool that builds Python wheels from source. It replaces [fromager](https://github.com/python-wheel-build/fromager)'s builder role, is optimized for Konflux/Lightwell as the primary build environment, and is driven by the Fondue catalog model.
 
-This is a rewrite, not a port: fromager's architecture is not carried over where it does not fit. The resolver plans with a real solver before anything compiles, all customization is config-driven rather than plugin code, and supply-chain security (digest verification, index authority, release cooldown, environment filtering) is built into the core.
+This is a rewrite, not a port: fromager's architecture is not carried over where it does not fit. The resolver plans with a real solver before anything compiles, all customization is config-driven rather than plugin code, and supply-chain security (digest verification, index authority, environment filtering) is built into the core.
 
 ## How it works
 

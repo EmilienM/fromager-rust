@@ -93,6 +93,38 @@ async fn test_finish_collects_artifacts() {
 }
 
 #[tokio::test]
+async fn test_finish_collects_case_preserved_names() {
+    // Arrange: a backend preserved the project's case in the wheel and sdist
+    // file names, while the plan holds the canonical name.
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    let artifact = root.path().join("artifact");
+    fs::create_dir_all(work.join("index")).unwrap();
+    fs::create_dir_all(work.join("sdists-built")).unwrap();
+    stage_plan(&work, vec![package("stub-case", "1.0.0")]);
+    fs::write(
+        work.join("index/Stub_Case-1.0.0-0-py3-none-any.whl"),
+        b"wheel",
+    )
+    .unwrap();
+    fs::write(work.join("sdists-built/Stub_Case-1.0.0.tar.gz"), b"sdist").unwrap();
+    fs::write(work.join("build-order.json"), b"[]").unwrap();
+
+    // Act
+    finish(&work, &artifact).await.unwrap();
+
+    // Assert: the case-preserved wheel and sdist are collected.
+    assert_eq!(
+        fs::read(artifact.join("Stub_Case-1.0.0-0-py3-none-any.whl")).unwrap(),
+        b"wheel"
+    );
+    assert_eq!(
+        fs::read(artifact.join("Stub_Case-1.0.0.tar.gz")).unwrap(),
+        b"sdist"
+    );
+}
+
+#[tokio::test]
 async fn test_finish_keeps_verified_download_on_name_collision() {
     // Arrange: a separator-free package whose downloaded and rebuilt sdists
     // have the same file name.

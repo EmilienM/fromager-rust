@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::plan::{PlanPackage, read_plan};
+use crate::requirements::canonicalize;
 
 /// Name of the plan file read by the stage.
 const PLAN_FILE: &str = "plan.lock";
@@ -116,19 +117,24 @@ fn is_sdist(suffix: &str) -> bool {
 
 /// Return the part of `file_name` following the package name and version.
 ///
-/// Distribution filenames normalize `-`, `.`, and `_` to `_` in the name
-/// portion, while the plan holds the canonical (hyphenated) name, so both
-/// forms are accepted. The returned suffix starts with the character after
-/// the version.
+/// Distribution file names normalize separators differently from the plan and
+/// some backends preserve the project's case, so the segment before the version
+/// is compared in PEP 503 canonical form. The returned suffix starts with the
+/// character after the version.
 fn suffix_after_version<'a>(file_name: &'a str, package: &PlanPackage) -> Option<&'a str> {
+    let canonical = canonicalize(&package.name);
     let version = package.version.to_string();
-    let underscored = package.name.replace('-', "_");
-    [package.name.as_str(), underscored.as_str()]
-        .iter()
-        .find_map(|name| {
-            let rest = file_name.strip_prefix(name)?.strip_prefix('-')?;
-            rest.strip_prefix(version.as_str())
-        })
+    let marker = format!("-{version}");
+    let mut offset = 0;
+    while let Some(relative) = file_name[offset..].find(&marker) {
+        let start = offset + relative;
+        let end = start + marker.len();
+        if canonicalize(&file_name[..start]) == canonical {
+            return Some(&file_name[end..]);
+        }
+        offset = start + 1;
+    }
+    None
 }
 
 /// List the files of `directory` whose name satisfies `predicate`.

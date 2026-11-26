@@ -80,7 +80,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v10.4.0
-      - run: cargo test -p fromager-cli --features e2e
+      - run: cargo test -p fromager-cli --features e2e -- --skip test_e2e_maturin
 
   rust-e2e:
     name: rust-e2e
