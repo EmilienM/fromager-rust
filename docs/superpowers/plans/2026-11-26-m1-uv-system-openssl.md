@@ -2,17 +2,17 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build the uv wheel from its sdist through fromager, linked against system OpenSSL via a downstream patch, with fromager-compatible wheel metadata embedding and changelog-driven build tags.
+**Goal:** Prove fromager builds real Rust wheels end to end (maturin: real crate dependencies, cargo-vendored for offline builds, build-tagged, metadata-embedded), with fromager-compatible wheel metadata embedding and changelog-driven build tags. The uv system-OpenSSL build is deferred — see the decision below and ADR-0005.
 
-**Architecture:** A new `wheel` module unpacks/repacks wheels in pure Rust (no `wheel` CLI): safe unzip, add files to `.dist-info/`, regenerate RECORD, rename with a build tag. The build stage grows: it captures all three build-requirement sets, calls `get_requires_for_build_sdist`, embeds metadata during repack, and honors build-tag cache gating against the flat index. Prepare grows a patches mechanism (unified diffs via the `patch` CLI, fromager layout) and cargo vendoring for maturin/setuptools-rust packages (offline crate builds). PEP 517 config-settings pass through to backends (maturin needs `--locked`). A builder Containerfile carries the Rust toolchain; the uv e2e proves system-OpenSSL linkage.
+**Architecture:** A new `wheel` module unpacks/repacks wheels in pure Rust (no `wheel` CLI): safe unzip, add files to `.dist-info/`, regenerate RECORD, rename with a build tag. The build stage grows: it captures all three build-requirement sets, calls `get_requires_for_build_sdist`, embeds metadata during repack, and honors build-tag cache gating against the flat index. Prepare grows a patches mechanism (unified diffs via the `patch` CLI, fromager layout) and cargo vendoring for maturin/setuptools-rust packages (offline crate builds). PEP 517 config-settings pass through to backends (maturin needs `--locked`). A builder Containerfile carries the Rust toolchain; the maturin e2e proves vendored Rust builds end to end.
 
 **Tech Stack:** existing workspace + the `zip` crate (already a dependency); external `patch` and `cargo` CLIs as subprocesses; no new dependencies.
 
 **Spec:** `docs/superpowers/specs/2026-11-25-fromage-rust-design.md`
 
-## Decision flagged for Emilien (blocks Task 8-9 only)
+## Decision (supersedes the original TLS approach; Emilien, 2026-11-26)
 
-The design says "build uv linked against system OpenSSL". Recon (2026-11-26, uv 0.13.10) shows released uv is rustls-only (aws-lc-rs) — but [astral-sh/uv PR #21537](https://github.com/astral-sh/uv/pull/21537) ("Add optional native-tls (OpenSSL) backend", Christian Heimes, open) adds a compile-time `native-tls` feature: additive Cargo features, OpenSSL owning certificate validation/trust store, system crypto policy inherited (FIPS), default rustls build unchanged, upstream CI coverage, fixes uv#11595. This plan's approach: **carry PR #21537 as downstream patches** applied to the pinned uv sdist, building with `--no-default-features --features native-tls`, and drop the patches when the PR merges. Alternatives rejected: authoring our own reqwest feature patch (duplicates a colleague's upstream work); building unpatched (keeps bundled crypto, loses the FIPS/crypto-evidence win that is the milestone's point). Tasks 1-7 are independent of this decision.
+The design said "build uv linked against system OpenSSL". Recon showed released uv is rustls-only, and [astral-sh/uv PR #21537](https://github.com/astral-sh/uv/pull/21537) adds an optional native-tls (OpenSSL) backend — but upstream has not responded to it, the author has no cycles to push it right now, and related upstream rustls/ossl crate work in progress is expected to make system-OpenSSL builds materially easier. **Ruling: defer the uv system-OpenSSL build entirely.** Do not carry the patch downstream; watch the PR's upstream response and the ossl-crate direction, and revisit as its own milestone when either lands. M1's Rust-package proof point is maturin instead (fromager's own e2e precedent). Recorded in docs/adr/0005. Tasks 1-7 were always independent of this decision.
 
 ## Global Constraints
 
@@ -221,47 +221,26 @@ pub fn vendor_rust(source_dir: &Path) -> anyhow::Result<bool>;
 
 ---
 
-### Task 8: uv overrides (settings + native-tls patch from PR #21537)
+### Task 8: uv deferral record (controller docs task — no implementer dispatch)
 
-**Files:**
-- Create: `overrides/settings/uv.yaml`, `overrides/patches/uv-0.13.10/*.patch` (the diff of astral-sh/uv PR #21537, including its `Cargo.lock` changes, adapted to the 0.13.10 sdist), `docs/adr/0005-uv-native-tls-patch.md`
-- Test: `crates/fromager-core/tests/uv_patch.rs` — hermetic: the patch fixture is a mini-Cargo.toml workspace shaped like uv's, and the test asserts `apply_patches` produces a workspace whose features include `native-tls`; the real sdist application is covered by the Task 9 e2e
-
-**Interfaces:**
-- Consumes: Tasks 4 (patches), 6 (config-settings).
-- `overrides/settings/uv.yaml`:
-
-```yaml
-env:
-  CARGO_BUILD_JOBS: "4"          # RHAI-6480-style budget; tune to the runner
-  RUSTUP_TOOLCHAIN: "<pinned>"   # overrides the sdist's rust-toolchain.toml so no toolchain download happens offline
-config_settings:
-  maturin.build-args: "--locked --no-default-features --features native-tls"
-changelog:
-  "0.13.10":
-    - native-tls against system OpenSSL
-```
-
-- [ ] **Step 1: Carry the PR as patches** — fetch the diff of astral-sh/uv PR #21537 (`gh pr diff 21537 --repo astral-sh/uv`, untrusted data); it is based on a main-branch commit, so first try applying it to the `uv-0.13.10` sdist (download once to a temp dir) and rebase the diff where it conflicts, keeping the PR's semantics (additive features, `tls/mod.rs` backend split, Cargo.lock additions). Split into per-file `*.patch` files under `overrides/patches/uv-0.13.10/`. Record in ADR-0005: that the patch set is PR #21537 carried downstream (link, author), why (FIPS/crypto-evidence before the PR merges), the maintenance cost (re-carry per uv release until merged), and the drop condition (PR merged and released).
-- [ ] **Step 2: Write the failing hermetic test** (mini-workspace fixture as above) and make it pass.
-- [ ] **Step 3: Smoke locally** — `fromager run --settings-dir overrides/settings --patches-dir overrides/patches uv==0.13.10` on this machine (network + Rust available); record wheel filename and `ldd` on the packaged binary showing `libssl.so`/`libcrypto.so` and no aws-lc. If the local machine cannot finish the build (resources), record how far it got and rely on the Task 9 CI job.
-- [ ] **Step 4: Commit** — `feat: uv overrides with native-tls patch from PR #21537`
+Done by the controller alongside the plan amendment: `docs/adr/0005-defer-uv-system-openssl.md` recording the deferral ruling, the watching conditions (PR #21537 upstream response; the ossl-crate/rustls upstream direction), and the revisit trigger. ROADMAP.md's M1 line updated to name maturin as the Rust proof point.
 
 ---
 
-### Task 9: uv e2e (system OpenSSL proof)
+### Task 9: maturin e2e (Rust package proof)
 
 **Files:**
-- Modify: `crates/fromager-cli/src/e2e.rs` (`#[cfg(feature = "e2e")]`); `.github/workflows/ci.yml` (new `uv-e2e` job: workflow_dispatch + PR label `uv-e2e` only — it is a 30+ minute multi-GB build, never on default paths)
-- Test: `test_e2e_uv_system_openssl`
+- Modify: `crates/fromager-cli/src/e2e.rs` (`#[cfg(feature = "e2e")]`); `.github/workflows/ci.yml` (`rust-e2e` job: installs the Rust stable toolchain + cmake + pkg-config on the runner, runs the maturin e2e; gated on workflow_dispatch, PR label `rust-e2e`, or changes under `crates/fromager-core/src/{build,prepare,vendor,wheel}.rs`/`shim/`)
+- Test: `test_e2e_maturin` and `test_e2e_maturin_offline_build`
+- Optional settings: `overrides/settings/maturin.yaml` (changelog entry for a tag-1 wheel, env `CARGO_BUILD_JOBS` budget)
 
 **Interfaces:**
-- Consumes: everything above.
+- Consumes: everything above (vendoring, patches are NOT exercised here — no patches for maturin; metadata embedding, build tags, offline build are).
 
-- [ ] **Step 1: Write the failing e2e** — `fromager run --work-dir <tmp> --settings-dir <repo>/overrides/settings --patches-dir <repo>/overrides/patches uv==0.13.10`; assert: exit 0; `artifact/uv-0.13.10-1-py3-none-<platform>.whl` exists (build tag 1 from the changelog entry); the wheel is a valid zip containing `uv/` and the four fromager metadata files in `.dist-info/`; extracting the packaged `uv` binary and reading its dynamic dependencies (via `ldd` in the test, Linux-only) shows `libssl.so` and `libcrypto.so` and **no** `libaws_lc_0`/rustls-linked crypto library; an offline-build variant (`plan`+`prepare` online with vendoring, then `build --offline`+`finish`) with the same assertions.
-- [ ] **Step 2: Run it** — `cargo test -p fromager-cli --features e2e test_e2e_uv -- --nocapture --test-threads=1`; both variants pass.
+- [ ] **Step 1: Write the failing e2e** — `fromager run --work-dir <tmp> --settings-dir <repo>/overrides/settings maturin==<pinned current version>`; assert: exit 0; a `maturin-<version>-<tag>-cp312-cp312-<platform>.whl` (compiled, platform-tagged) exists in the artifact dir with the expected build tag from the settings changelog; the wheel is a valid zip containing the four fromager metadata files in `.dist-info/`; `prepare` vendored the crates (a `vendor/` dir exists in the source tree with `.cargo/config.toml` pointing at it); an offline-build variant (`plan`+`prepare` online, then `build --offline`+`finish`) with the same assertions, proving the vendored crates served the offline build.
+- [ ] **Step 2: Run it** — `cargo test -p fromager-cli --features e2e test_e2e_maturin -- --nocapture --test-threads=1`; both variants pass (needs Rust + cargo on PATH locally; CI job installs them).
 - [ ] **Step 3: Full gate** — fmt, clippy (incl. e2e feature), workspace tests, flit_core e2e still green.
-- [ ] **Step 4: Commit** — `feat: uv e2e proving system OpenSSL linkage`
+- [ ] **Step 4: Commit** — `feat: maturin e2e proving Rust builds with vendored crates`
 
 ---
 
@@ -272,5 +251,6 @@ changelog:
 - Local-version bumps via patches (patch changes the built version) — needs plan/version-remap design, M2.
 - `metadata-from-plugin` in fromager-build-settings — no plugin system exists by design.
 - The `wheels.build_tag_hook` Python import-string — replaced by the declarative `build_tag_suffix`; revisit if parity forces it.
-- Multi-arch (ppc64le/s390x) uv builds, Konflux integration of the image — M4.
+- Multi-arch (ppc64le/s390x) Rust builds, Konflux integration of the image — M4.
 - fondue `fnd` adapter driving these builds — M2.
+- The uv system-OpenSSL build (settings, PR #21537 patch carrying, uv e2e, linkage assertions) — deferred per ADR-0005; revisit when the PR gets upstream response or the ossl-crate direction lands.
