@@ -15,15 +15,37 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn write_symlink_tar_gz(archive: &Path, name: &str, link_target: &str) {
+enum TarEntry<'a> {
+    File(&'a str, &'a [u8]),
+    Symlink(&'a str, &'a str),
+}
+
+fn write_tar_gz(archive: &Path, entries: &[TarEntry<'_>]) {
     let mut builder = tar::Builder::new(Vec::new());
-    let mut header = tar::Header::new_gnu();
-    header.set_size(0);
-    header.set_mode(0o777);
-    header.set_entry_type(tar::EntryType::Symlink);
-    header.set_link_name(link_target).unwrap();
-    header.set_cksum();
-    builder.append_data(&mut header, name, io::empty()).unwrap();
+    for entry in entries {
+        let mut header = tar::Header::new_gnu();
+        match entry {
+            TarEntry::File(name, data) => {
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, *name, io::Cursor::new(*data))
+                    .unwrap();
+            }
+            TarEntry::Symlink(name, target) => {
+                header.set_size(0);
+                header.set_mode(0o777);
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_link_name(*target).unwrap();
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, *name, io::empty())
+                    .unwrap();
+            }
+        }
+    }
     let tar_bytes = builder.into_inner().unwrap();
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(&tar_bytes).unwrap();
@@ -130,7 +152,10 @@ fn test_unpack_rejects_escaping_symlink() {
     // Arrange: a symlink entry pointing outside the destination.
     let sandbox = tempfile::tempdir().unwrap();
     let archive = sandbox.path().join("symlink-1.0.0.tar.gz");
-    write_symlink_tar_gz(&archive, "symlink-1.0.0/link", "../../outside.txt");
+    write_tar_gz(
+        &archive,
+        &[TarEntry::Symlink("symlink-1.0.0/link", "../../outside.txt")],
+    );
     let dest = sandbox.path().join("dest");
 
     // Act
@@ -145,5 +170,41 @@ fn test_unpack_rejects_escaping_symlink() {
     assert!(
         !sandbox.path().join("outside.txt").exists(),
         "a symlink must never resolve outside the destination"
+    );
+}
+
+#[test]
+fn test_unpack_rejects_chained_symlink_escape() {
+    // Arrange: `l1` redirects its own directory to the destination root, then
+    // `l1/l2` lexically looks shallow but resolves at the root, so `../..`
+    // would leave the destination. A following file would write through it.
+    let sandbox = tempfile::tempdir().unwrap();
+    let archive = sandbox.path().join("chain-1.0.0.tar.gz");
+    write_tar_gz(
+        &archive,
+        &[
+            TarEntry::Symlink("chain-1.0.0/l1", ".."),
+            TarEntry::Symlink("chain-1.0.0/l1/l2", "../.."),
+            TarEntry::File("chain-1.0.0/l1/l2/pwned", b"pwned\n"),
+        ],
+    );
+    let dest = sandbox.path().join("work").join("dest");
+
+    // Act
+    let err = unpack_archive(&archive, &dest).unwrap_err();
+
+    // Assert: the chained link is rejected and nothing landed outside dest.
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("chain-1.0.0/l1/l2"),
+        "error must name the offending entry, got: {message}"
+    );
+    assert!(
+        !sandbox.path().join("pwned").exists(),
+        "a chained symlink must never redirect a write outside the destination"
+    );
+    assert!(
+        fs::symlink_metadata(dest.join("l2")).is_err(),
+        "the escaping symlink must not be created"
     );
 }

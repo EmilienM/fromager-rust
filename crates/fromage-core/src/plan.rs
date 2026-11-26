@@ -238,12 +238,17 @@ fn write_solver_project(
                 index: settings
                     .indexes
                     .iter()
-                    .map(|index| SolverIndex {
+                    .enumerate()
+                    .map(|(position, index)| SolverIndex {
                         name: &index.name,
                         url: &index.url,
                         explicit: false,
+                        // The first index replaces uv's built-in PyPI default;
+                        // the rest are extra indexes layered on top.
+                        default: position == 0,
                     })
                     .collect(),
+                no_index: settings.indexes.is_empty(),
             },
         },
     };
@@ -406,6 +411,8 @@ struct SolverUv<'a> {
     #[serde(rename = "constraint-dependencies")]
     constraint_dependencies: Vec<String>,
     index: Vec<SolverIndex<'a>>,
+    #[serde(rename = "no-index")]
+    no_index: bool,
 }
 
 #[derive(Serialize)]
@@ -413,6 +420,7 @@ struct SolverIndex<'a> {
     name: &'a str,
     url: &'a str,
     explicit: bool,
+    default: bool,
 }
 
 /// The subset of `uv.lock` the plan stage reads.
@@ -473,6 +481,7 @@ struct UvDependency {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::IndexConfig;
 
     fn package(name: &str, requires: &[&str]) -> PlanPackage {
         PlanPackage {
@@ -521,5 +530,75 @@ mod tests {
 
         // Assert
         assert!(format!("{err:#}").contains("absent"));
+    }
+
+    fn settings_with_indexes(urls: &[&str]) -> Settings {
+        Settings {
+            indexes: urls
+                .iter()
+                .enumerate()
+                .map(|(position, url)| IndexConfig {
+                    name: format!("index{position}"),
+                    url: (*url).to_owned(),
+                })
+                .collect(),
+            ..Settings::default()
+        }
+    }
+
+    fn wrote_solver_project(settings: &Settings) -> toml::Value {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pyproject.toml");
+        write_solver_project(&path, &[], &Constraints::default(), settings).unwrap();
+        toml::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn test_solver_project_marks_first_index_default() {
+        // Arrange: two configured indexes.
+        let settings =
+            settings_with_indexes(&["https://primary.test/simple/", "https://extra.test/simple/"]);
+
+        // Act
+        let project = wrote_solver_project(&settings);
+
+        // Assert: the first index is uv's default, the second is extra, and
+        // PyPI is not layered underneath.
+        let indexes = project["tool"]["uv"]["index"].as_array().unwrap();
+        assert_eq!(indexes.len(), 2);
+        assert_eq!(
+            indexes[0]["url"].as_str(),
+            Some("https://primary.test/simple/")
+        );
+        assert_eq!(indexes[0]["default"].as_bool(), Some(true));
+        assert_eq!(
+            indexes[1]["url"].as_str(),
+            Some("https://extra.test/simple/")
+        );
+        assert_eq!(indexes[1]["default"].as_bool(), Some(false));
+        assert_eq!(project["tool"]["uv"]["no-index"].as_bool(), Some(false));
+        assert!(
+            !project.to_string().contains("pypi.org"),
+            "no implicit PyPI index may be written"
+        );
+    }
+
+    #[test]
+    fn test_solver_project_disables_indexes_when_none_configured() {
+        // Arrange
+        let settings = settings_with_indexes(&[]);
+
+        // Act
+        let project = wrote_solver_project(&settings);
+
+        // Assert
+        assert_eq!(project["tool"]["uv"]["no-index"].as_bool(), Some(true));
+        assert!(
+            project["tool"]["uv"]["index"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "no index entries may be written when none are configured"
+        );
     }
 }

@@ -2,8 +2,11 @@
 //!
 //! Every entry path and symlink target is validated before anything is
 //! written: `..` components, absolute paths, and symlinks that resolve
-//! outside the destination are rejected. Extraction succeeds only when the
-//! archive contains exactly one top-level directory.
+//! outside the destination are rejected. Directories are created one
+//! component at a time and every existing component is canonicalized, so a
+//! chain of symlinks cannot redirect a later write outside the destination.
+//! Extraction succeeds only when the archive contains exactly one top-level
+//! directory.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -77,12 +80,12 @@ fn unpack_tar(archive: &Path, dest: &Path, gzip: bool) -> Result<()> {
         let target = safe_target(dest, &path)?;
         match entry.header().entry_type() {
             EntryType::Directory => {
-                fs::create_dir_all(&target)
-                    .with_context(|| format!("creating {}", target.display()))?;
+                create_directories_within(dest, &path, &target)?;
             }
             EntryType::Regular | EntryType::Continuous => {
                 let mode = entry.header().mode().unwrap_or(0o644);
-                create_parent(&target)?;
+                create_parent_within(dest, &path, &target)?;
+                remove_symlink_if_present(&target)?;
                 let mut output = File::create(&target)
                     .with_context(|| format!("creating {}", target.display()))?;
                 io::copy(&mut entry, &mut output)
@@ -95,8 +98,8 @@ fn unpack_tar(archive: &Path, dest: &Path, gzip: bool) -> Result<()> {
                     .with_context(|| format!("reading the link target of `{}`", path.display()))?
                     .with_context(|| format!("symlink `{}` has no target", path.display()))?
                     .into_owned();
-                symlink_stays_within(dest, &path, &target, &link)?;
-                create_parent(&target)?;
+                let parent = create_parent_within(dest, &path, &target)?;
+                symlink_stays_within(dest, &parent, &path, &link)?;
                 remove_existing(&target)?;
                 std::os::unix::fs::symlink(&link, &target).with_context(|| {
                     format!(
@@ -112,14 +115,27 @@ fn unpack_tar(archive: &Path, dest: &Path, gzip: bool) -> Result<()> {
                     .with_context(|| format!("reading the link target of `{}`", path.display()))?
                     .with_context(|| format!("hard link `{}` has no target", path.display()))?
                     .into_owned();
-                let link_target = safe_target(dest, &link)?;
-                create_parent(&target)?;
+                create_parent_within(dest, &path, &target)?;
                 remove_existing(&target)?;
-                fs::hard_link(&link_target, &target).with_context(|| {
+                let link_target = safe_target(dest, &link)?;
+                let link_source = link_target.canonicalize().with_context(|| {
+                    format!(
+                        "resolving the hard link target `{}` of `{}`",
+                        link.display(),
+                        path.display()
+                    )
+                })?;
+                ensure!(
+                    link_source.starts_with(dest),
+                    "archive entry `{}` links to `{}`, which is outside the destination",
+                    path.display(),
+                    link.display()
+                );
+                fs::hard_link(&link_source, &target).with_context(|| {
                     format!(
                         "creating hard link `{}` -> `{}`",
                         path.display(),
-                        link_target.display()
+                        link_source.display()
                     )
                 })?;
             }
@@ -148,22 +164,22 @@ fn unpack_zip(archive: &Path, dest: &Path) -> Result<()> {
         let path = PathBuf::from(&name);
         let target = safe_target(dest, &path)?;
         if entry.is_dir() {
-            fs::create_dir_all(&target)
-                .with_context(|| format!("creating {}", target.display()))?;
+            create_directories_within(dest, &path, &target)?;
         } else if entry.is_symlink() {
             let mut link = String::new();
             entry
                 .read_to_string(&mut link)
                 .with_context(|| format!("reading the link target of `{name}`"))?;
             let link = PathBuf::from(link);
-            symlink_stays_within(dest, &path, &target, &link)?;
-            create_parent(&target)?;
+            let parent = create_parent_within(dest, &path, &target)?;
+            symlink_stays_within(dest, &parent, &path, &link)?;
             remove_existing(&target)?;
             std::os::unix::fs::symlink(&link, &target)
                 .with_context(|| format!("creating symlink `{name}` -> `{}`", link.display()))?;
         } else {
             let mode = entry.unix_mode().unwrap_or(0o644);
-            create_parent(&target)?;
+            create_parent_within(dest, &path, &target)?;
+            remove_symlink_if_present(&target)?;
             let mut output =
                 File::create(&target).with_context(|| format!("creating {}", target.display()))?;
             io::copy(&mut entry, &mut output).with_context(|| format!("extracting `{name}`"))?;
@@ -194,16 +210,85 @@ fn safe_target(dest: &Path, entry: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 
+/// Create the parent directories of `target` and return the canonical parent.
+fn create_parent_within(dest: &Path, entry: &Path, target: &Path) -> Result<PathBuf> {
+    let parent = target.parent().with_context(|| {
+        format!(
+            "archive entry `{}` has no parent directory",
+            entry.display()
+        )
+    })?;
+    create_directories_within(dest, entry, parent)
+}
+
+/// Create `directory` and its ancestors below `dest`, component by component.
+///
+/// Every component that already exists is canonicalized and must resolve
+/// inside `dest`, so neither symlinks in the archive nor symlinks already
+/// extracted can redirect a later write outside the destination. Returns the
+/// canonical directory.
+fn create_directories_within(dest: &Path, entry: &Path, directory: &Path) -> Result<PathBuf> {
+    let relative = directory.strip_prefix(dest).with_context(|| {
+        format!(
+            "archive entry `{}` escapes the destination directory",
+            entry.display()
+        )
+    })?;
+    let mut current = dest.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            bail!("archive entry `{}` has an invalid path", entry.display());
+        };
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(_) => {
+                let canonical = current
+                    .canonicalize()
+                    .with_context(|| format!("resolving {}", current.display()))?;
+                ensure!(
+                    canonical.starts_with(dest),
+                    "archive entry `{}` escapes the destination directory",
+                    entry.display()
+                );
+                ensure!(
+                    canonical.is_dir(),
+                    "archive entry `{}` traverses the non-directory `{}`",
+                    entry.display(),
+                    current.display()
+                );
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&current)
+                    .with_context(|| format!("creating {}", current.display()))?;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("inspecting {}", current.display()));
+            }
+        }
+    }
+    let canonical = directory
+        .canonicalize()
+        .with_context(|| format!("resolving {}", directory.display()))?;
+    ensure!(
+        canonical.starts_with(dest),
+        "archive entry `{}` escapes the destination directory",
+        entry.display()
+    );
+    Ok(canonical)
+}
+
 /// Reject a symlink whose target would resolve outside `dest`.
-fn symlink_stays_within(dest: &Path, entry: &Path, target: &Path, link: &Path) -> Result<()> {
+///
+/// `parent` must be the canonical parent directory of the link. Depth is
+/// counted from that real location, not from the alias path in the archive.
+fn symlink_stays_within(dest: &Path, parent: &Path, entry: &Path, link: &Path) -> Result<()> {
     ensure!(
         !link.is_absolute(),
         "archive entry `{}` has an absolute symlink target `{}`",
         entry.display(),
         link.display()
     );
-    // Depth of the symlink's parent below dest, then walk the link target.
-    let mut depth = target
+    let mut depth = parent
         .strip_prefix(dest)
         .map(|relative| {
             relative
@@ -211,8 +296,7 @@ fn symlink_stays_within(dest: &Path, entry: &Path, target: &Path, link: &Path) -
                 .filter(|component| matches!(component, Component::Normal(_)))
                 .count()
         })
-        .unwrap_or_default()
-        .saturating_sub(1);
+        .unwrap_or_default();
     for component in link.components() {
         match component {
             Component::Normal(_) => depth += 1,
@@ -270,18 +354,24 @@ fn single_root(dest: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
-/// Create the parent directory of `target` when it is missing.
-fn create_parent(target: &Path) -> Result<()> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating directory {}", parent.display()))?;
+/// Remove `target` when it already exists, without following symlinks.
+fn remove_existing(target: &Path) -> Result<()> {
+    if fs::symlink_metadata(target).is_ok() {
+        fs::remove_file(target).with_context(|| format!("removing {}", target.display()))?;
     }
     Ok(())
 }
 
-/// Remove `target` when it already exists, without following symlinks.
-fn remove_existing(target: &Path) -> Result<()> {
-    if fs::symlink_metadata(target).is_ok() {
+/// Remove `target` when it is a symlink, so a file write never follows it.
+fn remove_symlink_if_present(target: &Path) -> Result<()> {
+    let metadata = match fs::symlink_metadata(target) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("inspecting {}", target.display()));
+        }
+    };
+    if metadata.file_type().is_symlink() {
         fs::remove_file(target).with_context(|| format!("removing {}", target.display()))?;
     }
     Ok(())

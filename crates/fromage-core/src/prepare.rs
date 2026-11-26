@@ -283,25 +283,8 @@ async fn install_build_requires(
     work_dir: &Path,
     settings: &Settings,
 ) -> Result<()> {
-    let python = venv.join("bin/python");
-    let mut command = tokio::process::Command::new("uv");
-    command
-        .arg("pip")
-        .arg("install")
-        .arg("--python")
-        .arg(&python);
-    for index in &settings.indexes {
-        command.arg("--index").arg(&index.url);
-    }
-    command
-        .arg("--find-links")
-        .arg(work_dir.join(INDEX_DIR))
-        .args(requires);
+    let mut command = pip_install_command(venv, requires, work_dir, settings);
     let output = command
-        .current_dir(work_dir)
-        .env("UV_CACHE_DIR", work_dir.join(UV_CACHE_DIR))
-        .env("UV_PYTHON", &settings.python)
-        .env_remove("VIRTUAL_ENV")
         .output()
         .await
         .context("running `uv pip install`; uv must be installed and on PATH")?;
@@ -312,4 +295,133 @@ async fn install_build_requires(
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(())
+}
+
+/// Build the `uv pip install` command for the build requirements.
+///
+/// The first configured index is uv's default index and the remaining ones are
+/// extra indexes, so no unconfigured PyPI fallback is layered underneath. With
+/// no indexes configured, index lookups are disabled entirely.
+fn pip_install_command(
+    venv: &Path,
+    requires: &[String],
+    work_dir: &Path,
+    settings: &Settings,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("uv");
+    command
+        .arg("pip")
+        .arg("install")
+        .arg("--python")
+        .arg(venv.join("bin/python"));
+    let mut indexes = settings.indexes.iter();
+    if let Some(default_index) = indexes.next() {
+        command.arg("--default-index").arg(&default_index.url);
+        for index in indexes {
+            command.arg("--index").arg(&index.url);
+        }
+    } else {
+        command.arg("--no-index");
+    }
+    command
+        .arg("--find-links")
+        .arg(work_dir.join(INDEX_DIR))
+        .args(requires)
+        .current_dir(work_dir)
+        .env("UV_CACHE_DIR", work_dir.join(UV_CACHE_DIR))
+        .env("UV_PYTHON", &settings.python)
+        .env_remove("VIRTUAL_ENV");
+    command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::IndexConfig;
+
+    fn arguments(command: &tokio::process::Command) -> Vec<String> {
+        command
+            .as_std()
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn settings_with_indexes(urls: &[&str]) -> Settings {
+        Settings {
+            indexes: urls
+                .iter()
+                .enumerate()
+                .map(|(position, url)| IndexConfig {
+                    name: format!("index{position}"),
+                    url: (*url).to_owned(),
+                })
+                .collect(),
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn test_pip_install_uses_first_index_as_default() {
+        // Arrange
+        let settings =
+            settings_with_indexes(&["https://primary.test/simple/", "https://extra.test/simple/"]);
+
+        // Act
+        let command = pip_install_command(
+            Path::new("/work/venvs/pkg-1.0"),
+            &["setuptools>=61".to_owned()],
+            Path::new("/work"),
+            &settings,
+        );
+        let arguments = arguments(&command);
+
+        // Assert: the first index is the default, the second is extra, and
+        // PyPI is not used implicitly.
+        assert!(
+            arguments
+                .windows(2)
+                .any(|pair| pair[0] == "--default-index"
+                    && pair[1] == "https://primary.test/simple/"),
+            "the first configured index must be uv's default, got: {arguments:?}"
+        );
+        assert!(
+            arguments
+                .windows(2)
+                .any(|pair| pair[0] == "--index" && pair[1] == "https://extra.test/simple/"),
+            "later configured indexes must be extra indexes, got: {arguments:?}"
+        );
+        assert!(
+            !arguments
+                .iter()
+                .any(|argument| argument.contains("pypi.org")),
+            "no implicit PyPI index may be used, got: {arguments:?}"
+        );
+    }
+
+    #[test]
+    fn test_pip_install_without_indexes_disables_index_lookup() {
+        // Arrange
+        let settings = settings_with_indexes(&[]);
+
+        // Act
+        let command = pip_install_command(
+            Path::new("/work/venvs/pkg-1.0"),
+            &["setuptools>=61".to_owned()],
+            Path::new("/work"),
+            &settings,
+        );
+        let arguments = arguments(&command);
+
+        // Assert
+        assert!(
+            arguments.iter().any(|argument| argument == "--no-index"),
+            "an empty index list must disable index lookups, got: {arguments:?}"
+        );
+        assert!(
+            !arguments
+                .iter()
+                .any(|argument| argument == "--default-index")
+        );
+    }
 }
