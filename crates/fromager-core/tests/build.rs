@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use fromager_core::build::{
-    BuildOptions, ShimHook, ShimOutput, build, build_with_options, run_shim,
+    BuildOptions, BuildOutcome, ShimHook, ShimOutput, build, build_with_options, run_shim,
 };
 use fromager_core::config::Settings;
 use fromager_core::finish::finish;
@@ -200,6 +200,51 @@ fn options(max_workers: usize) -> BuildOptions {
         max_workers,
         ..BuildOptions::default()
     }
+}
+
+/// Build options with a fixed worker count and best-effort mode.
+fn options_with_mode(max_workers: usize, best_effort: bool) -> BuildOptions {
+    BuildOptions {
+        max_workers,
+        best_effort,
+        ..BuildOptions::default()
+    }
+}
+
+/// Settings directory whose file makes `name`'s stub backend fail with
+/// `message`.
+fn fail_settings(name: &str, message: &str) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join(format!("{name}.yaml")),
+        format!("env:\n  STUB_BACKEND_FAIL: \"{message}\"\n"),
+    )
+    .unwrap();
+    dir
+}
+
+/// Pre-create the empty marker the stub backend appends to when a hook starts,
+/// so a package that never starts keeps it empty.
+fn write_started_marker(work: &Path, name: &str) {
+    let path = work
+        .join("sources")
+        .join(format!("{name}-1.0.0"))
+        .join("started.txt");
+    fs::write(path, "").unwrap();
+}
+
+/// Read the hooks the stub backend recorded as started for `name`.
+fn read_started_marker(work: &Path, name: &str) -> String {
+    let path = work
+        .join("sources")
+        .join(format!("{name}-1.0.0"))
+        .join("started.txt");
+    fs::read_to_string(path).unwrap()
+}
+
+/// Read `work/partial-failures.json` as JSON.
+fn read_failure_report(work: &Path) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(work.join("partial-failures.json")).unwrap()).unwrap()
 }
 
 /// Make the stub backend sleep `seconds` while building `name`'s wheel.
@@ -794,6 +839,7 @@ async fn test_subprocess_timeout_fails_package() {
     let opts = BuildOptions {
         max_workers: 1,
         shim_timeout: Duration::from_millis(300),
+        ..BuildOptions::default()
     };
 
     // Act
@@ -863,4 +909,247 @@ async fn test_failure_drains_in_flight_builds() {
     let entries = read_build_order(work);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["req"], "slow-b==1.0.0");
+}
+
+#[tokio::test]
+async fn test_build_dep_failure_hard_stops() {
+    // Arrange: a consumer that build-depends on a failing package.
+    for best_effort in [false, true] {
+        let fixture = setup(&[
+            PackageSpec {
+                name: "aaa-dep",
+                project_name: "aaa-dep",
+                requires: &[],
+            },
+            PackageSpec {
+                name: "consumer",
+                project_name: "consumer",
+                requires: &[],
+            },
+        ]);
+        let work = fixture.work();
+        write_graph_with_build_edges(work, &[("consumer", "aaa-dep")]);
+        let settings_dir = fail_settings("aaa-dep", "boom");
+
+        // Act: a build-time dependency failure must hard-stop in every mode.
+        let err = build_with_options(
+            work,
+            &hermetic_settings(),
+            Some(settings_dir.path()),
+            false,
+            &options_with_mode(2, best_effort),
+        )
+        .await
+        .unwrap_err();
+
+        // Assert: the run stopped and the build dependent was never attempted.
+        assert!(
+            format!("{err:#}").contains("aaa-dep"),
+            "best_effort={best_effort}: {err:#}"
+        );
+        assert!(
+            !work.join("index/aaa_dep-1.0.0-0-py3-none-any.whl").exists(),
+            "best_effort={best_effort}: the failing package must not publish a wheel"
+        );
+        assert!(
+            !work
+                .join("index/consumer-1.0.0-0-py3-none-any.whl")
+                .exists(),
+            "best_effort={best_effort}: a build dependent must not run after its dependency failed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_runtime_dep_failure_best_effort_exit_three() {
+    // Arrange: a failing package that a consumer requires at runtime only, plus
+    // an unrelated package that must still build.
+    let fixture = setup(&[
+        PackageSpec {
+            name: "aaa-dep",
+            project_name: "aaa-dep",
+            requires: &[],
+        },
+        PackageSpec {
+            name: "consumer",
+            project_name: "consumer",
+            requires: &["aaa-dep==1.0.0"],
+        },
+        PackageSpec {
+            name: "zzz-independent",
+            project_name: "zzz-independent",
+            requires: &[],
+        },
+    ]);
+    let work = fixture.work();
+    let settings_dir = fail_settings("aaa-dep", "boom");
+
+    // Act: one worker keeps the runtime dependent queued behind the failure.
+    let outcome = build_with_options(
+        work,
+        &hermetic_settings(),
+        Some(settings_dir.path()),
+        false,
+        &options_with_mode(1, true),
+    )
+    .await
+    .unwrap();
+
+    // Assert: the outcome carries the recorded failures, which the CLI maps to
+    // exit code 3.
+    let BuildOutcome::PartialFailures(failures) = outcome else {
+        panic!("best-effort must report the recorded failures, got {outcome:?}");
+    };
+    assert_eq!(failures.len(), 2);
+    assert_eq!(failures[0].name, "aaa-dep==1.0.0");
+    assert_eq!(failures[0].version.as_deref(), Some("1.0.0"));
+    assert_eq!(failures[0].phase, "build");
+    assert_eq!(failures[0].error_type, "build-failed");
+    assert!(
+        failures[0].message.contains("boom"),
+        "the failure message must carry the backend error: {}",
+        failures[0].message
+    );
+    assert_eq!(failures[1].name, "consumer==1.0.0");
+    assert_eq!(failures[1].error_type, "skipped-runtime-dependent");
+
+    // Assert: the report file has the fromager shape, sorted by name, with a
+    // trailing newline.
+    let text = fs::read_to_string(work.join("partial-failures.json")).unwrap();
+    assert!(text.ends_with('\n'), "the report must end with a newline");
+    let report = read_failure_report(work);
+    let reported = report["failures"].as_array().unwrap();
+    assert_eq!(reported.len(), 2);
+    assert_eq!(reported[0]["name"], "aaa-dep==1.0.0");
+    assert_eq!(reported[0]["version"], "1.0.0");
+    assert_eq!(reported[0]["phase"], "build");
+    assert_eq!(reported[0]["error_type"], "build-failed");
+    assert!(reported[0]["message"].as_str().unwrap().contains("boom"));
+    assert_eq!(reported[1]["name"], "consumer==1.0.0");
+    assert_eq!(reported[1]["version"], "1.0.0");
+    assert_eq!(reported[1]["phase"], "build");
+    assert_eq!(reported[1]["error_type"], "skipped-runtime-dependent");
+
+    // Assert: the unrelated package built; the failed and skipped ones did not.
+    assert!(
+        work.join("index/zzz_independent-1.0.0-0-py3-none-any.whl")
+            .is_file(),
+        "an unrelated package must still build in best-effort mode"
+    );
+    assert!(!work.join("index/aaa_dep-1.0.0-0-py3-none-any.whl").exists());
+    assert!(
+        !work
+            .join("index/consumer-1.0.0-0-py3-none-any.whl")
+            .exists(),
+        "a runtime dependent of a failed package must be skipped"
+    );
+}
+
+#[tokio::test]
+async fn test_runtime_dep_failure_default_hard_stop() {
+    // Arrange: a failing package that a consumer requires at runtime only.
+    let fixture = setup(&[
+        PackageSpec {
+            name: "aaa-dep",
+            project_name: "aaa-dep",
+            requires: &[],
+        },
+        PackageSpec {
+            name: "consumer",
+            project_name: "consumer",
+            requires: &["aaa-dep==1.0.0"],
+        },
+    ]);
+    let work = fixture.work();
+    let settings_dir = fail_settings("aaa-dep", "boom");
+
+    // Act: without --best-effort, a runtime dependency failure hard-stops.
+    let err = build_with_options(
+        work,
+        &hermetic_settings(),
+        Some(settings_dir.path()),
+        false,
+        &options_with_mode(1, false),
+    )
+    .await
+    .unwrap_err();
+
+    // Assert
+    assert!(format!("{err:#}").contains("aaa-dep"), "{err:#}");
+    assert!(
+        !work
+            .join("index/consumer-1.0.0-0-py3-none-any.whl")
+            .exists(),
+        "the run must stop before building the runtime dependent"
+    );
+}
+
+#[tokio::test]
+async fn test_hard_stop_cancels_unstarted() {
+    // Arrange: three independent packages. The first fails, the second is slow
+    // and in flight, and the third is queued behind the two worker slots.
+    let fixture = setup(&[
+        PackageSpec {
+            name: "aaa-fail",
+            project_name: "aaa-fail",
+            requires: &[],
+        },
+        PackageSpec {
+            name: "bbb-slow",
+            project_name: "bbb-slow",
+            requires: &[],
+        },
+        PackageSpec {
+            name: "ccc-queued",
+            project_name: "ccc-queued",
+            requires: &[],
+        },
+    ]);
+    let work = fixture.work();
+    write_sleep(work, "bbb-slow", 1.0);
+    for name in ["aaa-fail", "bbb-slow", "ccc-queued"] {
+        write_started_marker(work, name);
+    }
+    let settings_dir = fail_settings("aaa-fail", "boom");
+
+    // Act
+    let err = build_with_options(
+        work,
+        &hermetic_settings(),
+        Some(settings_dir.path()),
+        false,
+        &options_with_mode(2, false),
+    )
+    .await
+    .unwrap_err();
+
+    // Assert: the run failed, and the in-flight build drained to completion, so
+    // no process is left running after the stage returns.
+    assert!(format!("{err:#}").contains("aaa-fail"), "{err:#}");
+    assert!(
+        work.join("index/bbb_slow-1.0.0-0-py3-none-any.whl")
+            .is_file(),
+        "the in-flight build must finish during the drain"
+    );
+    assert!(
+        read_started_marker(work, "aaa-fail").contains("get-requires-for-build-wheel"),
+        "the failing package must have started"
+    );
+    assert!(
+        read_started_marker(work, "bbb-slow").contains("build-wheel"),
+        "the in-flight package must have reached its wheel hook"
+    );
+
+    // Assert: the queued package never started and left no artifacts.
+    assert_eq!(
+        read_started_marker(work, "ccc-queued"),
+        "",
+        "a queued package must never start after a hard stop"
+    );
+    assert!(
+        !work
+            .join("index/ccc_queued-1.0.0-0-py3-none-any.whl")
+            .exists(),
+        "the queued package must not produce a wheel"
+    );
 }

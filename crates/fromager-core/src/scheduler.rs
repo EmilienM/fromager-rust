@@ -12,22 +12,41 @@
 //! decides what runs when. State-file writes happen inside the package task
 //! under a shared mutex, so concurrent completions serialize their writes.
 //!
+//! Failure semantics are role based. When a package fails, the packages that
+//! need its wheel at build time cannot be built and hard-stop the run, in both
+//! modes. Packages that only consume it at runtime are skipped and recorded in
+//! `work-dir/partial-failures.json` when best-effort mode is on; otherwise they
+//! hard-stop the run too. A hard stop drains the in-flight builds (their wheels
+//! and graph edges are not lost) and starts nothing new.
+//!
 //! Determinism: `graph.json` is a keyed map, so its content is independent of
 //! completion order. `build-order.json` records completion order, matching
 //! fromager. With `max_workers == 1` the ready queue is install-position ordered
 //! among the currently ready packages.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::build::{BuildContext, SharedState, build_package};
+use crate::build::{
+    BuildContext, BuildOutcome, FailureRecord, FailureReport, PARTIAL_FAILURES_FILE, SharedState,
+    build_package, write_atomic,
+};
 use crate::graph::{BuildGraph, ReqType};
 use crate::plan::{Plan, PlanPackage};
 use crate::requirements::canonicalize;
+
+/// Phase recorded for outcomes observed by this stage.
+const BUILD_PHASE: &str = "build";
+/// Classification of a package whose own build failed.
+const ERROR_BUILD_FAILED: &str = "build-failed";
+/// Classification of a package skipped because a runtime dependency failed.
+const ERROR_SKIPPED_RUNTIME: &str = "skipped-runtime-dependent";
 
 /// Whether `req_type` is a build-time requirement edge.
 fn is_build_requirement(req_type: ReqType) -> bool {
@@ -37,74 +56,211 @@ fn is_build_requirement(req_type: ReqType) -> bool {
     )
 }
 
-/// Map every planned package to the planned packages it needs at build time.
+/// The planned-package graph as the scheduler needs it.
+struct Topology {
+    /// Planned packages each planned package needs at build time.
+    build_dependencies: BTreeMap<String, BTreeSet<String>>,
+    /// For every planned dependency, the planned packages that require it and
+    /// whether at least one of those requirements is a build-time edge.
+    ///
+    /// A pair with both an install and a build edge is recorded as a build
+    /// edge, so a package that builds against another one is never treated as
+    /// a runtime-only consumer.
+    dependents: BTreeMap<String, BTreeMap<String, bool>>,
+}
+
+/// Snapshot the graph topology used for dispatch and failure classification.
 ///
 /// A build edge whose target is not a planned package is ignored: this stage
 /// does not build it, and it is already present in the flat index for the
 /// install to find. Multi-version plans are not supported yet (Task 7), so a
 /// package is identified by its canonical name.
-fn build_dependencies(graph: &BuildGraph, plan: &Plan) -> BTreeMap<String, BTreeSet<String>> {
+fn build_topology(graph: &BuildGraph, plan: &Plan) -> Topology {
     let planned: BTreeSet<String> = plan
         .packages
         .iter()
         .map(|package| canonicalize(&package.name))
         .collect();
-    let mut dependencies: BTreeMap<String, BTreeSet<String>> = planned
+    let mut build_dependencies: BTreeMap<String, BTreeSet<String>> = planned
         .iter()
         .map(|name| (name.clone(), BTreeSet::new()))
         .collect();
+    let mut dependents: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
     for package in &plan.packages {
         let parent = canonicalize(&package.name);
         let parent_key = format!("{parent}=={}", package.version);
         let Some(node) = graph.node(&parent_key) else {
             continue;
         };
-        let entry = dependencies.entry(parent).or_default();
         for edge in &node.edges {
-            if !is_build_requirement(edge.req_type) {
+            let Some(dependency) = graph.node(&edge.key) else {
+                continue;
+            };
+            let target = &dependency.canonicalized_name;
+            if !planned.contains(target) {
                 continue;
             }
-            if let Some(dependency) = graph.node(&edge.key) {
-                let name = &dependency.canonicalized_name;
-                if planned.contains(name) {
-                    entry.insert(name.clone());
-                }
+            let build = is_build_requirement(edge.req_type);
+            // Top-level edges live on the synthetic root, so a package node's
+            // remaining non-build edges are install edges.
+            if !build && edge.req_type != ReqType::Install {
+                continue;
+            }
+            if build {
+                build_dependencies
+                    .entry(parent.clone())
+                    .or_default()
+                    .insert(target.clone());
+            }
+            let existing = dependents
+                .entry(target.clone())
+                .or_default()
+                .entry(parent.clone())
+                .or_insert(false);
+            *existing |= build;
+        }
+    }
+    Topology {
+        build_dependencies,
+        dependents,
+    }
+}
+
+/// How a package is affected by a failure elsewhere in the graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureRole {
+    /// Needs the wheel of a failed or skipped package at build time, so it
+    /// cannot build: hard stop in every mode.
+    BuildDependent,
+    /// Consumes a failed or skipped package at runtime only: skipped and
+    /// recorded in best-effort mode, hard-stop otherwise.
+    RuntimeDependent,
+}
+
+/// Classify every planned package affected by `failures`.
+///
+/// Returns each affected package with its role and the affected dependency that
+/// caused it. A package reachable through a build-time edge is a
+/// build-dependent; build-dependent wins over runtime-dependent when both apply.
+/// The walk is transitive: a runtime dependent of a skipped package is skipped
+/// too, and a build dependent of any affected package is a hard stop.
+fn affected_packages(
+    failures: &BTreeSet<String>,
+    dependents: &BTreeMap<String, BTreeMap<String, bool>>,
+) -> BTreeMap<String, (FailureRole, String)> {
+    let mut roles: BTreeMap<String, (FailureRole, String)> = BTreeMap::new();
+    let mut queue: VecDeque<String> = failures.iter().cloned().collect();
+    while let Some(node) = queue.pop_front() {
+        let Some(parents) = dependents.get(&node) else {
+            continue;
+        };
+        for (parent, &build) in parents {
+            if failures.contains(parent) {
+                continue;
+            }
+            let role = if build {
+                FailureRole::BuildDependent
+            } else {
+                FailureRole::RuntimeDependent
+            };
+            let upgrade = match roles.get(parent).map(|(role, _)| *role) {
+                None => true,
+                Some(FailureRole::RuntimeDependent) => role == FailureRole::BuildDependent,
+                Some(FailureRole::BuildDependent) => false,
+            };
+            if upgrade {
+                roles.insert(parent.clone(), (role, node.clone()));
+                queue.push_back(parent.clone());
             }
         }
     }
-    dependencies
+    roles
+}
+
+/// Build the failure row for a package whose own build failed.
+fn build_failure_record(package: &PlanPackage, error: &anyhow::Error) -> FailureRecord {
+    failure_record(package, ERROR_BUILD_FAILED, format!("{error:#}"))
+}
+
+/// Build the failure row for a package skipped because a runtime dependency
+/// could not be built.
+fn skipped_record(package: &PlanPackage, cause: &str) -> FailureRecord {
+    failure_record(
+        package,
+        ERROR_SKIPPED_RUNTIME,
+        format!("skipped because runtime dependency {cause} could not be built"),
+    )
+}
+
+/// Build a failure row in fromager's shape from a planned package.
+fn failure_record(package: &PlanPackage, error_type: &str, message: String) -> FailureRecord {
+    let canonical = canonicalize(&package.name);
+    FailureRecord {
+        name: format!("{canonical}=={}", package.version),
+        version: Some(package.version.to_string()),
+        phase: BUILD_PHASE.to_owned(),
+        error_type: error_type.to_owned(),
+        message,
+    }
+}
+
+/// Write `work-dir/partial-failures.json`, or remove it when nothing failed.
+///
+/// The rows are keyed by name, so the map's iteration order already matches
+/// fromager's name-sorted report.
+fn write_failure_report(work_dir: &Path, failures: &BTreeMap<String, FailureRecord>) -> Result<()> {
+    let path = work_dir.join(PARTIAL_FAILURES_FILE);
+    if failures.is_empty() {
+        return match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err).with_context(|| format!("removing {}", path.display())),
+        };
+    }
+    let report = FailureReport {
+        failures: failures.values().cloned().collect(),
+    };
+    let mut contents =
+        serde_json::to_string_pretty(&report).context("serializing the failure report")?;
+    contents.push('\n');
+    write_atomic(&path, contents.as_bytes())
 }
 
 /// Run the build stage with continuous dispatch.
 ///
 /// `state` holds the graph and the output files; `context` holds the immutable
-/// per-run inputs. On the first package failure the scheduler starts nothing
-/// new and waits for the running builds to finish, then returns the failure, so
-/// a completed build never loses its wheel or graph edges to an abort.
+/// per-run inputs. A package failure hard-stops the run, except in best-effort
+/// mode when every affected package is a runtime-only dependent: those are
+/// skipped and recorded, unrelated packages keep building, and the run returns
+/// [`BuildOutcome::PartialFailures`]. A hard stop starts nothing new and waits
+/// for the running builds to finish, then returns the failure, so a completed
+/// build never loses its wheel or graph edges to an abort.
 pub(crate) async fn run(
     state: Arc<Mutex<SharedState>>,
     plan: &Plan,
     context: Arc<BuildContext>,
-) -> Result<()> {
+) -> Result<BuildOutcome> {
     let packages: BTreeMap<String, PlanPackage> = plan
         .packages
         .iter()
         .map(|package| (canonicalize(&package.name), package.clone()))
         .collect();
     let total = packages.len();
+    // A report left by an earlier run must never describe this one.
+    write_failure_report(&context.work_dir, &BTreeMap::new())?;
     if total == 0 {
-        return Ok(());
+        return Ok(BuildOutcome::Complete);
     }
 
     // Snapshot the topology before workers mutate the graph with their own
     // build edges. Edges discovered while building cannot gate a dispatch that
     // already happened; the build-system edges recorded by prepare are the ones
     // known ahead of time.
-    let (order, dependencies) = {
+    let (order, topology) = {
         let graph = state.lock().unwrap_or_else(PoisonError::into_inner);
         (
             graph.graph.build_order()?,
-            build_dependencies(&graph.graph, plan),
+            build_topology(&graph.graph, plan),
         )
     };
     let position: BTreeMap<&str, usize> = order
@@ -113,14 +269,15 @@ pub(crate) async fn run(
         .map(|(index, name)| (name.as_str(), index))
         .collect();
 
-    let mut remaining: BTreeMap<String, usize> = dependencies
+    let mut remaining: BTreeMap<String, usize> = topology
+        .build_dependencies
         .iter()
         .map(|(name, deps)| (name.clone(), deps.len()))
         .collect();
-    let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (name, deps) in &dependencies {
+    let mut build_dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, deps) in &topology.build_dependencies {
         for dependency in deps {
-            dependents
+            build_dependents
                 .entry(dependency.clone())
                 .or_default()
                 .push(name.clone());
@@ -139,11 +296,15 @@ pub(crate) async fn run(
     let semaphore = Arc::new(Semaphore::new(workers));
     let mut tasks: JoinSet<(String, Result<()>)> = JoinSet::new();
     let mut in_flight = 0usize;
-    let mut completed = 0usize;
+    let mut settled = 0usize;
+    let mut started: BTreeSet<String> = BTreeSet::new();
+    let mut skipped: BTreeSet<String> = BTreeSet::new();
+    let mut failed: BTreeSet<String> = BTreeSet::new();
+    let mut failures: BTreeMap<String, FailureRecord> = BTreeMap::new();
     let mut failure: Option<anyhow::Error> = None;
 
     loop {
-        if completed == total {
+        if settled == total {
             break;
         }
         if failure.is_some() {
@@ -155,10 +316,12 @@ pub(crate) async fn run(
         if in_flight == 0 && ready.is_empty() {
             // Nothing is running and nothing is ready, yet packages remain:
             // the build-dependency edges contain a cycle the install-order
-            // sort cannot see. Fail instead of waiting forever.
+            // sort cannot see. Fail instead of waiting forever. Already
+            // skipped packages are settled, so they are not part of the
+            // backlog.
             let stuck: Vec<&str> = remaining
                 .iter()
-                .filter(|(_, count)| **count > 0)
+                .filter(|(name, count)| **count > 0 && !skipped.contains(*name))
                 .map(|(name, _)| name.as_str())
                 .collect();
             bail!(
@@ -185,17 +348,56 @@ pub(crate) async fn run(
                 };
                 match result {
                     Ok(()) => {
-                        completed += 1;
-                        for dependent in dependents.get(&name).into_iter().flatten() {
+                        settled += 1;
+                        for dependent in build_dependents.get(&name).into_iter().flatten() {
                             if let Some(count) = remaining.get_mut(dependent) {
                                 *count -= 1;
-                                if *count == 0 {
+                                if *count == 0 && !skipped.contains(dependent) {
                                     ready.insert((position_of(dependent), dependent.clone()));
                                 }
                             }
                         }
                     }
-                    Err(err) => failure = Some(err),
+                    Err(err) => {
+                        settled += 1;
+                        failed.insert(name.clone());
+                        if let Some(package) = packages.get(&name) {
+                            let record = build_failure_record(package, &err);
+                            failures.insert(record.name.clone(), record);
+                        }
+                        if context.options.best_effort {
+                            let roles = affected_packages(&failed, &topology.dependents);
+                            let build_dependent = roles
+                                .values()
+                                .any(|(role, _)| *role == FailureRole::BuildDependent);
+                            if build_dependent {
+                                // A build dependent cannot build without the
+                                // failed wheel: role rule wins over best-effort.
+                                failure = Some(err);
+                            } else {
+                                for (skip_name, (role, cause)) in roles {
+                                    if role != FailureRole::RuntimeDependent
+                                        || started.contains(&skip_name)
+                                        || skipped.contains(&skip_name)
+                                    {
+                                        // Already running builds finish; only
+                                        // not-yet-started consumers are skipped.
+                                        continue;
+                                    }
+                                    let Some(package) = packages.get(&skip_name) else {
+                                        continue;
+                                    };
+                                    let record = skipped_record(package, &cause);
+                                    failures.insert(record.name.clone(), record);
+                                    ready.remove(&(position_of(&skip_name), skip_name.clone()));
+                                    skipped.insert(skip_name);
+                                    settled += 1;
+                                }
+                            }
+                        } else {
+                            failure = Some(err);
+                        }
+                    }
                 }
             }
             permit = semaphore.clone().acquire_owned(), if !ready.is_empty() => {
@@ -211,6 +413,11 @@ pub(crate) async fn run(
                     failure = Some(anyhow::anyhow!("the ready queue is empty"));
                     continue;
                 };
+                // Skipped packages are removed from the ready queue when they
+                // are recorded; this guard keeps a late insertion harmless.
+                if skipped.contains(&name) {
+                    continue;
+                }
                 let Some(package) = packages.get(&name) else {
                     failure = Some(anyhow::anyhow!("package {name} is missing from the plan"));
                     continue;
@@ -218,6 +425,7 @@ pub(crate) async fn run(
                 let package = package.clone();
                 let context = Arc::clone(&context);
                 let state = Arc::clone(&state);
+                started.insert(name.clone());
                 in_flight += 1;
                 tasks.spawn(async move {
                     let result = build_package(&package, &context, &state)
@@ -232,16 +440,20 @@ pub(crate) async fn run(
         }
     }
 
+    let outcome = if failures.is_empty() {
+        BuildOutcome::Complete
+    } else {
+        BuildOutcome::PartialFailures(failures.values().cloned().collect())
+    };
+    let report = write_failure_report(&context.work_dir, &failures);
     if let Some(err) = failure {
+        if let Err(report_err) = report {
+            return Err(err.context(format!(
+                "writing {PARTIAL_FAILURES_FILE} also failed: {report_err:#}"
+            )));
+        }
         return Err(err);
     }
-    ensure_all_built(completed, total)
-}
-
-/// Report an internal scheduling inconsistency.
-fn ensure_all_built(completed: usize, total: usize) -> Result<()> {
-    if completed != total {
-        bail!("the scheduler completed {completed} of {total} packages");
-    }
-    Ok(())
+    report?;
+    Ok(outcome)
 }

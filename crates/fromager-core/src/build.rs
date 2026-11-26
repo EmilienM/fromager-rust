@@ -31,6 +31,9 @@ use crate::uv::{
 };
 use crate::wheel::{add_dist_info_file, parse_wheel_filename, repack_wheel, unpack_wheel};
 
+/// Name of the machine-readable failure report inside the work directory.
+pub const PARTIAL_FAILURES_FILE: &str = "partial-failures.json";
+
 /// Default timeout of one PEP 517 hook subprocess: 30 minutes.
 ///
 /// A hook that hangs would otherwise pin a worker forever. Tests shrink it
@@ -282,6 +285,44 @@ fn shim_path() -> Result<PathBuf> {
     bail!("cannot locate shim/pep517_shim.py; set {SHIM_PATH_ENV} to its path")
 }
 
+/// One row of `work-dir/partial-failures.json`, in fromager's shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureRecord {
+    /// `name==version`, or the bare name when the version is unknown.
+    pub name: String,
+    /// Resolved version, `None` when unresolved.
+    pub version: Option<String>,
+    /// Pipeline phase that recorded the failure, such as `build`.
+    pub phase: String,
+    /// Short classification, such as `build-failed` or
+    /// `skipped-runtime-dependent`.
+    pub error_type: String,
+    /// Human-readable error message.
+    pub message: String,
+}
+
+/// The document written to `work-dir/partial-failures.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureReport {
+    /// Recorded failures, sorted by [`FailureRecord::name`].
+    pub failures: Vec<FailureRecord>,
+}
+
+/// How a build run ended.
+///
+/// A `Result<BuildOutcome>` keeps the three CLI cases distinct instead of
+/// collapsing them into `Result<()>`: [`BuildOutcome::Complete`] maps to exit
+/// 0, [`BuildOutcome::PartialFailures`] to exit 3, and an `Err` is a hard
+/// failure (exit 1). The CLI owns the numeric mapping; the scheduler decides
+/// the roles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildOutcome {
+    /// Every planned package built successfully.
+    Complete,
+    /// A best-effort run finished with recorded failures, sorted by name.
+    PartialFailures(Vec<FailureRecord>),
+}
+
 /// Options controlling how the build stage runs.
 #[derive(Debug, Clone)]
 pub struct BuildOptions {
@@ -295,6 +336,12 @@ pub struct BuildOptions {
     /// Defaults to [`DEFAULT_SHIM_TIMEOUT`]. Tests shrink it to exercise the
     /// timeout path without waiting.
     pub shim_timeout: Duration,
+    /// Whether runtime-only dependents of a failed package are skipped and
+    /// recorded instead of hard-stopping the run.
+    ///
+    /// Build-time dependents of a failed package hard-stop the run in both
+    /// modes, because they cannot build without the failed package's wheel.
+    pub best_effort: bool,
 }
 
 impl Default for BuildOptions {
@@ -302,6 +349,7 @@ impl Default for BuildOptions {
         Self {
             max_workers: default_max_workers(),
             shim_timeout: DEFAULT_SHIM_TIMEOUT,
+            best_effort: false,
         }
     }
 }
@@ -376,7 +424,7 @@ pub async fn build(
     settings: &Settings,
     settings_dir: Option<&Path>,
     offline: bool,
-) -> Result<()> {
+) -> Result<BuildOutcome> {
     build_with_options(
         work_dir,
         settings,
@@ -400,7 +448,7 @@ pub async fn build_with_options(
     settings_dir: Option<&Path>,
     offline: bool,
     options: &BuildOptions,
-) -> Result<()> {
+) -> Result<BuildOutcome> {
     ensure!(
         options.max_workers >= 1,
         "the number of build workers must be at least 1"
@@ -906,7 +954,9 @@ fn write_build_order(path: &Path, entries: &[BuildOrderEntry]) -> Result<()> {
 }
 
 /// Write `contents` to `path` through a temporary sibling and a rename.
-fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+///
+/// Shared with the scheduler, which writes the failure report the same way.
+pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()

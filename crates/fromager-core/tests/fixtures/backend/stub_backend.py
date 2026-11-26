@@ -18,10 +18,21 @@ SLEEP_FILE = "sleep.txt"
 # Absolute path of a wheel that must already exist, proving a build dependency
 # finished before this package started.
 REQUIRE_INDEX_FILE = "require_index.txt"
+# Marker the tests pre-create empty: each hook appends its name, proving the
+# package started. A package that never starts keeps the file empty.
+STARTED_FILE = "started.txt"
 
 # Distinct requirement sets so tests can tell which hook supplied which set.
 WHEEL_REQUIREMENTS = ["stub-dep>=1"]
 SDIST_REQUIREMENTS = ["stub-sdep>=2"]
+
+
+def _record_start(hook):
+    """Append `hook` to started.txt when the tests created the marker."""
+    if not os.path.isfile(STARTED_FILE):
+        return
+    with open(STARTED_FILE, "a", encoding="utf-8") as fh:
+        fh.write(hook + "\n")
 
 
 def _maybe_fail():
@@ -95,16 +106,19 @@ def _record_config_settings(directory, hook, config_settings):
 
 
 def get_requires_for_build_wheel(config_settings=None):
+    _record_start("get-requires-for-build-wheel")
     _maybe_require_index()
     return list(WHEEL_REQUIREMENTS)
 
 
 def get_requires_for_build_sdist(config_settings=None):
+    _record_start("get-requires-for-build-sdist")
     _maybe_require_index()
     return list(SDIST_REQUIREMENTS)
 
 
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    _record_start("build-wheel")
     _record_config_settings(wheel_directory, "build-wheel", config_settings)
     print("stub backend: building wheel")
     _maybe_require_index()
@@ -133,6 +147,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
 
 
 def build_sdist(sdist_directory, config_settings=None):
+    _record_start("build-sdist")
     _record_config_settings(sdist_directory, "build-sdist", config_settings)
     _maybe_require_index()
     _maybe_fail()

@@ -1,10 +1,11 @@
 //! Command-line interface for fromage-rust.
 
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use fromager_core::build::{BuildOptions, build_with_options};
+use fromager_core::build::{BuildOptions, BuildOutcome, PARTIAL_FAILURES_FILE, build_with_options};
 use fromager_core::config::{Settings, load_settings};
 use fromager_core::finish::finish;
 use fromager_core::graph::{BuildGraph, GRAPH_FILE};
@@ -17,6 +18,10 @@ mod e2e;
 
 /// Settings file read when present.
 const DEFAULT_SETTINGS_FILE: &str = "settings.yaml";
+/// Exit code of a best-effort run that completed with recorded failures.
+///
+/// 0 is success, 1 a hard failure, and 2 a clap usage error.
+const EXIT_PARTIAL_FAILURES: u8 = 3;
 
 /// Build Python wheels from source.
 #[derive(Debug, Parser)]
@@ -108,6 +113,12 @@ struct BuildArgs {
     /// Defaults to the number of available CPUs.
     #[arg(long)]
     max_workers: Option<usize>,
+    /// Skip runtime-only dependents of a failed package instead of stopping.
+    ///
+    /// The failures are recorded in `work-dir/partial-failures.json` and the
+    /// command exits 3. A build-time dependency failure still hard-stops.
+    #[arg(long)]
+    best_effort: bool,
 }
 
 /// Arguments for the finish stage.
@@ -152,25 +163,54 @@ struct RunArgs {
     /// Defaults to the number of available CPUs.
     #[arg(long)]
     max_workers: Option<usize>,
+    /// Skip runtime-only dependents of a failed package instead of stopping.
+    ///
+    /// The failures are recorded in `work-dir/partial-failures.json` and the
+    /// command exits 3. A build-time dependency failure still hard-stops.
+    #[arg(long)]
+    best_effort: bool,
     /// Strict `name==version` pins.
     #[arg(required = true)]
     pins: Vec<String>,
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
     let cli = Cli::parse();
-    match cli.command {
+    let outcome = match cli.command {
         Command::Plan(args) => run_plan(args).await,
         Command::Prepare(args) => run_prepare(args).await,
         Command::Build(args) => run_build(args).await,
         Command::Finish(args) => run_finish(args).await,
         Command::Run(args) => run_pipeline(args).await,
+    };
+    match &outcome {
+        Ok(BuildOutcome::PartialFailures(failures)) => eprintln!(
+            "build completed with {} recorded failure(s); see {}",
+            failures.len(),
+            PARTIAL_FAILURES_FILE
+        ),
+        Err(err) => eprintln!("error: {err:#}"),
+        Ok(BuildOutcome::Complete) => {}
+    }
+    ExitCode::from(exit_code(&outcome))
+}
+
+/// Map a build outcome to the process exit code.
+///
+/// 0 is a complete run, 1 a hard failure, and 3 a best-effort run that
+/// completed with recorded failures. Clap reports usage errors with 2 before
+/// reaching this mapping.
+fn exit_code(outcome: &Result<BuildOutcome>) -> u8 {
+    match outcome {
+        Ok(BuildOutcome::Complete) => 0,
+        Ok(BuildOutcome::PartialFailures(_)) => EXIT_PARTIAL_FAILURES,
+        Err(_) => 1,
     }
 }
 
 /// Run the plan stage.
-async fn run_plan(args: PlanArgs) -> Result<()> {
+async fn run_plan(args: PlanArgs) -> Result<BuildOutcome> {
     let settings = load_cli_settings(args.settings_file.as_deref())?;
     ensure_settings_dir(args.settings_dir.as_deref())?;
     let constraints = load_constraints(&args.constraints)?;
@@ -180,23 +220,24 @@ async fn run_plan(args: PlanArgs) -> Result<()> {
     for package in &plan.packages {
         println!("{}=={}", package.name, package.version);
     }
-    Ok(())
+    Ok(BuildOutcome::Complete)
 }
 
 /// Run the prepare stage.
-async fn run_prepare(args: PrepareArgs) -> Result<()> {
+async fn run_prepare(args: PrepareArgs) -> Result<BuildOutcome> {
     let settings = load_cli_settings(args.settings_file.as_deref())?;
     ensure_settings_dir(args.settings_dir.as_deref())?;
     ensure_patches_dir(args.patches_dir.as_deref())?;
-    prepare(&args.work_dir, &settings, args.patches_dir.as_deref()).await
+    prepare(&args.work_dir, &settings, args.patches_dir.as_deref()).await?;
+    Ok(BuildOutcome::Complete)
 }
 
 /// Run the build stage.
-async fn run_build(args: BuildArgs) -> Result<()> {
+async fn run_build(args: BuildArgs) -> Result<BuildOutcome> {
     let settings = load_cli_settings(args.settings_file.as_deref())?;
     ensure_settings_dir(args.settings_dir.as_deref())?;
     ensure_patches_dir(args.patches_dir.as_deref())?;
-    let options = build_options(args.max_workers)?;
+    let options = build_options(args.max_workers, args.best_effort)?;
     build_with_options(
         &args.work_dir,
         &settings,
@@ -208,12 +249,17 @@ async fn run_build(args: BuildArgs) -> Result<()> {
 }
 
 /// Run the finish stage.
-async fn run_finish(args: FinishArgs) -> Result<()> {
-    finish(&args.work_dir, &args.artifact_dir).await
+async fn run_finish(args: FinishArgs) -> Result<BuildOutcome> {
+    finish(&args.work_dir, &args.artifact_dir).await?;
+    Ok(BuildOutcome::Complete)
 }
 
 /// Run every stage in sequence, printing a one-line summary per stage.
-async fn run_pipeline(args: RunArgs) -> Result<()> {
+///
+/// A best-effort build that recorded failures cannot be collected: `finish`
+/// requires a wheel for every planned package. The build outcome is returned
+/// unchanged so the composite propagates exit code 3.
+async fn run_pipeline(args: RunArgs) -> Result<BuildOutcome> {
     let settings = load_cli_settings(args.settings_file.as_deref())?;
     ensure_settings_dir(args.settings_dir.as_deref())?;
     ensure_patches_dir(args.patches_dir.as_deref())?;
@@ -226,8 +272,8 @@ async fn run_pipeline(args: RunArgs) -> Result<()> {
     prepare(&args.work_dir, &settings, args.patches_dir.as_deref()).await?;
     println!("prepare: {} packages", plan.packages.len());
 
-    let options = build_options(args.max_workers)?;
-    build_with_options(
+    let options = build_options(args.max_workers, args.best_effort)?;
+    let outcome = build_with_options(
         &args.work_dir,
         &settings,
         args.settings_dir.as_deref(),
@@ -235,11 +281,22 @@ async fn run_pipeline(args: RunArgs) -> Result<()> {
         &options,
     )
     .await?;
-    println!("build: {} packages", plan.packages.len());
-
-    finish(&args.work_dir, &args.artifact_dir).await?;
-    println!("finish: artifacts in {}", args.artifact_dir.display());
-    Ok(())
+    match &outcome {
+        BuildOutcome::Complete => {
+            println!("build: {} packages", plan.packages.len());
+            finish(&args.work_dir, &args.artifact_dir).await?;
+            println!("finish: artifacts in {}", args.artifact_dir.display());
+        }
+        BuildOutcome::PartialFailures(failures) => {
+            println!(
+                "build: {} packages, {} failure(s) recorded",
+                plan.packages.len(),
+                failures.len()
+            );
+            println!("finish: skipped because the build recorded failures");
+        }
+    }
+    Ok(outcome)
 }
 
 /// Resolve, write `plan.lock`, and write `graph.json`.
@@ -296,12 +353,30 @@ fn load_cli_settings(explicit: Option<&Path>) -> Result<Settings> {
     }
 }
 
-/// Build options from the `--max-workers` flag, defaulting to the CPU count.
-fn build_options(max_workers: Option<usize>) -> Result<BuildOptions> {
+/// Build options from the `--max-workers` and `--best-effort` flags.
+///
+/// `--max-workers` defaults to the CPU count.
+fn build_options(max_workers: Option<usize>, best_effort: bool) -> Result<BuildOptions> {
     let mut options = BuildOptions::default();
     if let Some(workers) = max_workers {
         ensure!(workers >= 1, "--max-workers must be at least 1");
         options.max_workers = workers;
     }
+    options.best_effort = best_effort;
     Ok(options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_exit_code_mapping() {
+        assert_eq!(exit_code(&Ok(BuildOutcome::Complete)), 0);
+        assert_eq!(
+            exit_code(&Ok(BuildOutcome::PartialFailures(Vec::new()))),
+            EXIT_PARTIAL_FAILURES
+        );
+        assert_eq!(exit_code(&Err(anyhow::anyhow!("boom"))), 1);
+    }
 }
