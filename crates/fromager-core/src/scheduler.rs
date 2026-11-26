@@ -23,6 +23,15 @@
 //! completion order. `build-order.json` records completion order, matching
 //! fromager. With `max_workers == 1` the ready queue is install-position ordered
 //! among the currently ready packages.
+//!
+//! Heavy builds share the pipeline through a single-permit lane. A package
+//! whose settings set `build_options.heavy` holds the lane for its whole build,
+//! so two heavy builds never overlap, while ordinary builds keep taking worker
+//! slots next to it. Dispatch only hands the lane to a heavy package when it is
+//! free: a waiting heavy package holds no worker slot, and the ready queue is
+//! scanned past it, so a heavy package blocks neither the ordinary lane nor
+//! itself. The lane is released when the heavy build's task ends, which is the
+//! same moment the scheduler learns it may start the next heavy package.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -37,6 +46,7 @@ use crate::build::{
     BuildContext, BuildOutcome, FailureRecord, FailureReport, PARTIAL_FAILURES_FILE, SharedState,
     build_package, write_atomic,
 };
+use crate::config::load_package_settings;
 use crate::graph::{BuildGraph, ReqType};
 use crate::plan::{Plan, PlanPackage};
 use crate::requirements::canonicalize;
@@ -54,6 +64,62 @@ fn is_build_requirement(req_type: ReqType) -> bool {
         req_type,
         ReqType::BuildSystem | ReqType::BuildBackend | ReqType::BuildSdist
     )
+}
+
+/// Canonical names of the planned packages configured as heavy builds.
+///
+/// The flag lives in each package's settings file and defaults to off. It is
+/// read before dispatch because the scheduler must know whether a package needs
+/// the heavy lane before it takes a worker slot for it.
+fn heavy_packages(plan: &Plan, settings_dir: Option<&Path>) -> Result<BTreeSet<String>> {
+    let Some(dir) = settings_dir else {
+        return Ok(BTreeSet::new());
+    };
+    let mut heavy = BTreeSet::new();
+    for package in &plan.packages {
+        let canonical = canonicalize(&package.name);
+        if load_package_settings(dir, &canonical)?.build_options.heavy {
+            heavy.insert(canonical);
+        }
+    }
+    Ok(heavy)
+}
+
+/// Whether the scheduler may start `name` now.
+///
+/// A heavy package needs the free heavy lane; an ordinary package never does.
+/// Skipping a waiting heavy package instead of blocking on it keeps ordinary
+/// dispatch independent of the heavy lane.
+fn dispatchable(name: &str, heavy: &BTreeSet<String>, heavy_free: bool) -> bool {
+    heavy_free || !heavy.contains(name)
+}
+
+/// The next ready package the scheduler may start now, in install order.
+fn next_dispatchable<'a>(
+    ready: &'a BTreeSet<(usize, String)>,
+    heavy: &BTreeSet<String>,
+    heavy_free: bool,
+) -> Option<&'a str> {
+    ready
+        .iter()
+        .map(|(_, name)| name.as_str())
+        .find(|name| dispatchable(name, heavy, heavy_free))
+}
+
+/// Remove and return the next dispatchable ready package, with whether it is
+/// heavy.
+fn take_dispatchable(
+    ready: &mut BTreeSet<(usize, String)>,
+    heavy: &BTreeSet<String>,
+    heavy_free: bool,
+) -> Option<(String, bool)> {
+    let key = ready
+        .iter()
+        .find(|(_, name)| dispatchable(name, heavy, heavy_free))
+        .cloned()?;
+    ready.remove(&key);
+    let is_heavy = heavy.contains(&key.1);
+    Some((key.1, is_heavy))
 }
 
 /// The planned-package graph as the scheduler needs it.
@@ -294,6 +360,11 @@ pub(crate) async fn run(
     // `--max-workers` from building a needlessly large semaphore.
     let workers = context.options.max_workers.min(total).max(1);
     let semaphore = Arc::new(Semaphore::new(workers));
+    // The heavy lane: a single permit that a heavy build holds for its whole
+    // build. Ordinary builds never touch it, and dispatch only grants it while
+    // it is free, so a waiting heavy build holds no worker slot.
+    let heavy_semaphore = Arc::new(Semaphore::new(1));
+    let heavy = heavy_packages(plan, context.settings_dir.as_deref())?;
     let mut tasks: JoinSet<(String, Result<()>)> = JoinSet::new();
     let mut in_flight = 0usize;
     let mut settled = 0usize;
@@ -400,7 +471,7 @@ pub(crate) async fn run(
                     }
                 }
             }
-            permit = semaphore.clone().acquire_owned(), if !ready.is_empty() => {
+            permit = semaphore.clone().acquire_owned(), if next_dispatchable(&ready, &heavy, heavy_semaphore.available_permits() > 0).is_some() => {
                 // A dispatch failure goes through the same drain path as a
                 // package failure. Returning with `?` would drop the `JoinSet`
                 // and abort in-flight builds mid-write; unreachable today, but
@@ -409,7 +480,8 @@ pub(crate) async fn run(
                     failure = Some(anyhow::anyhow!("the build worker semaphore was closed"));
                     continue;
                 };
-                let Some((_, name)) = ready.pop_first() else {
+                let heavy_free = heavy_semaphore.available_permits() > 0;
+                let Some((name, is_heavy)) = take_dispatchable(&mut ready, &heavy, heavy_free) else {
                     failure = Some(anyhow::anyhow!("the ready queue is empty"));
                     continue;
                 };
@@ -422,6 +494,22 @@ pub(crate) async fn run(
                     failure = Some(anyhow::anyhow!("package {name} is missing from the plan"));
                     continue;
                 };
+                // A heavy package takes the lane for its whole build. The guard
+                // above only admits it while the lane is free, and only this
+                // loop takes the lane, so the acquire cannot fail.
+                let heavy_permit = if is_heavy {
+                    match Arc::clone(&heavy_semaphore).try_acquire_owned() {
+                        Ok(lane) => Some(lane),
+                        Err(_) => {
+                            failure = Some(anyhow::anyhow!(
+                                "the heavy build lane was busy for {name} after dispatch admitted it"
+                            ));
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let package = package.clone();
                 let context = Arc::clone(&context);
                 let state = Arc::clone(&state);
@@ -433,6 +521,7 @@ pub(crate) async fn run(
                         .with_context(|| {
                             format!("building {} {}", package.name, package.version)
                         });
+                    drop(heavy_permit);
                     drop(permit);
                     (name, result)
                 });

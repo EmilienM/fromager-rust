@@ -21,6 +21,10 @@ REQUIRE_INDEX_FILE = "require_index.txt"
 # Marker the tests pre-create empty: each hook appends its name, proving the
 # package started. A package that never starts keeps the file empty.
 STARTED_FILE = "started.txt"
+# Marker the tests pre-create empty: build_wheel overwrites it with the start
+# and end timestamps around the hook, so a test can prove whether two builds
+# overlapped.
+INTERVAL_FILE = "interval.txt"
 
 # Distinct requirement sets so tests can tell which hook supplied which set.
 WHEEL_REQUIREMENTS = ["stub-dep>=1"]
@@ -66,6 +70,23 @@ def _maybe_sleep():
         return
     if seconds > 0:
         time.sleep(seconds)
+
+
+def _record_interval():
+    """Run the sleep and, when the marker exists, record its start and end.
+
+    The timestamps land in the source tree, which is the hook's working
+    directory, so concurrent builds never share a file. A test can then tell
+    whether two builds overlapped, independently of the wall clock.
+    """
+    if not os.path.isfile(INTERVAL_FILE):
+        _maybe_sleep()
+        return
+    start = time.monotonic()
+    _maybe_sleep()
+    end = time.monotonic()
+    with open(INTERVAL_FILE, "w", encoding="utf-8") as fh:
+        fh.write(f"{start}\n{end}\n")
 
 
 def _import_requirements(requirements):
@@ -123,7 +144,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     print("stub backend: building wheel")
     _maybe_require_index()
     _maybe_fail()
-    _maybe_sleep()
+    _record_interval()
     name, version = _project_metadata()
     dist = _dist_name(name)
     filename = os.environ.get(RETURN_ENV) or f"{dist}-{version}-py3-none-any.whl"

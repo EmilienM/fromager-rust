@@ -256,6 +256,46 @@ fn write_sleep(work: &Path, name: &str, seconds: f64) {
     fs::write(path, seconds.to_string()).unwrap();
 }
 
+/// Settings directory marking every named package as a heavy build.
+fn heavy_settings(names: &[&str]) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    for name in names {
+        fs::write(
+            dir.path().join(format!("{name}.yaml")),
+            "build_options:\n  heavy: true\n",
+        )
+        .unwrap();
+    }
+    dir
+}
+
+/// Pre-create the marker the stub backend overwrites with the wheel hook's
+/// start and end timestamps.
+fn write_interval_marker(work: &Path, name: &str) {
+    let path = work
+        .join("sources")
+        .join(format!("{name}-1.0.0"))
+        .join("interval.txt");
+    fs::write(path, "").unwrap();
+}
+
+/// Read the wheel hook interval `(start, end)` recorded for `name`.
+///
+/// The values use a system-wide monotonic clock, so intervals recorded by
+/// different build subprocesses compare directly.
+fn read_interval(work: &Path, name: &str) -> (f64, f64) {
+    let path = work
+        .join("sources")
+        .join(format!("{name}-1.0.0"))
+        .join("interval.txt");
+    let contents =
+        fs::read_to_string(&path).unwrap_or_else(|err| panic!("reading {}: {err}", path.display()));
+    let mut lines = contents.lines();
+    let start = lines.next().unwrap().parse().unwrap();
+    let end = lines.next().unwrap().parse().unwrap();
+    (start, end)
+}
+
 /// Make `name`'s backend fail unless `artifact` already exists.
 fn write_require_index(work: &Path, name: &str, artifact: &Path) {
     let path = work
@@ -693,6 +733,113 @@ async fn test_concurrent_builds_overlap() {
     assert!(
         elapsed < Duration::from_millis(3500),
         "two 2s builds must overlap rather than add up, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_heavy_builds_never_overlap() {
+    // Arrange: two heavy packages whose wheel hooks sleep, with two workers so
+    // only the heavy lane can keep them apart.
+    let fixture = setup(&[
+        PackageSpec {
+            name: "heavy-a",
+            project_name: "heavy-a",
+            requires: &[],
+        },
+        PackageSpec {
+            name: "heavy-b",
+            project_name: "heavy-b",
+            requires: &[],
+        },
+    ]);
+    let work = fixture.work();
+    for name in ["heavy-a", "heavy-b"] {
+        write_sleep(work, name, 1.0);
+        write_interval_marker(work, name);
+    }
+    let settings_dir = heavy_settings(&["heavy-a", "heavy-b"]);
+
+    // Act
+    build_with_options(
+        work,
+        &hermetic_settings(),
+        Some(settings_dir.path()),
+        false,
+        &options(2),
+    )
+    .await
+    .unwrap();
+
+    // Assert: both wheels exist and the wheel hooks ran one after the other.
+    assert!(
+        work.join("index/heavy_a-1.0.0-0-py3-none-any.whl")
+            .is_file()
+    );
+    assert!(
+        work.join("index/heavy_b-1.0.0-0-py3-none-any.whl")
+            .is_file()
+    );
+    let (a_start, a_end) = read_interval(work, "heavy-a");
+    let (b_start, b_end) = read_interval(work, "heavy-b");
+    assert!(
+        a_end <= b_start || b_end <= a_start,
+        "two heavy builds must never overlap: heavy-a=({a_start}, {a_end}) \
+         heavy-b=({b_start}, {b_end})"
+    );
+}
+
+#[tokio::test]
+async fn test_ordinary_builds_continue_during_heavy() {
+    // Arrange: one heavy package that sleeps well past a small ordinary one,
+    // with two workers. Only a heavy lane that leaves ordinary dispatch alone
+    // lets the ordinary build finish while the heavy one still runs.
+    let fixture = setup(&[
+        PackageSpec {
+            name: "heavy-a",
+            project_name: "heavy-a",
+            requires: &[],
+        },
+        PackageSpec {
+            name: "small-b",
+            project_name: "small-b",
+            requires: &[],
+        },
+    ]);
+    let work = fixture.work();
+    write_sleep(work, "heavy-a", 1.5);
+    write_sleep(work, "small-b", 0.3);
+    write_interval_marker(work, "heavy-a");
+    write_interval_marker(work, "small-b");
+    let settings_dir = heavy_settings(&["heavy-a"]);
+
+    // Act
+    build_with_options(
+        work,
+        &hermetic_settings(),
+        Some(settings_dir.path()),
+        false,
+        &options(2),
+    )
+    .await
+    .unwrap();
+
+    // Assert: both built, and the ordinary build's window overlaps the heavy
+    // one's. A heavy lane that blocked ordinary dispatch would leave the
+    // ordinary build starting only after the heavy build finished.
+    assert!(
+        work.join("index/heavy_a-1.0.0-0-py3-none-any.whl")
+            .is_file()
+    );
+    assert!(
+        work.join("index/small_b-1.0.0-0-py3-none-any.whl")
+            .is_file()
+    );
+    let (heavy_start, heavy_end) = read_interval(work, "heavy-a");
+    let (small_start, small_end) = read_interval(work, "small-b");
+    assert!(
+        small_start < heavy_end && heavy_start < small_end,
+        "the ordinary build must run while the heavy build holds the lane: \
+         heavy=({heavy_start}, {heavy_end}) small=({small_start}, {small_end})"
     );
 }
 

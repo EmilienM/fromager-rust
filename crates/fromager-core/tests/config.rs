@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use fromager_core::config::{
@@ -110,6 +111,26 @@ fn test_package_settings_env_and_source() {
         settings.env,
         BTreeMap::from([("FOO".to_owned(), "bar".to_owned())])
     );
+}
+
+#[test]
+fn test_package_settings_build_options_heavy() {
+    // Arrange: one file marks its package heavy, the other leaves the field out.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("heavy.yaml"),
+        "build_options:\n  heavy: true\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("plain.yaml"), "env:\n  FOO: bar\n").unwrap();
+
+    // Act
+    let heavy = load_package_settings(dir.path(), "heavy").expect("heavy settings must load");
+    let plain = load_package_settings(dir.path(), "plain").expect("plain settings must load");
+
+    // Assert: heavy is opt-in, and the default is an ordinary build.
+    assert!(heavy.build_options.heavy);
+    assert!(!plain.build_options.heavy);
 }
 
 #[test]

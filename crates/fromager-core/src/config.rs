@@ -82,12 +82,31 @@ pub struct SourceConfig {
     pub provider: SourceProvider,
 }
 
+/// Per-package build options.
+///
+/// Named `PackageBuildOptions` in the settings model because
+/// [`crate::build::BuildOptions`] already describes the run-wide scheduler
+/// options. This type only carries what one package's settings file can say
+/// about how its build is scheduled.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PackageBuildOptions {
+    /// Whether the package is a heavy build.
+    ///
+    /// At most one heavy build runs at a time. Ordinary builds keep running
+    /// next to it, so a heavy package never blocks the other lane and a
+    /// waiting heavy package never blocks ordinary dispatch. Off by default.
+    pub heavy: bool,
+}
+
 /// Per-package settings loaded from `<canonical_name>.yaml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PackageSettings {
     /// Source configuration for the package.
     pub source: SourceConfig,
+    /// Scheduling options for the package's build.
+    pub build_options: PackageBuildOptions,
     /// Extra environment variables set when building the package.
     pub env: BTreeMap<String, String>,
     /// PEP 517 config settings forwarded to the build hooks as
