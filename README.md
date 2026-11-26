@@ -12,7 +12,7 @@ Requires Rust 1.85+ (edition 2024) and `uv` on `PATH`.
 
 ```bash
 cargo build --workspace
-cargo run -p fromage-cli -- --version
+cargo run -p fromager-cli -- --version
 ```
 
 ## Documentation

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use fromage_core::config::{
+use fromager_core::config::{
     IndexConfig, PackageSettings, Settings, SourceProvider, load_package_settings, load_settings,
 };
 

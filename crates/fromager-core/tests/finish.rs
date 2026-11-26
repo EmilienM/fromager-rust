@@ -3,8 +3,8 @@
 use std::fs;
 use std::path::Path;
 
-use fromage_core::finish::finish;
-use fromage_core::plan::{Plan, PlanMode, PlanPackage, write_plan};
+use fromager_core::finish::finish;
+use fromager_core::plan::{Plan, PlanMode, PlanPackage, write_plan};
 use pep440_rs::Version;
 use tempfile::TempDir;
 

@@ -459,13 +459,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "fromage-cli"
+name = "fromager-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
  "flate2",
- "fromage-core",
+ "fromager-core",
  "sha2",
  "tar",
  "tempfile",
@@ -474,7 +474,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "fromage-core"
+name = "fromager-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",

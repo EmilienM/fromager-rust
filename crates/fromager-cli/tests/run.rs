@@ -1,4 +1,4 @@
-//! Hermetic end-to-end test of `fromage run` against a local package index.
+//! Hermetic end-to-end test of `fromager run` against a local package index.
 //!
 //! The index, the source distribution, and every build step are local: uv
 //! resolves through a listener on `127.0.0.1`, the stub backend builds valid
@@ -136,7 +136,7 @@ fn test_run_composite() {
     .unwrap();
 
     // Act: run the whole pipeline through the CLI.
-    let output = Command::new(env!("CARGO_BIN_EXE_fromage"))
+    let output = Command::new(env!("CARGO_BIN_EXE_fromager"))
         .args([
             "run",
             "--settings-file",

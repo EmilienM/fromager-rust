@@ -7,9 +7,9 @@ Rust rewrite of fromager's builder role. Read the [design](docs/superpowers/spec
 | Task | Command |
 | --- | --- |
 | Build | `cargo build --workspace` |
-| Core unit tests | `cargo test -p fromage-core` |
-| CLI tests | `cargo test -p fromage-cli` |
-| E2E tests (real downloads and builds) | `cargo test -p fromage-cli --features e2e` |
+| Core unit tests | `cargo test -p fromager-core` |
+| CLI tests | `cargo test -p fromager-cli` |
+| E2E tests (real downloads and builds) | `cargo test -p fromager-cli --features e2e` |
 | Format | `cargo fmt --all` |
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Full gate before commit | `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` |

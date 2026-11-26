@@ -3,8 +3,8 @@
 use std::fs;
 use std::path::Path;
 
-use fromage_core::index::select_sdist;
-use fromage_core::requirements::canonicalize;
+use fromager_core::index::select_sdist;
+use fromager_core::requirements::canonicalize;
 use pep440_rs::Version;
 
 fn version(text: &str) -> Version {

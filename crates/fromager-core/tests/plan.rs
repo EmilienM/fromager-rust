@@ -3,11 +3,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use fromage_core::config::Settings;
-use fromage_core::plan::{
+use fromager_core::config::Settings;
+use fromager_core::plan::{
     Plan, PlanMode, PlanPackage, parse_uv_lock, read_plan, resolve, write_plan,
 };
-use fromage_core::requirements::{load_constraints, parse_pin};
+use fromager_core::requirements::{load_constraints, parse_pin};
 use pep440_rs::Version;
 
 fn version(text: &str) -> Version {

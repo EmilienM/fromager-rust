@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use fromage_core::requirements::{canonicalize, load_constraints, parse_pin};
+use fromager_core::requirements::{canonicalize, load_constraints, parse_pin};
 use pep440_rs::Version;
 
 fn version(text: &str) -> Version {

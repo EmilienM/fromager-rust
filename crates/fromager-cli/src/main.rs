@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use fromage_core::build::build;
-use fromage_core::config::{Settings, load_settings};
-use fromage_core::finish::finish;
-use fromage_core::graph::BuildGraph;
-use fromage_core::plan::{Plan, resolve, verify_uv, write_plan};
-use fromage_core::prepare::prepare;
-use fromage_core::requirements::{Constraints, Pin, load_constraints, parse_pin};
+use fromager_core::build::build;
+use fromager_core::config::{Settings, load_settings};
+use fromager_core::finish::finish;
+use fromager_core::graph::BuildGraph;
+use fromager_core::plan::{Plan, resolve, verify_uv, write_plan};
+use fromager_core::prepare::prepare;
+use fromager_core::requirements::{Constraints, Pin, load_constraints, parse_pin};
 
 #[cfg(feature = "e2e")]
 mod e2e;
@@ -20,7 +20,7 @@ const DEFAULT_SETTINGS_FILE: &str = "settings.yaml";
 
 /// Build Python wheels from source.
 #[derive(Debug, Parser)]
-#[command(name = "fromage", version, about)]
+#[command(name = "fromager", version, about)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

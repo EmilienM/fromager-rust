@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use fromage_core::unpack::unpack_archive;
+use fromager_core::unpack::unpack_archive;
 use zip::write::SimpleFileOptions;
 
 fn fixture(name: &str) -> PathBuf {

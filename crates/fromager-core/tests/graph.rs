@@ -2,8 +2,8 @@
 
 use std::fs;
 
-use fromage_core::graph::BuildGraph;
-use fromage_core::plan::{Plan, PlanMode, PlanPackage};
+use fromager_core::graph::BuildGraph;
+use fromager_core::plan::{Plan, PlanMode, PlanPackage};
 use pep440_rs::Version;
 
 fn version(text: &str) -> Version {

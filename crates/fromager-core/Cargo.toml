@@ -1,5 +1,5 @@
 [package]
-name = "fromage-core"
+name = "fromager-core"
 version.workspace = true
 edition.workspace = true
 

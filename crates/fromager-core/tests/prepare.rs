@@ -3,9 +3,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use fromage_core::config::Settings;
-use fromage_core::plan::{Plan, PlanMode, PlanPackage, write_plan};
-use fromage_core::prepare::{download_with_digest, prepare, read_build_system};
+use fromager_core::config::Settings;
+use fromager_core::plan::{Plan, PlanMode, PlanPackage, write_plan};
+use fromager_core::prepare::{download_with_digest, prepare, read_build_system};
 use pep440_rs::Version;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -35,7 +35,7 @@ const WHEELS_BUILD_DIR: &str = "wheels-build";
 /// Incremental record of every built package.
 const BUILD_ORDER_FILE: &str = "build-order.json";
 /// Environment variable overriding the location of the PEP 517 shim.
-const SHIM_PATH_ENV: &str = "FROMAGE_SHIM_PATH";
+const SHIM_PATH_ENV: &str = "FROMAGER_SHIM_PATH";
 /// Source provider recorded for packages built from their PyPI sdist.
 const SOURCE_PROVIDER: &str = "pypi-sdist";
 
@@ -177,10 +177,10 @@ fn shim_error(stdout: &[u8]) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// Resolve the shim script: `FROMAGE_SHIM_PATH` first, then locations relative
+/// Resolve the shim script: `FROMAGER_SHIM_PATH` first, then locations relative
 /// to the running executable and to the crate source tree.
 ///
-/// Packaged binaries must set `FROMAGE_SHIM_PATH`, because the compile-time
+/// Packaged binaries must set `FROMAGER_SHIM_PATH`, because the compile-time
 /// crate path does not exist on the target machine.
 fn shim_path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os(SHIM_PATH_ENV) {
