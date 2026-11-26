@@ -74,6 +74,9 @@ struct PrepareArgs {
     /// Per-package settings directory (accepted for adapter symmetry; unused in M0).
     #[arg(long)]
     settings_dir: Option<PathBuf>,
+    /// Directory holding per-package patches.
+    #[arg(long)]
+    patches_dir: Option<PathBuf>,
     /// Work directory shared by all stages.
     #[arg(long, default_value = "work")]
     work_dir: PathBuf,
@@ -90,6 +93,10 @@ struct BuildArgs {
     /// Per-package settings directory.
     #[arg(long)]
     settings_dir: Option<PathBuf>,
+    /// Directory holding per-package patches (accepted for CLI symmetry;
+    /// patches are applied during prepare).
+    #[arg(long)]
+    patches_dir: Option<PathBuf>,
     /// Work directory shared by all stages.
     #[arg(long, default_value = "work")]
     work_dir: PathBuf,
@@ -123,6 +130,9 @@ struct RunArgs {
     /// Constraint file in pip format; may be repeated.
     #[arg(short = 'c', long = "constraint")]
     constraints: Vec<PathBuf>,
+    /// Directory holding per-package patches.
+    #[arg(long)]
+    patches_dir: Option<PathBuf>,
     /// Work directory shared by all stages.
     #[arg(long, default_value = "work")]
     work_dir: PathBuf,
@@ -167,13 +177,15 @@ async fn run_plan(args: PlanArgs) -> Result<()> {
 async fn run_prepare(args: PrepareArgs) -> Result<()> {
     let settings = load_cli_settings(args.settings_file.as_deref())?;
     ensure_settings_dir(args.settings_dir.as_deref())?;
-    prepare(&args.work_dir, &settings).await
+    ensure_patches_dir(args.patches_dir.as_deref())?;
+    prepare(&args.work_dir, &settings, args.patches_dir.as_deref()).await
 }
 
 /// Run the build stage.
 async fn run_build(args: BuildArgs) -> Result<()> {
     let settings = load_cli_settings(args.settings_file.as_deref())?;
     ensure_settings_dir(args.settings_dir.as_deref())?;
+    ensure_patches_dir(args.patches_dir.as_deref())?;
     build(
         &args.work_dir,
         &settings,
@@ -192,13 +204,14 @@ async fn run_finish(args: FinishArgs) -> Result<()> {
 async fn run_pipeline(args: RunArgs) -> Result<()> {
     let settings = load_cli_settings(args.settings_file.as_deref())?;
     ensure_settings_dir(args.settings_dir.as_deref())?;
+    ensure_patches_dir(args.patches_dir.as_deref())?;
     let constraints = load_constraints(&args.constraints)?;
     let pins = parse_pins(&args.pins)?;
 
     let plan = plan_stage(&pins, &constraints, &settings, &args.work_dir).await?;
     println!("plan: {} packages", plan.packages.len());
 
-    prepare(&args.work_dir, &settings).await?;
+    prepare(&args.work_dir, &settings, args.patches_dir.as_deref()).await?;
     println!("prepare: {} packages", plan.packages.len());
 
     build(
@@ -240,6 +253,18 @@ fn ensure_settings_dir(dir: Option<&Path>) -> Result<()> {
         ensure!(
             dir.is_dir(),
             "settings directory {} does not exist",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Reject an explicit patches directory that does not exist.
+fn ensure_patches_dir(dir: Option<&Path>) -> Result<()> {
+    if let Some(dir) = dir {
+        ensure!(
+            dir.is_dir(),
+            "patches directory {} does not exist",
             dir.display()
         );
     }

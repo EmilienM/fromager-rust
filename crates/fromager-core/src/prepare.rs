@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use pep440_rs::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -12,7 +13,7 @@ use tokio::io::AsyncWriteExt;
 use crate::config::Settings;
 use crate::plan::{PlanPackage, read_plan, verify_uv};
 use crate::unpack::unpack_archive;
-use crate::uv::{UV_CACHE_DIR, index_args, uv_env};
+use crate::uv::{UV_CACHE_DIR, filtered_parent_env, index_args, uv_env};
 
 /// Name of the plan file read by the stage.
 const PLAN_FILE: &str = "plan.lock";
@@ -159,10 +160,27 @@ struct BuildSystemTable {
 }
 
 /// Prepare every package of `work_dir/plan.lock`, in plan order.
-pub async fn prepare(work_dir: &Path, settings: &Settings) -> Result<()> {
+///
+/// When `patches_dir` is given, the patches of each package are applied to its
+/// unpacked source tree before its build system is read.
+pub async fn prepare(
+    work_dir: &Path,
+    settings: &Settings,
+    patches_dir: Option<&Path>,
+) -> Result<()> {
     let work_dir = std::path::absolute(work_dir)
         .with_context(|| format!("resolving work directory {}", work_dir.display()))?;
+    let patches_dir = match patches_dir {
+        Some(dir) => Some(
+            std::path::absolute(dir)
+                .with_context(|| format!("resolving patches directory {}", dir.display()))?,
+        ),
+        None => None,
+    };
     verify_uv().await?;
+    if patches_dir.is_some() {
+        verify_patch().await?;
+    }
     let plan = read_plan(&work_dir.join(PLAN_FILE))?;
     for directory in [
         SDISTS_DIR,
@@ -177,10 +195,108 @@ pub async fn prepare(work_dir: &Path, settings: &Settings) -> Result<()> {
             .with_context(|| format!("creating {}", directory.display()))?;
     }
     for package in &plan.packages {
-        prepare_package(&work_dir, package, settings)
+        prepare_package(&work_dir, package, settings, patches_dir.as_deref())
             .await
             .with_context(|| format!("preparing {} {}", package.name, package.version))?;
     }
+    Ok(())
+}
+
+/// Verify the `patch` binary is available on PATH.
+async fn verify_patch() -> Result<()> {
+    let output = tokio::process::Command::new("patch")
+        .arg("--version")
+        .env_clear()
+        .envs(filtered_parent_env())
+        .output()
+        .await
+        .context("`patch` is required but was not found on PATH")?;
+    ensure!(
+        output.status.success(),
+        "`patch --version` failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+/// Apply the patches of a package to `source_dir`.
+///
+/// Patches under `patches_dir/<canonical_name>/` apply to every version and
+/// those under `patches_dir/<canonical_name>-<version>/` only to that version.
+/// Each directory applies its `*.patch` files in sorted file-name order, and
+/// name-scoped patches apply before version-scoped ones. A missing patches
+/// directory is a no-op; a patch that fails to apply is an error naming the
+/// patch file and the package. A local version is ignored when locating the
+/// version-scoped directory, matching fromager.
+pub fn apply_patches(
+    patches_dir: Option<&Path>,
+    source_dir: &Path,
+    canonical_name: &str,
+    version: &Version,
+) -> Result<()> {
+    let Some(patches_dir) = patches_dir else {
+        return Ok(());
+    };
+    let version = version.clone().without_local();
+    let directories = [
+        patches_dir.join(canonical_name),
+        patches_dir.join(format!("{canonical_name}-{version}")),
+    ];
+    for directory in directories {
+        for patch in patch_files(&directory)? {
+            apply_patch(&patch, source_dir, canonical_name, &version)?;
+        }
+    }
+    Ok(())
+}
+
+/// The `*.patch` files of `directory`, sorted by file name.
+fn patch_files(directory: &Path) -> Result<Vec<PathBuf>> {
+    if !directory.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut patches = Vec::new();
+    for entry in
+        fs::read_dir(directory).with_context(|| format!("reading {}", directory.display()))?
+    {
+        let path = entry
+            .with_context(|| format!("reading {}", directory.display()))?
+            .path();
+        if path.is_file()
+            && path
+                .extension()
+                .is_some_and(|extension| extension == "patch")
+        {
+            patches.push(path);
+        }
+    }
+    patches.sort();
+    Ok(patches)
+}
+
+/// Apply one patch file to `source_dir` with `patch -p1 -f`.
+fn apply_patch(patch: &Path, source_dir: &Path, package: &str, version: &Version) -> Result<()> {
+    let output = std::process::Command::new("patch")
+        .arg("-p1")
+        .arg("-f")
+        .arg("--input")
+        .arg(patch)
+        .current_dir(source_dir)
+        .env_clear()
+        .envs(filtered_parent_env())
+        .output()
+        .with_context(|| {
+            format!(
+                "running `patch` for {}; patch must be installed and on PATH",
+                patch.display()
+            )
+        })?;
+    ensure!(
+        output.status.success(),
+        "applying patch {} to {package} {version} failed: {}",
+        patch.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
     Ok(())
 }
 
@@ -189,6 +305,7 @@ async fn prepare_package(
     work_dir: &Path,
     package: &PlanPackage,
     settings: &Settings,
+    patches_dir: Option<&Path>,
 ) -> Result<()> {
     let id = format!("{}-{}", package.name, package.version);
     let extension = sdist_extension(&package.sdist_url)?;
@@ -208,6 +325,8 @@ async fn prepare_package(
     fs::rename(&unpacked, &source_dir)
         .with_context(|| format!("moving {} to {}", unpacked.display(), source_dir.display()))?;
     fs::remove_dir(&staging).with_context(|| format!("removing {}", staging.display()))?;
+
+    apply_patches(patches_dir, &source_dir, &package.name, &package.version)?;
 
     let build_system = read_build_system(&source_dir)?;
 

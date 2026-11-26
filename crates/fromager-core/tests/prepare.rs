@@ -134,7 +134,9 @@ async fn test_prepare_end_to_end_local() {
     write_plan(&plan, &work.path().join("plan.lock")).unwrap();
 
     // Act
-    prepare(work.path(), &Settings::default()).await.unwrap();
+    prepare(work.path(), &Settings::default(), None)
+        .await
+        .unwrap();
 
     // Assert: download, unpack, venv, and build metadata are all in place.
     let id = "sample-1.0.0";
