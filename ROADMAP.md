@@ -6,9 +6,9 @@ Milestones from [the design](docs/superpowers/specs/2026-11-25-fromage-rust-desi
 
 Workspace scaffold, CI from day one, config schema, plan stage with solver, flat index, build one pure-Python wheel end to end (flit_core) driven the way `fnd` drives builds today.
 
-## M1: uv as a Rust wheel
+## M1: Rust wheels
 
-Build uv as a Rust wheel against system OpenSSL; metadata embedding; build tags.
+Build a real Rust wheel end to end (maturin: vendored crates, offline build, build tags, metadata embedding). The uv system-OpenSSL build is deferred (ADR-0005), pending upstream movement on the native-tls PR or the ossl-crate direction.
 
 ## M2: Parallel scheduling and output parity
 
