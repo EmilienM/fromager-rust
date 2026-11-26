@@ -329,7 +329,7 @@ async fn test_build_dep_edges_recorded() {
         indexes: Vec::new(),
         ..Settings::default()
     };
-    prepare(&work, &settings, None).await.unwrap();
+    prepare(&work, &settings, None, None).await.unwrap();
     build(&work, &settings, None, false).await.unwrap();
 
     // Assert: every requirement type appears exactly where expected.
@@ -477,7 +477,7 @@ async fn test_hook_edges_survive_failed_build_and_reuse() {
         indexes: Vec::new(),
         ..Settings::default()
     };
-    prepare(&work, &settings, None).await.unwrap();
+    prepare(&work, &settings, None, None).await.unwrap();
 
     let settings_dir = TempDir::new().unwrap();
     fs::write(

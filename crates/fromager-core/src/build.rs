@@ -27,11 +27,15 @@ use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
 use crate::plan::{PlanPackage, read_plan, resolved_versions, verify_uv};
 use crate::prepare::{DownloadFailure, download_checked, read_build_metadata};
 use crate::requirements::canonicalize;
+use crate::source::{SourceKind, effective_source};
 use crate::uv::{
     DEFAULT_UV_TIMEOUT, UV_CACHE_DIR, index_args_with_cache, installed_versions, subprocess_env,
     uv_env,
 };
-use crate::wheel::{add_dist_info_file, parse_wheel_filename, repack_wheel, unpack_wheel};
+use crate::wheel::{
+    add_dist_info_file, matching_wheels_in, parse_wheel_filename, remove_stale_wheels,
+    repack_wheel, unpack_wheel,
+};
 
 /// Name of the machine-readable failure report inside the work directory.
 pub const PARTIAL_FAILURES_FILE: &str = "partial-failures.json";
@@ -543,6 +547,30 @@ pub(crate) async fn build_package(
     // The flat-index cache gate: a wheel already carrying the tag this build
     // would produce needs no rebuild.
     let index = work_dir.join(INDEX_DIR);
+
+    // A prebuilt package never builds: prepare staged the verified wheel, and
+    // this stage only records it. The graph and build-order parity fields say
+    // so, and the wheel is already in the flat index finish collects from.
+    let source = effective_source(&package_settings, &settings.variant);
+    if source.source_kind() == Some(SourceKind::PrebuiltWheel) {
+        let key = format!("{canonical}=={}", package.version);
+        let staged = matching_wheels_in(&index, &canonical, &package.version)?;
+        ensure!(
+            !staged.is_empty(),
+            "no prebuilt wheel for {canonical} {} in {}; run prepare first",
+            package.version,
+            index.display()
+        );
+        with_state(state, |state| {
+            state.graph.mark_prebuilt(&key, None)?;
+            state
+                .build_order
+                .push(build_order_entry(package, &state.graph, true, true));
+            state.persist()
+        })?;
+        return Ok(());
+    }
+
     let expected_tag = build_tag(settings, &package_settings, &package.version)
         .with_context(|| format!("computing the build tag for {canonical}"))?;
     if reusable_wheel(&index, &canonical, &package.version, &expected_tag)? {
@@ -553,7 +581,7 @@ pub(crate) async fn build_package(
         with_state(state, |state| {
             state
                 .build_order
-                .push(build_order_entry(package, &state.graph, true));
+                .push(build_order_entry(package, &state.graph, true, false));
             state.persist()
         })?;
         return Ok(());
@@ -578,7 +606,7 @@ pub(crate) async fn build_package(
                 with_state(state, |state| {
                     state
                         .build_order
-                        .push(build_order_entry(package, &state.graph, true));
+                        .push(build_order_entry(package, &state.graph, true, false));
                     state.persist()
                 })?;
                 return Ok(());
@@ -745,7 +773,7 @@ pub(crate) async fn build_package(
         publish_wheel(&tagged, &canonical, &package.version, &state.index_dir)?;
         state
             .build_order
-            .push(build_order_entry(package, &state.graph, false));
+            .push(build_order_entry(package, &state.graph, false, false));
         state.persist()
     })
 }
@@ -799,17 +827,36 @@ fn render_requirements(requirements: &[String]) -> String {
 }
 
 /// Build the `build-order.json` entry of `package`, marking whether its wheel
-/// was reused from the flat index.
-fn build_order_entry(package: &PlanPackage, graph: &BuildGraph, reused: bool) -> BuildOrderEntry {
+/// was reused from the flat index and whether it came from a prebuilt source.
+///
+/// The source URL comes from the graph node, which prepare updates to the URL
+/// actually downloaded; a source build's node already carries the plan sdist
+/// URL.
+fn build_order_entry(
+    package: &PlanPackage,
+    graph: &BuildGraph,
+    reused: bool,
+    prebuilt: bool,
+) -> BuildOrderEntry {
     let canonical = canonicalize(&package.name);
+    let key = format!("{canonical}=={}", package.version);
+    let source_url = graph
+        .node(&key)
+        .map(|node| node.download_url.clone())
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| package.sdist_url.clone());
     BuildOrderEntry {
-        req: format!("{canonical}=={}", package.version),
+        req: key,
         constraint: String::new(),
         dist: canonical.clone(),
         version: package.version.to_string(),
-        prebuilt: false,
-        source_url: package.sdist_url.clone(),
-        source_url_type: SourceUrlType::Sdist,
+        prebuilt,
+        source_url,
+        source_url_type: if prebuilt {
+            SourceUrlType::Prebuilt
+        } else {
+            SourceUrlType::Sdist
+        },
         source_provider: None,
         why: why(graph, &canonical, &package.version),
         reused,
@@ -824,7 +871,7 @@ fn reusable_wheel(
     version: &Version,
     expected_tag: &str,
 ) -> Result<bool> {
-    for path in matching_wheels(index, canonical, version)? {
+    for path in matching_wheels_in(index, canonical, version)? {
         if parse_wheel_filename(&path)?.build_tag.as_deref() == Some(expected_tag) {
             return Ok(true);
         }
@@ -832,46 +879,11 @@ fn reusable_wheel(
     Ok(false)
 }
 
-/// Whether the wheel at `path` belongs to `canonical` at `version`.
-///
-/// The distribution name in the file name is canonicalized before comparison,
-/// because backends may preserve the project's case (for example `PyYAML`).
-fn wheel_matches(path: &Path, canonical: &str, version: &Version) -> Result<bool> {
-    let parsed = parse_wheel_filename(path)?;
-    Ok(canonicalize(&parsed.dist_name) == canonical && parsed.version == *version)
-}
-
-/// List the wheels in `index` belonging to `canonical` at `version`.
-///
-/// A missing index yields no wheels, so the first build has nothing to reuse.
-fn matching_wheels(index: &Path, canonical: &str, version: &Version) -> Result<Vec<PathBuf>> {
-    let entries = match fs::read_dir(index) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => {
-            return Err(err).with_context(|| format!("reading {}", index.display()));
-        }
-    };
-    let mut wheels = Vec::new();
-    for entry in entries {
-        let path = entry
-            .with_context(|| format!("reading {}", index.display()))?
-            .path();
-        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-            continue;
-        };
-        if path.is_file() && name.ends_with(".whl") && wheel_matches(&path, canonical, version)? {
-            wheels.push(path);
-        }
-    }
-    wheels.sort();
-    Ok(wheels)
-}
-
 /// The environment of every subprocess run for a package.
 ///
 /// Per-package settings are applied last so an explicit customization can
-/// override the defaults the stage sets.
+/// override the defaults the stage sets, and the active variant's environment
+/// is applied after the package one so it wins, as in fromager.
 fn package_env(
     work_dir: &Path,
     settings: &Settings,
@@ -885,6 +897,14 @@ fn package_env(
             .iter()
             .map(|(key, value)| (key.clone(), value.clone())),
     );
+    if let Some(variant) = package.variants.get(&settings.variant) {
+        env.extend(
+            variant
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
     env
 }
 
@@ -960,18 +980,6 @@ fn publish_wheel(artifact: &Path, canonical: &str, version: &Version, index: &Pa
     let destination = index.join(file_name);
     fs::rename(artifact, &destination)
         .with_context(|| format!("moving {} to {}", artifact.display(), destination.display()))
-}
-
-/// Remove every wheel in `index` belonging to `canonical` at `version`.
-///
-/// The match covers any build tag or distribution-name casing, so it removes
-/// the wheels of every earlier build of this package version.
-fn remove_stale_wheels(index: &Path, canonical: &str, version: &Version) -> Result<()> {
-    for path in matching_wheels(index, canonical, version)? {
-        fs::remove_file(&path)
-            .with_context(|| format!("removing stale wheel {}", path.display()))?;
-    }
-    Ok(())
 }
 
 /// Explain why `name` at `version` is in the build order, using the graph's
@@ -1098,5 +1106,40 @@ mod tests {
             offline["UV_CACHE_DIR"],
             dir.path().join("uv-cache").display().to_string()
         );
+    }
+
+    #[test]
+    fn test_package_env_lets_variant_env_override_package_env() {
+        // Arrange: a package env and a variant env that share a key.
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            variant: "cuda".to_owned(),
+            ..Settings::default()
+        };
+        let package = PackageSettings {
+            env: BTreeMap::from([
+                ("SHARED".to_owned(), "package".to_owned()),
+                ("PACKAGE_ONLY".to_owned(), "package".to_owned()),
+            ]),
+            variants: BTreeMap::from([(
+                "cuda".to_owned(),
+                crate::config::VariantSettings {
+                    env: BTreeMap::from([
+                        ("SHARED".to_owned(), "variant".to_owned()),
+                        ("VARIANT_ONLY".to_owned(), "variant".to_owned()),
+                    ]),
+                    ..crate::config::VariantSettings::default()
+                },
+            )]),
+            ..PackageSettings::default()
+        };
+
+        // Act
+        let env = package_env(dir.path(), &settings, &package, false);
+
+        // Assert: the variant value wins, and both sets are present.
+        assert_eq!(env["SHARED"], "variant");
+        assert_eq!(env["PACKAGE_ONLY"], "package");
+        assert_eq!(env["VARIANT_ONLY"], "variant");
     }
 }

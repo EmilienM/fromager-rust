@@ -150,6 +150,37 @@ impl BuildGraph {
         self.nodes.insert(node.key(), node);
     }
 
+    /// Mark the node keyed `key` as prebuilt, optionally replacing its
+    /// download URL.
+    ///
+    /// Prepare records the URL of the wheel it staged; build calls this again
+    /// without a URL so the node is prebuilt even when the graph was rebuilt
+    /// from the plan.
+    pub fn mark_prebuilt(&mut self, key: &str, download_url: Option<&str>) -> Result<()> {
+        let node = self
+            .nodes
+            .get_mut(key)
+            .with_context(|| format!("node {key} is missing from the graph"))?;
+        node.pre_built = true;
+        if let Some(url) = download_url {
+            node.download_url = url.to_owned();
+        }
+        Ok(())
+    }
+
+    /// Replace the node keyed `key`'s download URL.
+    ///
+    /// Prepare uses it for a URL-template download, whose real source URL is
+    /// not the one the plan recorded.
+    pub fn set_download_url(&mut self, key: &str, url: &str) -> Result<()> {
+        let node = self
+            .nodes
+            .get_mut(key)
+            .with_context(|| format!("node {key} is missing from the graph"))?;
+        node.download_url = url.to_owned();
+        Ok(())
+    }
+
     /// Append `edge` to the node keyed `parent_key`.
     ///
     /// An identical edge is not appended twice, so recording the same

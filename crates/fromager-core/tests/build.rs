@@ -1416,3 +1416,106 @@ async fn test_hard_stop_cancels_unstarted() {
         "the queued package must not produce a wheel"
     );
 }
+
+#[tokio::test]
+async fn test_build_prebuilt_wheel_skips_the_build() {
+    // Arrange: a prebuilt variant whose wheel is already staged in the flat
+    // index, with no source tree, venv, or build metadata at all.
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let plan = Plan {
+        variant: "cpu".to_owned(),
+        mode: PlanMode::PerPackage,
+        packages: vec![plan_package_at("demo", "1.0.0", &[])],
+    };
+    write_plan(&plan, &work.join("plan.lock")).unwrap();
+    write_wheel(&work.join("index"), "demo", "demo", "1.0.0");
+    let wheel_url = "https://wheels.test/demo-1.0.0-py3-none-any.whl";
+    let key = "demo==1.0.0";
+    let mut graph = BuildGraph::from_plan(&plan).unwrap();
+    let mut node = graph.node(key).unwrap().clone();
+    node.download_url = wheel_url.to_owned();
+    graph.add_node(node);
+    graph.write_graph(&work.join("graph.json")).unwrap();
+    let settings_dir = TempDir::new().unwrap();
+    fs::write(
+        settings_dir.path().join("demo.yaml"),
+        "variants:\n  cpu:\n    pre_built: true\n",
+    )
+    .unwrap();
+
+    // Act
+    build(
+        &work,
+        &hermetic_settings(),
+        Some(settings_dir.path()),
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Assert: the staged wheel stays in place, nothing is built, and the
+    // build-order and graph entries carry the prebuilt parity fields.
+    assert!(work.join("index/demo-1.0.0-py3-none-any.whl").is_file());
+    assert!(
+        !work.join("sources/demo-1.0.0").exists(),
+        "a prebuilt package must not have a source tree"
+    );
+    assert!(
+        work.join("sdists-built")
+            .read_dir()
+            .unwrap()
+            .next()
+            .is_none(),
+        "a prebuilt package must not build an sdist"
+    );
+    let entries = read_build_order(&work);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["prebuilt"], true);
+    assert_eq!(entries[0]["source_url_type"], "prebuilt");
+    assert_eq!(entries[0]["source_url"], wheel_url);
+    assert_eq!(entries[0]["reused"], true);
+    let graph = read_graph(&work.join("graph.json")).unwrap();
+    assert!(
+        graph.node(key).unwrap().pre_built,
+        "the graph node must record the prebuilt wheel"
+    );
+}
+
+#[tokio::test]
+async fn test_build_prebuilt_without_a_staged_wheel_errors() {
+    // Arrange: a prebuilt variant with an empty flat index.
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    fs::create_dir_all(work.join("index")).unwrap();
+    let plan = Plan {
+        variant: "cpu".to_owned(),
+        mode: PlanMode::PerPackage,
+        packages: vec![plan_package_at("demo", "1.0.0", &[])],
+    };
+    write_plan(&plan, &work.join("plan.lock")).unwrap();
+    let settings_dir = TempDir::new().unwrap();
+    fs::write(
+        settings_dir.path().join("demo.yaml"),
+        "variants:\n  cpu:\n    pre_built: true\n",
+    )
+    .unwrap();
+
+    // Act
+    let err = build(
+        &work,
+        &hermetic_settings(),
+        Some(settings_dir.path()),
+        false,
+    )
+    .await
+    .unwrap_err();
+
+    // Assert: the error says prepare must stage the wheel first.
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("prebuilt wheel") && message.contains("prepare"),
+        "got: {message}"
+    );
+}

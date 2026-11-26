@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use fromager_core::wheel::{
     WheelFileName, add_dist_info_file, parse_wheel_filename, repack_wheel, unpack_wheel,
+    validate_wheel_metadata,
 };
 use tempfile::TempDir;
 use zip::CompressionMethod;
@@ -487,4 +488,58 @@ fn test_repack_renames_with_build_number() {
         "Stub_Pkg-1.0.0-42-py3-none-any.whl"
     );
     assert!(repacked.is_file());
+}
+
+#[test]
+fn test_validate_wheel_metadata_accepts_a_complete_wheel() {
+    // Arrange
+    let temp = TempDir::new().unwrap();
+    let wheel = fixture(&temp);
+
+    // Act
+    let result = validate_wheel_metadata(&wheel);
+
+    // Assert
+    assert!(
+        result.is_ok(),
+        "a wheel with METADATA must pass: {result:?}"
+    );
+}
+
+#[test]
+fn test_validate_wheel_metadata_rejects_a_missing_metadata_entry() {
+    // Arrange: the same wheel without its `.dist-info/METADATA` entry.
+    let temp = TempDir::new().unwrap();
+    let wheel = temp.path().join(ORIGINAL_WHEEL);
+    let entries: Vec<Entry<'static>> = fixture_entries()
+        .into_iter()
+        .filter(|entry| !entry.name.ends_with(".dist-info/METADATA"))
+        .collect();
+    write_wheel(&wheel, &entries);
+
+    // Act
+    let err = validate_wheel_metadata(&wheel).expect_err("METADATA is required");
+
+    // Assert
+    assert!(
+        format!("{err:#}").contains("METADATA"),
+        "error must name METADATA, got: {err:#}"
+    );
+}
+
+#[test]
+fn test_validate_wheel_metadata_rejects_an_unreadable_archive() {
+    // Arrange: a file that is not a zip archive.
+    let temp = TempDir::new().unwrap();
+    let wheel = temp.path().join(ORIGINAL_WHEEL);
+    fs::write(&wheel, b"not a zip").unwrap();
+
+    // Act
+    let err = validate_wheel_metadata(&wheel).expect_err("a corrupt wheel must be rejected");
+
+    // Assert
+    assert!(
+        format!("{err:#}").contains("reading wheel"),
+        "error must say the archive could not be read, got: {err:#}"
+    );
 }

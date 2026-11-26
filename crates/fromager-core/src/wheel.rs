@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
+use crate::requirements::canonicalize;
 use crate::unpack::{
     create_directories_within, create_parent_within, remove_existing, remove_symlink_if_present,
     safe_target, set_mode, symlink_stays_within,
@@ -133,6 +134,81 @@ fn parse_version(version_text: &str, path: &Path) -> Result<Version> {
             file_name_of(path)
         )
     })
+}
+
+/// Verify that `wheel` contains its `<dist>-<version>.dist-info/METADATA`
+/// entry.
+///
+/// This is fromager's `WheelFile` check before a prebuilt wheel is staged: the
+/// archive must be a readable zip and carry the wheel's metadata file. The zip
+/// is only inspected, never extracted.
+pub fn validate_wheel_metadata(wheel: &Path) -> Result<()> {
+    let parsed = parse_wheel_filename(wheel)?;
+    let expected = format!("{}-{}.dist-info/METADATA", parsed.dist_name, parsed.version);
+    let file = File::open(wheel).with_context(|| format!("opening {}", wheel.display()))?;
+    let mut archive =
+        ZipArchive::new(file).with_context(|| format!("reading wheel {}", wheel.display()))?;
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .with_context(|| format!("reading entry {index} of {}", wheel.display()))?;
+        let name = entry
+            .name()
+            .with_context(|| format!("reading entry {index} name of {}", wheel.display()))?;
+        if name == expected {
+            return Ok(());
+        }
+    }
+    bail!("wheel {} is missing {expected}", wheel.display())
+}
+
+/// List the wheels in `index` belonging to `canonical` at `version`.
+///
+/// A missing index yields no wheels. The distribution name in each file name
+/// is canonicalized before comparison, because backends may preserve the
+/// project's case (for example `PyYAML`).
+pub(crate) fn matching_wheels_in(
+    index: &Path,
+    canonical: &str,
+    version: &Version,
+) -> Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(index) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading {}", index.display()));
+        }
+    };
+    let mut wheels = Vec::new();
+    for entry in entries {
+        let path = entry
+            .with_context(|| format!("reading {}", index.display()))?
+            .path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !path.is_file() || !name.ends_with(WHEEL_SUFFIX) {
+            continue;
+        }
+        let parsed = parse_wheel_filename(&path)?;
+        if canonicalize(&parsed.dist_name) == canonical && parsed.version == *version {
+            wheels.push(path);
+        }
+    }
+    wheels.sort();
+    Ok(wheels)
+}
+
+/// Remove every wheel in `index` belonging to `canonical` at `version`.
+///
+/// The match covers any build tag or distribution-name casing, so it removes
+/// the wheels of every earlier build of this package version.
+pub(crate) fn remove_stale_wheels(index: &Path, canonical: &str, version: &Version) -> Result<()> {
+    for path in matching_wheels_in(index, canonical, version)? {
+        fs::remove_file(&path)
+            .with_context(|| format!("removing stale wheel {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Return the file name of `path` for error messages.

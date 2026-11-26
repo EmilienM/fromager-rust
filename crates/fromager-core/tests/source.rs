@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use fromager_core::config::{PackageSettings, load_package_settings};
+use fromager_core::config::{DownloadSource, PackageSettings, load_package_settings};
 use fromager_core::source::{
     BuildSdist, DownloadKind, SourceKind, SourceResolver, effective_source,
 };
@@ -402,4 +402,303 @@ fn test_source_kind_from_url() {
         SourceKind::GitCheckout
     );
     assert!(SourceKind::from_url("https://files.test/demo").is_err());
+}
+
+// The legacy settings surface: shapes taken from the fondue corpus, the
+// legacy-to-provider mapping, and the exclusivity rules.
+
+use fromager_core::source::{DEFAULT_INDEX_URL, SourceRequest, substitute_version};
+use pep440_rs::Version;
+
+#[test]
+fn test_legacy_download_source_maps_to_pypi_download() {
+    // Arrange: cupy's real shape, with a `${version}` template and the
+    // resolver_dist inclusion flags.
+    let settings = load(
+        "download_source:\n  url: https://gitlab.test/cupy/-/archive/v${version}/cupy-v${version}.tar.gz\n  destination_filename: cupy_cuda13x-${version}.tar.gz\nresolver_dist:\n  include_sdists: false\n  include_wheels: true\n  min_release_age: 0\n",
+    );
+    let version: Version = "14.1.1".parse().unwrap();
+
+    // Act
+    let source = effective_source(&settings, "cpu");
+    let request = SourceRequest::for_package(&settings, "cpu", &version).unwrap();
+
+    // Assert: the legacy template maps onto the pypi-download profile, with the
+    // template normalized to `{version}` and the index defaults kept.
+    assert_eq!(source.provider(), "pypi-download");
+    assert_eq!(source.source_kind(), Some(SourceKind::Sdist));
+    assert_eq!(source.min_release_age(), Some(0));
+    match &source {
+        SourceResolver::PypiDownload {
+            download_url,
+            download_kind,
+            index_url,
+            ..
+        } => {
+            assert_eq!(
+                download_url,
+                "https://gitlab.test/cupy/-/archive/v{version}/cupy-v{version}.tar.gz"
+            );
+            assert_eq!(*download_kind, DownloadKind::Sdist);
+            assert_eq!(index_url, DEFAULT_INDEX_URL);
+        }
+        other => panic!("expected pypi-download, got {other:?}"),
+    }
+    assert_eq!(request.kind, SourceKind::Sdist);
+    assert_eq!(
+        request.download_url.as_deref(),
+        Some("https://gitlab.test/cupy/-/archive/v14.1.1/cupy-v14.1.1.tar.gz")
+    );
+    assert_eq!(
+        request.destination_filename.as_deref(),
+        Some("cupy_cuda13x-14.1.1.tar.gz")
+    );
+}
+
+#[test]
+fn test_legacy_download_source_accepts_brace_version_template() {
+    // Arrange: a template that already uses the provider's `{version}` form.
+    let settings = load("download_source:\n  url: https://files.test/demo-{version}.tar.gz\n");
+    let version: Version = "1.2.3".parse().unwrap();
+
+    // Act
+    let request = SourceRequest::for_package(&settings, "cpu", &version).unwrap();
+
+    // Assert: the template is kept normalized and the version substituted.
+    assert_eq!(
+        request.download_url.as_deref(),
+        Some("https://files.test/demo-1.2.3.tar.gz")
+    );
+    assert!(request.destination_filename.is_none());
+}
+
+#[test]
+fn test_substitute_version_handles_both_template_forms() {
+    // Arrange
+    let version: Version = "14.1.1".parse().unwrap();
+
+    // Act and assert
+    assert_eq!(
+        substitute_version("https://host/v${version}/demo-v${version}.tar.gz", &version),
+        "https://host/v14.1.1/demo-v14.1.1.tar.gz"
+    );
+    assert_eq!(
+        substitute_version("https://host/demo-{version}.tar.gz", &version),
+        "https://host/demo-14.1.1.tar.gz"
+    );
+}
+
+#[test]
+fn test_legacy_resolver_dist_alone_customizes_the_default_provider() {
+    // Arrange: a settings file that only overrides the index and cooldown.
+    let settings = load(
+        "resolver_dist:\n  sdist_server_url: https://mirror.test/simple/\n  min_release_age: 0\n",
+    );
+
+    // Act
+    let source = effective_source(&settings, "cpu");
+
+    // Assert: the default sdist provider keeps its behavior with the index and
+    // cooldown overrides applied.
+    assert_eq!(source.provider(), "pypi-sdist");
+    assert_eq!(source.min_release_age(), Some(0));
+    match source {
+        SourceResolver::PypiSdist { index_url, .. } => {
+            assert_eq!(index_url, "https://mirror.test/simple/");
+        }
+        other => panic!("expected pypi-sdist, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_legacy_prebuilt_variant_maps_to_pypi_prebuilt() {
+    // Arrange: habana's real shape, a prebuilt variant on an internal index.
+    let settings = load(
+        "variants:\n  gaudi-ubi9:\n    pre_built: true\n    wheel_server_url: https://wheels.test/simple/\n",
+    );
+    let version: Version = "1.24.1.482".parse().unwrap();
+
+    // Act
+    let source = effective_source(&settings, "gaudi-ubi9");
+    let cpu = effective_source(&settings, "cpu");
+    let request = SourceRequest::for_package(&settings, "gaudi-ubi9", &version).unwrap();
+
+    // Assert: the prebuilt variant resolves against its wheel server, and an
+    // unconfigured variant keeps the default source.
+    assert_eq!(source.provider(), "pypi-prebuilt");
+    assert_eq!(source.source_kind(), Some(SourceKind::PrebuiltWheel));
+    match &source {
+        SourceResolver::PypiPrebuilt { index_url, .. } => {
+            assert_eq!(index_url, "https://wheels.test/simple/");
+        }
+        other => panic!("expected pypi-prebuilt, got {other:?}"),
+    }
+    assert_eq!(cpu.provider(), "pypi-sdist");
+    assert_eq!(request.kind, SourceKind::PrebuiltWheel);
+    assert_eq!(
+        request.index_url.as_deref(),
+        Some("https://wheels.test/simple/")
+    );
+}
+
+#[test]
+fn test_legacy_prebuilt_without_wheel_server_uses_the_default_index() {
+    // Arrange: habana_media_loader's shape, prebuilt with no wheel server.
+    let settings = load("variants:\n  gaudi-ubi9:\n    pre_built: true\n");
+
+    // Act
+    let source = effective_source(&settings, "gaudi-ubi9");
+
+    // Assert
+    assert_eq!(source.provider(), "pypi-prebuilt");
+    match source {
+        SourceResolver::PypiPrebuilt { index_url, .. } => {
+            assert_eq!(index_url, DEFAULT_INDEX_URL);
+        }
+        other => panic!("expected pypi-prebuilt, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_legacy_wheel_server_url_alone_implies_prebuilt() {
+    // Arrange: a variant that names an index but leaves pre_built unset.
+    let settings =
+        load("variants:\n  cuda-ubi9:\n    wheel_server_url: https://wheels.test/simple/\n");
+
+    // Act
+    let source = effective_source(&settings, "cuda-ubi9");
+
+    // Assert
+    assert_eq!(source.provider(), "pypi-prebuilt");
+    assert_eq!(source.source_kind(), Some(SourceKind::PrebuiltWheel));
+}
+
+#[test]
+fn test_legacy_variant_env_parses() {
+    // Arrange: flydsl's variant env shape.
+    let settings = load(
+        "variants:\n  rocm-ubi9:\n    env:\n      FLYDSL_RELEASE_TYPE: release\n      HIP_PLATFORM: amd\n",
+    );
+
+    // Act
+    let env = &settings.variants["rocm-ubi9"].env;
+
+    // Assert
+    assert_eq!(env["FLYDSL_RELEASE_TYPE"], "release");
+    assert_eq!(env["HIP_PLATFORM"], "amd");
+}
+
+#[test]
+fn test_source_conflicts_with_package_legacy_settings() {
+    // Arrange: an explicit `source:` next to each legacy package setting.
+    let cases = [
+        (
+            "source:\n  provider: pypi-sdist\ndownload_source:\n  url: https://files.test/demo-{version}.tar.gz\n",
+            "download_source",
+        ),
+        (
+            "source:\n  provider: pypi-sdist\nresolver_dist:\n  include_wheels: true\n",
+            "resolver_dist",
+        ),
+    ];
+
+    // Act and assert
+    for (yaml, field) in cases {
+        let err = try_load(yaml).expect_err("'source' with a legacy setting must fail");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("mutually exclusive") && message.contains(field),
+            "error must name {field}, got: {message}"
+        );
+    }
+}
+
+#[test]
+fn test_variant_source_conflicts_with_variant_legacy_settings() {
+    // Arrange: a variant-level `source:` next to each variant legacy setting.
+    let cases = [
+        (
+            "variants:\n  cuda:\n    source:\n      provider: pypi-sdist\n    pre_built: true\n",
+            "pre_built",
+        ),
+        (
+            "variants:\n  cuda:\n    source:\n      provider: pypi-sdist\n    wheel_server_url: https://wheels.test/simple/\n",
+            "wheel_server_url",
+        ),
+    ];
+
+    // Act and assert
+    for (yaml, field) in cases {
+        let err = try_load(yaml).expect_err("a variant 'source' with a legacy setting must fail");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("mutually exclusive") && message.contains(field),
+            "error must name {field}, got: {message}"
+        );
+    }
+}
+
+#[test]
+fn test_source_conflicts_across_package_and_variant_levels() {
+    // Arrange: a package `source:` next to a variant legacy setting, and the
+    // reverse.
+    let package_source =
+        "source:\n  provider: pypi-sdist\nvariants:\n  cuda:\n    pre_built: true\n";
+    let variant_source = "download_source:\n  url: https://files.test/demo-{version}.tar.gz\nvariants:\n  cuda:\n    source:\n      provider: pypi-prebuilt\n";
+
+    // Act
+    let package_err =
+        try_load(package_source).expect_err("cross-level package source conflict must fail");
+    let variant_err =
+        try_load(variant_source).expect_err("cross-level variant source conflict must fail");
+
+    // Assert
+    let package_message = format!("{package_err:#}");
+    assert!(
+        package_message.contains("variants.cuda.pre_built"),
+        "got: {package_message}"
+    );
+    let variant_message = format!("{variant_err:#}");
+    assert!(
+        variant_message.contains("variants.cuda.source")
+            && variant_message.contains("download_source"),
+        "got: {variant_message}"
+    );
+}
+
+#[test]
+fn test_unknown_legacy_field_rejected() {
+    // Arrange: a typo inside download_source must not be ignored.
+    let yaml = "download_source:\n  url_path: https://files.test/demo-{version}.tar.gz\n";
+
+    // Act
+    let err = try_load(yaml).expect_err("an unknown legacy field must be rejected");
+
+    // Assert
+    assert!(
+        format!("{err:#}").contains("url_path"),
+        "error must name the unknown field, got: {err:#}"
+    );
+}
+
+#[test]
+fn test_source_request_validates_the_effective_legacy_source() {
+    // Arrange: a programmatically built package setting bypasses load-time
+    // validation, so the request must validate the mapped profile itself.
+    let settings = PackageSettings {
+        download_source: Some(DownloadSource {
+            url: Some("https://files.test/demo.tar.gz".to_owned()),
+            destination_filename: None,
+        }),
+        ..PackageSettings::default()
+    };
+    let version: Version = "1.0.0".parse().unwrap();
+
+    // Act
+    let err = SourceRequest::for_package(&settings, "cpu", &version)
+        .expect_err("the effective legacy source must be validated");
+
+    // Assert
+    let message = format!("{err:#}");
+    assert!(message.contains("placeholder"), "got: {message}");
 }

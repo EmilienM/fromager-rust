@@ -6,7 +6,7 @@ use std::path::Path;
 
 use fromager_core::index::{
     IndexFile, UploadTime, VersionRow, parse_files, rows_to_json, select_cached_wheel,
-    select_sdist, version_rows,
+    select_prebuilt_wheel, select_sdist, version_rows,
 };
 use fromager_core::requirements::canonicalize;
 use pep440_rs::Version;
@@ -404,4 +404,233 @@ fn test_select_cached_wheel_skips_malformed_file_names() {
         wheel.expect("the valid wheel must still match").sha256,
         "cc"
     );
+}
+
+/// A PEP 691 body with many wheels for `demo` 1.0.0 on several platforms plus
+/// unrelated files.
+fn prebuilt_index_body() -> String {
+    serde_json::json!({
+        "files": [
+            {
+                "filename": "demo-1.0.0-py3-none-any.whl",
+                "url": "https://files.test/demo-1.0.0-py3-none-any.whl",
+                "hashes": {"sha256": "pure"}
+            },
+            {
+                "filename": "demo-1.0.0-cp312-cp312-manylinux_2_17_x86_64.whl",
+                "url": "https://files.test/demo-1.0.0-cp312-cp312-manylinux_2_17_x86_64.whl",
+                "hashes": {"sha256": "binary"}
+            },
+            {
+                "filename": "demo-1.0.0-cp312-cp312-win_amd64.whl",
+                "url": "https://files.test/demo-1.0.0-cp312-cp312-win_amd64.whl",
+                "hashes": {"sha256": "windows"}
+            },
+            {
+                "filename": "demo-1.0.0-cp312-cp312-macosx_11_0_arm64.whl",
+                "url": "https://files.test/demo-1.0.0-cp312-cp312-macosx_11_0_arm64.whl",
+                "hashes": {"sha256": "macos"}
+            },
+            {
+                "filename": "demo-1.0.0-cp311-cp311-manylinux_2_17_x86_64.whl",
+                "url": "https://files.test/demo-1.0.0-cp311-cp311-manylinux_2_17_x86_64.whl",
+                "hashes": {"sha256": "other-python"}
+            },
+            {
+                "filename": "demo-1.0.0-cp312-cp312-linux_x86_64.whl",
+                "url": "https://files.test/demo-1.0.0-cp312-cp312-linux_x86_64.whl"
+            },
+            {
+                "filename": "demo-1.1.0-cp312-cp312-manylinux_2_17_x86_64.whl",
+                "url": "https://files.test/demo-1.1.0-cp312-cp312-manylinux_2_17_x86_64.whl",
+                "hashes": {"sha256": "other-version"}
+            },
+            {
+                "filename": "demo-1.0.0rc1-cp312-cp312-manylinux_2_17_x86_64.whl",
+                "url": "https://files.test/demo-1.0.0rc1-cp312-cp312-manylinux_2_17_x86_64.whl",
+                "hashes": {"sha256": "prerelease"}
+            },
+            {
+                "filename": "other-1.0.0-py3-none-any.whl",
+                "url": "https://files.test/other-1.0.0-py3-none-any.whl",
+                "hashes": {"sha256": "other"}
+            },
+            {
+                "filename": "demo-1.0.0-cp312-cp312-manylinux_2_17_x86_64.tar.gz",
+                "url": "https://files.test/demo-1.0.0-cp312-cp312-manylinux_2_17_x86_64.tar.gz",
+                "hashes": {"sha256": "sdist"}
+            }
+        ]
+    })
+    .to_string()
+}
+
+#[test]
+fn test_select_prebuilt_wheel_prefers_the_best_matching_tag() {
+    // Arrange
+    let body = prebuilt_index_body();
+
+    // Act
+    let wheel =
+        select_prebuilt_wheel(&body, &canonicalize("demo"), &version("1.0.0"), "3.12").unwrap();
+
+    // Assert: the cp312 manylinux wheel beats the pure-Python wheel, and the
+    // matching wheel without a sha256 is skipped.
+    assert_eq!(
+        wheel.filename,
+        "demo-1.0.0-cp312-cp312-manylinux_2_17_x86_64.whl"
+    );
+    assert_eq!(
+        wheel.url,
+        "https://files.test/demo-1.0.0-cp312-cp312-manylinux_2_17_x86_64.whl"
+    );
+    assert_eq!(wheel.sha256, "binary");
+}
+
+#[test]
+fn test_select_prebuilt_wheel_falls_back_to_pure_python() {
+    // Arrange: only the pure-Python wheel (and incompatible ones) remain.
+    let body = serde_json::json!({
+        "files": [
+            {
+                "filename": "demo-1.0.0-py3-none-any.whl",
+                "url": "https://files.test/demo-1.0.0-py3-none-any.whl",
+                "hashes": {"sha256": "pure"}
+            },
+            {
+                "filename": "demo-1.0.0-cp312-cp312-win_amd64.whl",
+                "url": "https://files.test/demo-1.0.0-cp312-cp312-win_amd64.whl",
+                "hashes": {"sha256": "windows"}
+            }
+        ]
+    })
+    .to_string();
+
+    // Act
+    let wheel =
+        select_prebuilt_wheel(&body, &canonicalize("demo"), &version("1.0.0"), "3.12").unwrap();
+
+    // Assert
+    assert_eq!(wheel.filename, "demo-1.0.0-py3-none-any.whl");
+}
+
+#[test]
+fn test_select_prebuilt_wheel_rejects_incompatible_platforms() {
+    // Arrange: a Windows-only wheel for the target version.
+    let body = serde_json::json!({
+        "files": [{
+            "filename": "demo-1.0.0-cp312-cp312-win_amd64.whl",
+            "url": "https://files.test/demo-1.0.0-cp312-cp312-win_amd64.whl",
+            "hashes": {"sha256": "windows"}
+        }]
+    })
+    .to_string();
+
+    // Act
+    let err = select_prebuilt_wheel(&body, &canonicalize("demo"), &version("1.0.0"), "3.12")
+        .expect_err("a Windows wheel is not compatible with the Linux target");
+
+    // Assert
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("prebuilt wheel") && message.contains("demo") && message.contains("1.0.0"),
+        "got: {message}"
+    );
+}
+
+#[test]
+fn test_select_prebuilt_wheel_requires_an_exact_version() {
+    // Arrange: only a prerelease of the requested version.
+    let body = serde_json::json!({
+        "files": [{
+            "filename": "demo-1.0.0rc1-cp312-cp312-manylinux_2_17_x86_64.whl",
+            "url": "https://files.test/demo-1.0.0rc1-cp312-cp312-manylinux_2_17_x86_64.whl",
+            "hashes": {"sha256": "prerelease"}
+        }]
+    })
+    .to_string();
+
+    // Act
+    let err = select_prebuilt_wheel(&body, &canonicalize("demo"), &version("1.0.0"), "3.12")
+        .expect_err("a prerelease must not satisfy an exact version");
+
+    // Assert
+    assert!(format!("{err:#}").contains("1.0.0"));
+}
+
+#[test]
+fn test_select_prebuilt_wheel_skips_wheels_without_a_digest() {
+    // Arrange: the only compatible wheel has no published sha256.
+    let body = serde_json::json!({
+        "files": [{
+            "filename": "demo-1.0.0-py3-none-any.whl",
+            "url": "https://files.test/demo-1.0.0-py3-none-any.whl",
+            "hashes": {}
+        }]
+    })
+    .to_string();
+
+    // Act
+    let err = select_prebuilt_wheel(&body, &canonicalize("demo"), &version("1.0.0"), "3.12")
+        .expect_err("an unverifiable wheel must not be selected");
+
+    // Assert
+    assert!(format!("{err:#}").contains("prebuilt wheel"));
+}
+
+#[test]
+fn test_select_prebuilt_wheel_rejects_musllinux_on_a_glibc_target() {
+    // Arrange: only a musllinux wheel is published, which cannot load on the
+    // glibc x86_64 target this build produces.
+    let body = serde_json::json!({
+        "files": [{
+            "filename": "demo-1.0.0-cp312-cp312-musllinux_1_2_x86_64.whl",
+            "url": "https://files.test/demo-1.0.0-cp312-cp312-musllinux_1_2_x86_64.whl",
+            "hashes": {"sha256": "musl"}
+        }]
+    })
+    .to_string();
+
+    // Act
+    let err = select_prebuilt_wheel(&body, &canonicalize("demo"), &version("1.0.0"), "3.12")
+        .expect_err("a musllinux wheel is not compatible with the glibc target");
+
+    // Assert
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("prebuilt wheel") && message.contains("demo"),
+        "got: {message}"
+    );
+}
+
+#[test]
+fn test_select_prebuilt_wheel_prefers_manylinux_over_musllinux() {
+    // Arrange: a mixed index publishing both a musllinux and a manylinux wheel
+    // for the same interpreter.
+    let body = serde_json::json!({
+        "files": [
+            {
+                "filename": "demo-1.0.0-cp312-cp312-musllinux_1_2_x86_64.whl",
+                "url": "https://files.test/demo-1.0.0-cp312-cp312-musllinux_1_2_x86_64.whl",
+                "hashes": {"sha256": "musl"}
+            },
+            {
+                "filename": "demo-1.0.0-cp312-cp312-manylinux_2_17_x86_64.whl",
+                "url": "https://files.test/demo-1.0.0-cp312-cp312-manylinux_2_17_x86_64.whl",
+                "hashes": {"sha256": "glibc"}
+            }
+        ]
+    })
+    .to_string();
+
+    // Act
+    let wheel =
+        select_prebuilt_wheel(&body, &canonicalize("demo"), &version("1.0.0"), "3.12").unwrap();
+
+    // Assert: the musllinux file is never selected.
+    assert_eq!(
+        wheel.filename,
+        "demo-1.0.0-cp312-cp312-manylinux_2_17_x86_64.whl"
+    );
+    assert_eq!(wheel.sha256, "glibc");
 }

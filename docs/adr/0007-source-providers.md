@@ -28,10 +28,13 @@ mirror corpus), and `versionmap-git` (proposed upstream, not shipped).
 
 Resolution and download may run in different commands, so only the version
 and a self-contained download URL cross between them (`ResolvedSource`).
-prepare classifies the URL into a `SourceKind` (`sdist`, `tarball`,
-`prebuilt_wheel`, `git_checkout`) and dispatches: archives unpack, while the
-git-checkout and prebuilt-wheel arms fail until Tasks 2 and 3 fill them. A
-git URL must stand alone, for example `git+https://host/repo@{tag}`.
+prepare receives the effective resolver's `SourceKind` (`sdist`, `tarball`,
+`prebuilt_wheel`, `git_checkout`) as a stage-time parameter (`SourceRequest`)
+instead of re-deriving it from the URL, so a tag-download tarball stays a
+tarball and a prebuilt wheel stays a prebuilt wheel. Archives unpack; the
+git-checkout arm fails until Task 3 fills it; a prebuilt wheel is resolved,
+digest-verified, METADATA-validated, and staged into the flat index by
+prepare, and the build stage only records it.
 
 Common fields are `build_sdist` (`pep517` or `tarball`; default `pep517` for
 git profiles and `tarball` for `pypi-sdist`/`pypi-download`, `None` for
@@ -49,9 +52,21 @@ imported code. Task 1 validates the capture-group count without compiling
 the regex.
 
 **Precedence.** A package's `variants.<name>.source` wins over its
-package-level `source:`; with neither set, behavior is the default
-`pypi-sdist`. `source:` will be mutually exclusive with the legacy
-`download_source`/`resolver_dist` fields once Task 2 adds them.
+package-level `source:`; with neither set, the legacy settings map onto a
+provider; with no legacy source settings, behavior is the default
+`pypi-sdist`.
+
+**Legacy surface.** The fondue corpus is entirely legacy, so the adapter
+parses `download_source {url, destination_filename}`, `resolver_dist
+{sdist_server_url, include_sdists, include_wheels, ignore_platform,
+min_release_age}`, `variants.<name>.pre_built`, `variants.<name>.wheel_server_url`,
+and `variants.<name>.env`. `download_source.url` maps to `pypi-download`
+(`${version}` and `{version}` both substitute), `pre_built` or a
+`wheel_server_url` maps to `pypi-prebuilt`, and a lone `resolver_dist` keeps
+`pypi-sdist` with its index and cooldown overrides. An explicit `source:` is
+mutually exclusive with the legacy source fields at either level, and the
+conflict fails at load time. M3 resolves versions with `uv`, so the inclusion
+flags are carried but not yet applied.
 
 ## Consequences
 

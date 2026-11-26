@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use pep440_rs::Version;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -85,9 +85,134 @@ pub struct VariantSettings {
     /// Source resolver override for this variant.
     ///
     /// It wins over the package-level `source:`, matching fromager's
-    /// precedence. Legacy variant fields (`env`, `pre_built`, and so on) land
-    /// with the legacy settings surface.
+    /// precedence. It is mutually exclusive with the legacy variant settings
+    /// [`VariantSettings::pre_built`] and [`VariantSettings::wheel_server_url`];
+    /// see [`PackageSettings::validate`].
     pub source: Option<SourceResolver>,
+    /// Extra environment variables for this variant.
+    ///
+    /// They are layered over the package-level [`PackageSettings::env`], so a
+    /// variant value wins when both set the same variable.
+    pub env: BTreeMap<String, String>,
+    /// Legacy switch selecting a prebuilt wheel from an index.
+    ///
+    /// `None` is the default and behaves like `false`. The option keeps the
+    /// difference between an absent field and an explicit `false`, which the
+    /// exclusivity check needs: a settings file that writes `pre_built: false`
+    /// next to `source:` is still a conflict, as in fromager.
+    pub pre_built: Option<bool>,
+    /// Legacy alternative index serving the prebuilt wheel.
+    ///
+    /// Setting it alone also selects prebuilt resolution, matching fromager.
+    pub wheel_server_url: Option<String>,
+}
+
+impl VariantSettings {
+    /// The legacy variant settings explicitly present in the file.
+    fn legacy_source_fields(&self) -> Vec<&'static str> {
+        let mut fields = Vec::new();
+        if self.pre_built.is_some() {
+            fields.push("pre_built");
+        }
+        if self.wheel_server_url.is_some() {
+            fields.push("wheel_server_url");
+        }
+        fields
+    }
+}
+
+/// Legacy `download_source` settings: download a resolved version from a URL
+/// template instead of the index sdist.
+///
+/// The template placeholders `${version}` and `{version}` are both understood.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DownloadSource {
+    /// Download URL template.
+    pub url: Option<String>,
+    /// File name template overriding the default `{name}-{version}{ext}`.
+    ///
+    /// It must be a plain file name: a path separator would let a settings
+    /// file write outside the sdists directory.
+    pub destination_filename: Option<String>,
+}
+
+impl DownloadSource {
+    /// Validate the fields a download path uses.
+    ///
+    /// The URL must carry the version placeholder the legacy-to-provider
+    /// mapping relies on, so every resolved version downloads a distinct
+    /// artifact instead of silently reusing one URL.
+    fn validate(&self) -> Result<()> {
+        if let Some(url) = &self.url {
+            ensure!(
+                url.contains("{version}"),
+                "download_source.url `{url}` must contain the `${{version}}` or `{{version}}` placeholder"
+            );
+        }
+        if let Some(filename) = &self.destination_filename {
+            ensure!(
+                is_plain_file_name(filename),
+                "destination_filename `{filename}` must be a plain file name without a path"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Legacy `resolver_dist` settings controlling which index versions resolve
+/// from.
+///
+/// The inclusion and platform flags are modeled for corpus compatibility; M3
+/// version resolution is driven by `uv`, so they are not applied yet.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResolverDist {
+    /// Index whose simple API resolves the version; `None` means PyPI.
+    pub sdist_server_url: Option<String>,
+    /// Whether source distributions are candidates. Defaults to true.
+    pub include_sdists: bool,
+    /// Whether wheels are candidates. Defaults to false.
+    pub include_wheels: bool,
+    /// Whether wheels from another platform are candidates.
+    pub ignore_platform: bool,
+    /// Per-package release-age override in days.
+    pub min_release_age: Option<u32>,
+}
+
+impl Default for ResolverDist {
+    fn default() -> Self {
+        Self {
+            sdist_server_url: None,
+            include_sdists: true,
+            include_wheels: false,
+            ignore_platform: false,
+            min_release_age: None,
+        }
+    }
+}
+
+impl ResolverDist {
+    /// Validate the cross-field rules fromager enforces.
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.ignore_platform || self.include_wheels,
+            "resolver_dist.ignore_platform has no effect without include_wheels"
+        );
+        Ok(())
+    }
+}
+
+/// Whether `name` is a single, ordinary path component.
+///
+/// A destination filename derived from a template must stay a file name: an
+/// absolute path, a `..` component, or a directory separator would let the
+/// download escape the sdists directory.
+pub(crate) fn is_plain_file_name(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    !name.is_empty()
+        && matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none()
 }
 
 /// Per-package build options.
@@ -117,6 +242,14 @@ pub struct PackageSettings {
     /// invalid when it names a provider without its required fields; see
     /// [`PackageSettings::validate`].
     pub source: Option<SourceResolver>,
+    /// Legacy alternative download source, mapped onto `pypi-download`.
+    ///
+    /// It is mutually exclusive with [`PackageSettings::source`].
+    pub download_source: Option<DownloadSource>,
+    /// Legacy resolver settings, mapped onto the default provider.
+    ///
+    /// It is mutually exclusive with [`PackageSettings::source`].
+    pub resolver_dist: Option<ResolverDist>,
     /// Per-variant overrides, keyed by variant name.
     pub variants: BTreeMap<String, VariantSettings>,
     /// Scheduling options for the package's build.
@@ -138,12 +271,25 @@ pub struct PackageSettings {
 }
 
 impl PackageSettings {
-    /// Validate the source profiles the settings configure.
+    /// The legacy package settings explicitly present in the file.
+    fn legacy_source_fields(&self) -> Vec<&'static str> {
+        let mut fields = Vec::new();
+        if self.download_source.is_some() {
+            fields.push("download_source");
+        }
+        if self.resolver_dist.is_some() {
+            fields.push("resolver_dist");
+        }
+        fields
+    }
+
+    /// Validate the source profiles and the legacy source settings.
     ///
     /// Profile validation runs after deserialization because the checks span
-    /// fields whose required-ness depends on the provider. Cross-field
-    /// exclusivity between `source:` and the legacy source settings lands with
-    /// those settings.
+    /// fields whose required-ness depends on the provider. The legacy surface
+    /// then follows fromager's exclusivity rules: an explicit `source:` at
+    /// either level cannot be combined with the legacy source settings at
+    /// either level.
     pub fn validate(&self) -> Result<()> {
         if let Some(source) = &self.source {
             source
@@ -156,6 +302,47 @@ impl PackageSettings {
                     .validate()
                     .with_context(|| format!("validating the source of variant `{name}`"))?;
             }
+        }
+        if let Some(download) = &self.download_source {
+            download.validate()?;
+        }
+        if let Some(resolver) = &self.resolver_dist {
+            resolver.validate()?;
+        }
+
+        let package_legacy = self.legacy_source_fields();
+        if self.source.is_some() && !package_legacy.is_empty() {
+            bail!(
+                "`source:` is mutually exclusive with the legacy package settings: {}; use `source:` alone or remove it and use the legacy settings",
+                package_legacy.join(", ")
+            );
+        }
+
+        let mut cross_level = Vec::new();
+        for (name, variant) in &self.variants {
+            let variant_legacy = variant.legacy_source_fields();
+            if variant.source.is_some() && !variant_legacy.is_empty() {
+                bail!(
+                    "the `source:` of variant `{name}` is mutually exclusive with the legacy variant settings: {}; use `source:` alone or remove it and use the legacy settings",
+                    variant_legacy.join(", ")
+                );
+            }
+            if self.source.is_some() {
+                for field in &variant_legacy {
+                    cross_level.push(format!("variants.{name}.{field}"));
+                }
+            }
+            if variant.source.is_some() {
+                for field in &package_legacy {
+                    cross_level.push(format!("variants.{name}.source and {field}"));
+                }
+            }
+        }
+        if !cross_level.is_empty() {
+            bail!(
+                "`source:` is mutually exclusive with the legacy settings across package and variant levels: {}",
+                cross_level.join("; ")
+            );
         }
         Ok(())
     }

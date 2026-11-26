@@ -4,8 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use fromager_core::config::Settings;
+use fromager_core::graph::read_graph;
 use fromager_core::plan::{Plan, PlanMode, PlanPackage, write_plan};
 use fromager_core::prepare::{download_with_digest, prepare, read_build_system, stage_source};
+use fromager_core::source::{SourceKind, SourceRequest};
 use pep440_rs::Version;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17,8 +19,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Serve `bytes` once per connection on a local port and return the URL.
-async fn serve_bytes(bytes: Vec<u8>) -> String {
+/// Serve `bytes` once per connection on a local port and return the base URL.
+async fn serve_base(bytes: Vec<u8>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -48,7 +50,12 @@ async fn serve_bytes(bytes: Vec<u8>) -> String {
             });
         }
     });
-    format!("http://{address}/sample-1.0.0.tar.gz")
+    format!("http://{address}")
+}
+
+/// Serve `bytes` once per connection and return a URL naming the sdist fixture.
+async fn serve_bytes(bytes: Vec<u8>) -> String {
+    format!("{}/sample-1.0.0.tar.gz", serve_base(bytes).await)
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -134,7 +141,7 @@ async fn test_prepare_end_to_end_local() {
     write_plan(&plan, &work.path().join("plan.lock")).unwrap();
 
     // Act
-    prepare(work.path(), &Settings::default(), None)
+    prepare(work.path(), &Settings::default(), None, None)
         .await
         .unwrap();
 
@@ -179,15 +186,29 @@ fn planned_package(url: &str) -> PlanPackage {
     }
 }
 
+/// The source request of a package built from the plan's archive.
+fn archive_request() -> SourceRequest {
+    SourceRequest {
+        kind: SourceKind::Sdist,
+        index_url: None,
+        download_url: None,
+        destination_filename: None,
+    }
+}
+
 #[tokio::test]
 async fn test_stage_source_reports_git_checkout_not_implemented() {
     // Arrange: a self-contained git URL.
     let work = tempfile::tempdir().unwrap();
     let package = planned_package("git+https://github.com/org/repo@refs/tags/v1.0.0");
     let source_dir = work.path().join("sources/demo-1.0.0");
+    let request = SourceRequest {
+        kind: SourceKind::GitCheckout,
+        ..archive_request()
+    };
 
     // Act
-    let err = stage_source(work.path(), &package, &source_dir)
+    let err = stage_source(work.path(), &package, &source_dir, &request)
         .await
         .expect_err("git checkouts land in a later task");
 
@@ -200,21 +221,338 @@ async fn test_stage_source_reports_git_checkout_not_implemented() {
 }
 
 #[tokio::test]
-async fn test_stage_source_reports_prebuilt_wheel_not_implemented() {
-    // Arrange: a wheel URL resolved by a prebuilt provider.
+async fn test_stage_source_rejects_a_prebuilt_wheel() {
+    // Arrange: a prebuilt source reaches the archive stager.
     let work = tempfile::tempdir().unwrap();
     let package = planned_package("https://files.test/demo-1.0.0-py3-none-any.whl");
     let source_dir = work.path().join("sources/demo-1.0.0");
+    let request = SourceRequest {
+        kind: SourceKind::PrebuiltWheel,
+        ..archive_request()
+    };
 
     // Act
-    let err = stage_source(work.path(), &package, &source_dir)
+    let err = stage_source(work.path(), &package, &source_dir, &request)
         .await
-        .expect_err("prebuilt wheels land in a later task");
+        .expect_err("prebuilt wheels are staged by the prepare stage itself");
 
     // Assert
     let message = format!("{err:#}");
     assert!(
-        message.contains("prebuilt wheel") && message.contains("not implemented"),
+        message.contains("prebuilt wheel") && message.contains("stage_prebuilt_wheel"),
         "got: {message}"
     );
+}
+
+/// Build minimal wheel bytes for `name` at `version`.
+fn wheel_bytes(name: &str, version: &str, with_metadata: bool) -> Vec<u8> {
+    use std::io::Write as _;
+
+    let module = name.replace('-', "_");
+    let dist_info = format!("{module}-{version}.dist-info");
+    let mut buffer = Vec::new();
+    {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buffer));
+        let options = zip::write::SimpleFileOptions::default();
+        writer
+            .start_file(format!("{module}/__init__.py"), options)
+            .unwrap();
+        writer.write_all(b"").unwrap();
+        if with_metadata {
+            writer
+                .start_file(format!("{dist_info}/METADATA"), options)
+                .unwrap();
+            writer
+                .write_all(
+                    format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n").as_bytes(),
+                )
+                .unwrap();
+        }
+        writer
+            .start_file(format!("{dist_info}/WHEEL"), options)
+            .unwrap();
+        writer
+            .write_all(b"Wheel-Version: 1.0\nTag: py3-none-any\n")
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    buffer
+}
+
+/// Write `plan.lock` for one package whose plan URL does not matter.
+fn write_plan_for(work: &Path, name: &str, package_version: &str) {
+    let plan = Plan {
+        variant: "cpu".to_owned(),
+        mode: PlanMode::PerPackage,
+        packages: vec![PlanPackage {
+            name: name.to_owned(),
+            version: package_version.parse::<Version>().unwrap(),
+            sdist_url: format!("https://files.test/{name}-{package_version}.tar.gz"),
+            sdist_sha256: "0".repeat(64),
+            requires: Vec::new(),
+        }],
+    };
+    write_plan(&plan, &work.join("plan.lock")).unwrap();
+}
+
+/// Write a package settings file marking `cpu` prebuilt against `index_url`.
+fn write_prebuilt_settings(settings_dir: &Path, name: &str, index_url: &str) {
+    fs::write(
+        settings_dir.join(format!("{name}.yaml")),
+        format!("variants:\n  cpu:\n    pre_built: true\n    wheel_server_url: {index_url}\n"),
+    )
+    .unwrap();
+}
+
+/// A PEP 691 body advertising one prebuilt wheel.
+fn prebuilt_index_body(filename: &str, url: &str, sha256: &str) -> String {
+    serde_json::json!({
+        "files": [{
+            "filename": filename,
+            "url": url,
+            "hashes": {"sha256": sha256}
+        }]
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn test_prepare_stages_a_prebuilt_wheel() {
+    // Arrange: a local index advertising one pure-Python wheel, a plan pinning
+    // the version, and a variant that marks the package prebuilt.
+    let work = tempfile::tempdir().unwrap();
+    let settings_dir = tempfile::tempdir().unwrap();
+    write_plan_for(work.path(), "demo", "1.0.0");
+    let wheel = wheel_bytes("demo", "1.0.0", true);
+    let digest = sha256_hex(&wheel);
+    let filename = "demo-1.0.0-py3-none-any.whl";
+    let wheel_base = serve_base(wheel.clone()).await;
+    let wheel_url = format!("{wheel_base}/{filename}");
+    let index_base =
+        serve_base(prebuilt_index_body(filename, &wheel_url, &digest).into_bytes()).await;
+    let index_url = format!("{index_base}/simple/");
+    write_prebuilt_settings(settings_dir.path(), "demo", &index_url);
+
+    // Act
+    prepare(
+        work.path(),
+        &Settings::default(),
+        Some(settings_dir.path()),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Assert: the verified wheel is staged in the flat index, the package was
+    // never unpacked or given a build venv, and the graph records it prebuilt.
+    assert_eq!(
+        fs::read(work.path().join("index").join(filename)).unwrap(),
+        wheel
+    );
+    assert!(
+        !work.path().join("sources/demo-1.0.0").exists(),
+        "a prebuilt package must not be unpacked"
+    );
+    assert!(
+        !work.path().join("venvs/demo-1.0.0").exists(),
+        "a prebuilt package must not get a build venv"
+    );
+    assert!(
+        !work.path().join("sdists").join(filename).exists(),
+        "a prebuilt package must not download an sdist"
+    );
+    let graph = read_graph(&work.path().join("graph.json")).unwrap();
+    let node = graph.node("demo==1.0.0").unwrap();
+    assert!(node.pre_built, "the graph node must be marked prebuilt");
+    assert_eq!(node.download_url, wheel_url);
+}
+
+#[tokio::test]
+async fn test_prepare_rejects_a_prebuilt_wheel_without_metadata() {
+    // Arrange: a wheel zip without `.dist-info/METADATA`.
+    let work = tempfile::tempdir().unwrap();
+    let settings_dir = tempfile::tempdir().unwrap();
+    write_plan_for(work.path(), "demo", "1.0.0");
+    let wheel = wheel_bytes("demo", "1.0.0", false);
+    let digest = sha256_hex(&wheel);
+    let filename = "demo-1.0.0-py3-none-any.whl";
+    let wheel_base = serve_base(wheel).await;
+    let wheel_url = format!("{wheel_base}/{filename}");
+    let index_base =
+        serve_base(prebuilt_index_body(filename, &wheel_url, &digest).into_bytes()).await;
+    let index_url = format!("{index_base}/simple/");
+    write_prebuilt_settings(settings_dir.path(), "demo", &index_url);
+
+    // Act
+    let err = prepare(
+        work.path(),
+        &Settings::default(),
+        Some(settings_dir.path()),
+        None,
+    )
+    .await
+    .expect_err("a wheel without METADATA must be rejected");
+
+    // Assert: the error names METADATA and the invalid wheel is not staged.
+    assert!(format!("{err:#}").contains("METADATA"), "got: {err:#}");
+    assert!(
+        !work.path().join("index").join(filename).exists(),
+        "an invalid wheel must not stay in the flat index"
+    );
+}
+
+#[tokio::test]
+async fn test_prepare_rejects_a_prebuilt_digest_mismatch() {
+    // Arrange: the index publishes a digest that does not match the wheel.
+    let work = tempfile::tempdir().unwrap();
+    let settings_dir = tempfile::tempdir().unwrap();
+    write_plan_for(work.path(), "demo", "1.0.0");
+    let wheel = wheel_bytes("demo", "1.0.0", true);
+    let filename = "demo-1.0.0-py3-none-any.whl";
+    let wheel_base = serve_base(wheel).await;
+    let wheel_url = format!("{wheel_base}/{filename}");
+    let index_base =
+        serve_base(prebuilt_index_body(filename, &wheel_url, &"0".repeat(64)).into_bytes()).await;
+    let index_url = format!("{index_base}/simple/");
+    write_prebuilt_settings(settings_dir.path(), "demo", &index_url);
+
+    // Act
+    let err = prepare(
+        work.path(),
+        &Settings::default(),
+        Some(settings_dir.path()),
+        None,
+    )
+    .await
+    .expect_err("a digest mismatch must be fatal");
+
+    // Assert
+    assert!(
+        format!("{err:#}").contains("sha256 mismatch"),
+        "got: {err:#}"
+    );
+    assert!(!work.path().join("index").join(filename).exists());
+}
+
+#[tokio::test]
+async fn test_prepare_rejects_an_incompatible_prebuilt_wheel() {
+    // Arrange: only a Windows wheel is published for the target version.
+    let work = tempfile::tempdir().unwrap();
+    let settings_dir = tempfile::tempdir().unwrap();
+    write_plan_for(work.path(), "demo", "1.0.0");
+    let wheel = wheel_bytes("demo", "1.0.0", true);
+    let digest = sha256_hex(&wheel);
+    let filename = "demo-1.0.0-cp312-cp312-win_amd64.whl";
+    let wheel_base = serve_base(wheel).await;
+    let wheel_url = format!("{wheel_base}/{filename}");
+    let index_base =
+        serve_base(prebuilt_index_body(filename, &wheel_url, &digest).into_bytes()).await;
+    let index_url = format!("{index_base}/simple/");
+    write_prebuilt_settings(settings_dir.path(), "demo", &index_url);
+
+    // Act
+    let err = prepare(
+        work.path(),
+        &Settings::default(),
+        Some(settings_dir.path()),
+        None,
+    )
+    .await
+    .expect_err("an incompatible platform must be rejected");
+
+    // Assert
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("prebuilt wheel") && message.contains("demo") && message.contains("1.0.0"),
+        "got: {message}"
+    );
+    assert!(
+        fs::read_dir(work.path().join("index"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn test_prepare_downloads_a_legacy_download_source_from_its_template() {
+    // Arrange: a legacy download_source template served by a local mirror and
+    // a custom destination filename.
+    let work = tempfile::tempdir().unwrap();
+    let settings_dir = tempfile::tempdir().unwrap();
+    write_plan_for(work.path(), "sample", "1.0.0");
+    let archive = fs::read(fixture("sample-1.0.0.tar.gz")).unwrap();
+    let mirror = serve_base(archive).await;
+    fs::write(
+        settings_dir.path().join("sample.yaml"),
+        format!(
+            "download_source:\n  url: {mirror}/mirror/v${{version}}/sample-${{version}}.tar.gz\n  destination_filename: custom_sample-${{version}}.tar.gz\n"
+        ),
+    )
+    .unwrap();
+
+    // Act
+    prepare(
+        work.path(),
+        &Settings::default(),
+        Some(settings_dir.path()),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Assert: the template was substituted, the destination filename honored,
+    // and the graph records the URL that was actually downloaded.
+    let expected_url = format!("{mirror}/mirror/v1.0.0/sample-1.0.0.tar.gz");
+    let archive = work.path().join("sdists/custom_sample-1.0.0.tar.gz");
+    assert!(archive.is_file(), "the template download must be saved");
+    assert!(
+        work.path()
+            .join("sources/sample-1.0.0/MODULE.txt")
+            .is_file()
+    );
+    let graph = read_graph(&work.path().join("graph.json")).unwrap();
+    assert_eq!(
+        graph.node("sample==1.0.0").unwrap().download_url,
+        expected_url
+    );
+}
+
+#[tokio::test]
+async fn test_prepare_keeps_an_existing_wheel_when_the_refresh_fails() {
+    // Arrange: a previously staged wheel and an index whose digest no longer
+    // matches, as during a broken mirror refresh.
+    let work = tempfile::tempdir().unwrap();
+    let settings_dir = tempfile::tempdir().unwrap();
+    write_plan_for(work.path(), "demo", "1.0.0");
+    let filename = "demo-1.0.0-py3-none-any.whl";
+    let previous = work.path().join("index").join(filename);
+    fs::create_dir_all(previous.parent().unwrap()).unwrap();
+    fs::write(&previous, b"previously staged wheel").unwrap();
+    let wheel = wheel_bytes("demo", "1.0.0", true);
+    let wheel_base = serve_base(wheel).await;
+    let wheel_url = format!("{wheel_base}/{filename}");
+    let index_base =
+        serve_base(prebuilt_index_body(filename, &wheel_url, &"0".repeat(64)).into_bytes()).await;
+    let index_url = format!("{index_base}/simple/");
+    write_prebuilt_settings(settings_dir.path(), "demo", &index_url);
+
+    // Act
+    prepare(
+        work.path(),
+        &Settings::default(),
+        Some(settings_dir.path()),
+        None,
+    )
+    .await
+    .expect_err("the refresh must fail");
+
+    // Assert: staging is atomic, so the usable wheel survives and no temporary
+    // file is left behind.
+    assert_eq!(fs::read(&previous).unwrap(), b"previously staged wheel");
+    let leftovers: Vec<_> = fs::read_dir(work.path().join("index"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(leftovers, vec![std::ffi::OsString::from(filename)]);
 }

@@ -171,3 +171,119 @@ fn test_package_settings_unknown_field_rejected() {
         "error must name the unknown field, got: {err:#}"
     );
 }
+
+#[test]
+fn test_package_settings_legacy_source_fields_parse() {
+    // Arrange: the source-related subset of cupy_cuda13x.yaml.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("cupy-cuda13x.yaml"),
+        "download_source:\n  url: https://gitlab.test/cupy/-/archive/v${version}/cupy-v${version}.tar.gz\n  destination_filename: cupy_cuda13x-${version}.tar.gz\nresolver_dist:\n  include_sdists: false\n  include_wheels: true\n  min_release_age: 0\nvariants:\n  rocm-ubi9:\n    env:\n      FLYDSL_RELEASE_TYPE: release\n",
+    )
+    .unwrap();
+
+    // Act
+    let settings =
+        load_package_settings(dir.path(), "cupy-cuda13x").expect("legacy settings must load");
+
+    // Assert: every modeled legacy field survives, with the fromager defaults
+    // for the resolver_dist booleans.
+    let download = settings.download_source.as_ref().unwrap();
+    assert_eq!(
+        download.url.as_deref(),
+        Some("https://gitlab.test/cupy/-/archive/v${version}/cupy-v${version}.tar.gz")
+    );
+    assert_eq!(
+        download.destination_filename.as_deref(),
+        Some("cupy_cuda13x-${version}.tar.gz")
+    );
+    let resolver = settings.resolver_dist.as_ref().unwrap();
+    assert_eq!(resolver.sdist_server_url, None);
+    assert!(!resolver.include_sdists);
+    assert!(resolver.include_wheels);
+    assert!(!resolver.ignore_platform);
+    assert_eq!(resolver.min_release_age, Some(0));
+    assert_eq!(
+        settings.variants["rocm-ubi9"].env["FLYDSL_RELEASE_TYPE"],
+        "release"
+    );
+}
+
+#[test]
+fn test_resolver_dist_defaults_follow_fromager() {
+    // Arrange: an empty resolver_dist section.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("demo.yaml"), "resolver_dist: {}\n").unwrap();
+
+    // Act
+    let settings = load_package_settings(dir.path(), "demo").expect("empty resolver_dist loads");
+
+    // Assert
+    let resolver = settings.resolver_dist.as_ref().unwrap();
+    assert!(resolver.include_sdists);
+    assert!(!resolver.include_wheels);
+    assert!(!resolver.ignore_platform);
+    assert_eq!(resolver.min_release_age, None);
+}
+
+#[test]
+fn test_destination_filename_rejects_paths() {
+    // Arrange: a destination filename that would escape the sdists directory.
+    let yaml = "download_source:\n  url: https://files.test/demo-{version}.tar.gz\n  destination_filename: ../evil.tar.gz\n";
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("demo.yaml"), yaml).unwrap();
+
+    // Act
+    let err = load_package_settings(dir.path(), "demo")
+        .expect_err("a path-like destination filename must be rejected");
+
+    // Assert
+    assert!(
+        format!("{err:#}").contains("destination_filename"),
+        "error must name the field, got: {err:#}"
+    );
+}
+
+#[test]
+fn test_ignore_platform_requires_include_wheels() {
+    // Arrange: fromager rejects ignore_platform without include_wheels.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("demo.yaml"),
+        "resolver_dist:\n  include_wheels: false\n  ignore_platform: true\n",
+    )
+    .unwrap();
+
+    // Act
+    let err = load_package_settings(dir.path(), "demo")
+        .expect_err("ignore_platform without include_wheels must be rejected");
+
+    // Assert
+    assert!(
+        format!("{err:#}").contains("ignore_platform"),
+        "error must name the field, got: {err:#}"
+    );
+}
+
+#[test]
+fn test_legacy_download_source_requires_a_version_placeholder() {
+    // Arrange: a legacy template without any version placeholder would serve
+    // the same artifact for every version.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("demo.yaml"),
+        "download_source:\n  url: https://files.test/demo.tar.gz\n",
+    )
+    .unwrap();
+
+    // Act
+    let err = load_package_settings(dir.path(), "demo")
+        .expect_err("a template without a version placeholder must be rejected");
+
+    // Assert
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("download_source.url") && message.contains("placeholder"),
+        "got: {message}"
+    );
+}

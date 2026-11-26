@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use pep440_rs::Version;
 use serde::{Deserialize, Serialize};
 
@@ -115,9 +115,9 @@ pub struct DownloadedSource {
 
 /// A source-resolver profile, discriminated on `provider:`.
 ///
-/// Unknown fields are rejected so a typo in a settings file fails loudly.
-/// Package- and variant-level exclusivity with the legacy source fields
-/// (`download_source`, `resolver_dist`) lands with those fields.
+/// Unknown fields are rejected so a typo in a settings file fails loudly. An
+/// explicit profile is mutually exclusive with the legacy source settings at
+/// both levels; `PackageSettings::validate` enforces it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "provider", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SourceResolver {
@@ -311,6 +311,24 @@ impl SourceResolver {
         }
     }
 
+    /// The index a PyPI profile consults, if it consults one.
+    pub fn index_url(&self) -> Option<&str> {
+        match self {
+            Self::PypiSdist { index_url, .. }
+            | Self::PypiPrebuilt { index_url, .. }
+            | Self::PypiDownload { index_url, .. } => Some(index_url),
+            _ => None,
+        }
+    }
+
+    /// The download URL template of a `pypi-download` profile.
+    pub fn download_url(&self) -> Option<&str> {
+        match self {
+            Self::PypiDownload { download_url, .. } => Some(download_url),
+            _ => None,
+        }
+    }
+
     /// Validate the profile against the fields it requires.
     pub fn validate(&self) -> Result<()> {
         match self {
@@ -452,7 +470,8 @@ fn capture_group_count(pattern: &str) -> usize {
 /// The source resolver for `package` under `variant`.
 ///
 /// A variant-level `source:` wins over the package-level one, matching
-/// fromager's precedence. `None` means the default `pypi-sdist` behavior.
+/// fromager's precedence. `None` means the legacy settings or the default
+/// `pypi-sdist` behavior.
 pub fn configured_source<'a>(
     package: &'a PackageSettings,
     variant: &str,
@@ -464,12 +483,153 @@ pub fn configured_source<'a>(
         .or(package.source.as_ref())
 }
 
-/// The effective source resolver for `package` under `variant`, falling back to
-/// the default `pypi-sdist` profile.
+/// The effective source resolver for `package` under `variant`.
+///
+/// Precedence: an explicit variant-level `source:`, then the package-level
+/// `source:`, then the legacy settings (mapped onto the equivalent provider),
+/// then the default `pypi-sdist` profile.
 pub fn effective_source(package: &PackageSettings, variant: &str) -> SourceResolver {
-    configured_source(package, variant)
-        .cloned()
-        .unwrap_or_default()
+    if let Some(source) = configured_source(package, variant) {
+        return source.clone();
+    }
+    legacy_source(package, variant).unwrap_or_default()
+}
+
+/// Map the legacy settings onto a provider profile.
+///
+/// The legacy surface the fondue corpus uses is:
+///
+/// - a variant with `pre_built: true` or a `wheel_server_url` resolves a
+///   prebuilt wheel from that index, which becomes `pypi-prebuilt`;
+/// - a `download_source.url` template becomes `pypi-download`, resolving the
+///   version from `resolver_dist.sdist_server_url` (or PyPI) and downloading
+///   the template;
+/// - a `resolver_dist` that only overrides the index or the cooldown becomes
+///   the default `pypi-sdist` with those overrides.
+///
+/// `include_sdists` and `include_wheels` are carried for corpus compatibility;
+/// M3 resolves versions with `uv`, so they do not select a provider here.
+fn legacy_source(package: &PackageSettings, variant: &str) -> Option<SourceResolver> {
+    let variant_settings = package.variants.get(variant);
+    let pre_built = variant_settings
+        .and_then(|settings| settings.pre_built)
+        .unwrap_or(false);
+    let wheel_server_url =
+        variant_settings.and_then(|settings| settings.wheel_server_url.as_deref());
+    let resolver_dist = package.resolver_dist.as_ref();
+    let min_release_age = resolver_dist.and_then(|resolver| resolver.min_release_age);
+
+    if pre_built || wheel_server_url.is_some() {
+        return Some(SourceResolver::PypiPrebuilt {
+            build_sdist: None,
+            min_release_age,
+            index_url: wheel_server_url.unwrap_or(DEFAULT_INDEX_URL).to_owned(),
+        });
+    }
+
+    let index_url = resolver_dist
+        .and_then(|resolver| resolver.sdist_server_url.clone())
+        .unwrap_or_else(|| DEFAULT_INDEX_URL.to_owned());
+
+    if let Some(template) = package
+        .download_source
+        .as_ref()
+        .and_then(|download| download.url.as_deref())
+    {
+        return Some(SourceResolver::PypiDownload {
+            build_sdist: Some(BuildSdist::Tarball),
+            min_release_age,
+            index_url,
+            download_url: normalize_template(template),
+            download_kind: DownloadKind::Sdist,
+        });
+    }
+
+    if resolver_dist.is_some_and(|resolver| {
+        resolver.sdist_server_url.is_some() || resolver.min_release_age.is_some()
+    }) {
+        return Some(SourceResolver::PypiSdist {
+            build_sdist: Some(BuildSdist::Tarball),
+            min_release_age,
+            index_url,
+        });
+    }
+    None
+}
+
+/// Normalize a legacy URL template to the provider's `{version}` form.
+fn normalize_template(template: &str) -> String {
+    template.replace("${version}", "{version}")
+}
+
+/// Substitute the resolved version into a URL or file-name template.
+///
+/// Both the legacy `${version}` form and the provider `{version}` form are
+/// understood.
+pub fn substitute_version(template: &str, version: &Version) -> String {
+    let version = version.to_string();
+    template
+        .replace("${version}", &version)
+        .replace("{version}", &version)
+}
+
+/// What the prepare stage needs to know about a package's effective source.
+///
+/// The kind comes from the effective [`SourceResolver`] and is authoritative,
+/// rather than re-derived from the download URL: a `github-tag-download`
+/// archive is a tarball even though its URL looks like an sdist, and a
+/// `pypi-prebuilt` package has a wheel URL even when the plan recorded an
+/// sdist. Passing this value into the stage keeps the graph and build-order
+/// parity files free of a new field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceRequest {
+    /// How prepare should stage the source.
+    pub kind: SourceKind,
+    /// Index a PyPI profile consults.
+    pub index_url: Option<String>,
+    /// Concrete download URL of a URL-template source, version substituted.
+    pub download_url: Option<String>,
+    /// Concrete destination file name of a URL-template download.
+    pub destination_filename: Option<String>,
+}
+
+impl SourceRequest {
+    /// Build the request for `package` under `variant` at `version`.
+    pub fn for_package(
+        package: &PackageSettings,
+        variant: &str,
+        version: &Version,
+    ) -> Result<Self> {
+        let source = effective_source(package, variant);
+        // Explicit profiles are validated at load time; this also covers a
+        // profile produced by the legacy mapping.
+        source.validate().with_context(|| {
+            format!("validating the effective source under variant `{variant}`")
+        })?;
+        let kind = source.source_kind().with_context(|| {
+            format!(
+                "the package has no available source under variant `{variant}` (provider `{}`)",
+                source.provider()
+            )
+        })?;
+        let download_url = source
+            .download_url()
+            .map(|template| substitute_version(template, version));
+        let destination_filename = match &source {
+            SourceResolver::PypiDownload { .. } => package
+                .download_source
+                .as_ref()
+                .and_then(|download| download.destination_filename.as_deref())
+                .map(|template| substitute_version(template, version)),
+            _ => None,
+        };
+        Ok(Self {
+            kind,
+            index_url: source.index_url().map(str::to_owned),
+            download_url,
+            destination_filename,
+        })
+    }
 }
 
 fn default_tarball() -> Option<BuildSdist> {

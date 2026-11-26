@@ -241,3 +241,29 @@ async fn test_finish_fails_on_missing_wheel() {
         "the error must name the package without a wheel, got: {message}"
     );
 }
+
+#[tokio::test]
+async fn test_finish_collects_a_prebuilt_wheel_without_an_sdist() {
+    // Arrange: a prebuilt package whose only artifact is its staged wheel.
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    let artifact = root.path().join("artifact");
+    fs::create_dir_all(work.join("index")).unwrap();
+    stage_plan(&work, vec![package("demo", "1.0.0")]);
+    fs::write(
+        work.join("index/demo-1.0.0-py3-none-any.whl"),
+        b"prebuilt wheel",
+    )
+    .unwrap();
+    fs::write(work.join("build-order.json"), b"[]").unwrap();
+
+    // Act
+    finish(&work, &artifact).await.unwrap();
+
+    // Assert: the prebuilt wheel is collected and no sdist is required.
+    assert_eq!(
+        fs::read(artifact.join("demo-1.0.0-py3-none-any.whl")).unwrap(),
+        b"prebuilt wheel"
+    );
+    assert_eq!(fs::read(artifact.join("build-order.json")).unwrap(), b"[]");
+}

@@ -295,6 +295,136 @@ pub fn select_cached_wheel(
     Ok(None)
 }
 
+/// A prebuilt wheel selected from an index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WheelFile {
+    /// File name as published on the index.
+    pub filename: String,
+    /// Download URL.
+    pub url: String,
+    /// Hex-encoded SHA-256 digest.
+    pub sha256: String,
+}
+
+/// Select the best prebuilt wheel for `canonical_name` at exactly `version`.
+///
+/// Only wheels compatible with the target Python `python` (such as `3.12`) on
+/// Linux x86_64 are candidates. The compatibility check is a documented M3
+/// simplification of packaging's tag system:
+///
+/// - the interpreter tag must be `cp{XY}`, `py{XY}`, or `py{X}`;
+/// - the ABI tag must be `cp{XY}`, `abi3`, or `none`;
+/// - the platform tag must be `any`, `linux_x86_64`, or a `manylinux*_x86_64`
+///   tag.
+///
+/// Among the candidates, a binary wheel specific to the interpreter and
+/// platform beats a pure-Python `py3-none-any` wheel; an equal score falls back
+/// to the file name so selection is deterministic. A wheel without a published
+/// `sha256` is skipped, because it could not be verified before staging.
+pub fn select_prebuilt_wheel(
+    body: &str,
+    canonical_name: &str,
+    version: &Version,
+    python: &str,
+) -> Result<WheelFile> {
+    let index: SimpleIndex = serde_json::from_str(body)
+        .with_context(|| format!("parsing simple index response for {canonical_name}"))?;
+    let mut candidates: Vec<(u32, &SimpleFile, String)> = Vec::new();
+    for file in &index.files {
+        if !file.filename.ends_with(WHEEL_EXTENSION) {
+            continue;
+        }
+        let Ok(parsed) = parse_wheel_filename(Path::new(&file.filename)) else {
+            continue;
+        };
+        if canonicalize(&parsed.dist_name) != canonical_name || parsed.version != *version {
+            continue;
+        }
+        let Some(score) = compatibility_score(&parsed.tags, python) else {
+            continue;
+        };
+        let Some(sha256) = file.hashes.get("sha256") else {
+            continue;
+        };
+        candidates.push((score, file, sha256.clone()));
+    }
+    candidates.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| left.1.filename.cmp(&right.1.filename))
+    });
+    let Some((_, file, sha256)) = candidates.into_iter().next() else {
+        bail!(
+            "no prebuilt wheel found for {canonical_name} {version} compatible with Python {python} on linux x86_64"
+        );
+    };
+    Ok(WheelFile {
+        filename: file.filename.clone(),
+        url: file.url.clone(),
+        sha256,
+    })
+}
+
+/// Score a wheel's `[python, abi, platform]` tags for the target `python`, or
+/// return `None` when the wheel is not compatible.
+fn compatibility_score(tags: &[String], python: &str) -> Option<u32> {
+    if tags.len() != 3 {
+        return None;
+    }
+    let compact = python.replace('.', "");
+    let cp = format!("cp{compact}");
+    let py = format!("py{compact}");
+    let py_major = format!("py{}", python.split('.').next().unwrap_or("3"));
+
+    let interpreter = tags[0]
+        .split('.')
+        .map(|tag| match tag {
+            tag if tag == cp => 50,
+            tag if tag == py => 20,
+            tag if tag == py_major => 10,
+            _ => 0,
+        })
+        .max()?;
+    if interpreter == 0 {
+        return None;
+    }
+
+    let abi = tags[1]
+        .split('.')
+        .map(|tag| match tag {
+            tag if tag == cp => 30,
+            "abi3" => 20,
+            "none" => 5,
+            _ => 0,
+        })
+        .max()?;
+    if abi == 0 {
+        return None;
+    }
+
+    let platform = tags[2]
+        .split('.')
+        .map(|tag| {
+            if tag == "any" {
+                0
+            } else if tag == "linux_x86_64"
+                || (tag.starts_with("manylinux") && tag.ends_with("x86_64"))
+            {
+                20
+            } else {
+                // musllinux (and every non-glibc or non-x86_64 tag) cannot
+                // load on the glibc x86_64 target this build produces.
+                -1
+            }
+        })
+        .max()?;
+    if platform < 0 {
+        return None;
+    }
+    Some(interpreter + abi + platform as u32)
+}
+
 /// Whether `file` is a source distribution.
 ///
 /// The `packagetype` field is used when present; otherwise the type is

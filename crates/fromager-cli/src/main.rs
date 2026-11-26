@@ -410,7 +410,13 @@ async fn run_prepare(args: PrepareArgs, global: &GlobalArgs) -> Result<BuildOutc
     ensure_settings_dir(settings_dir.as_deref())?;
     let patches_dir = global.patches_dir(args.patches_dir.as_deref());
     ensure_patches_dir(patches_dir.as_deref())?;
-    prepare(&args.work_dir, &settings, patches_dir.as_deref()).await?;
+    prepare(
+        &args.work_dir,
+        &settings,
+        settings_dir.as_deref(),
+        patches_dir.as_deref(),
+    )
+    .await?;
     Ok(BuildOutcome::Complete)
 }
 
@@ -501,7 +507,13 @@ async fn run_pipeline(args: RunArgs, global: &GlobalArgs) -> Result<BuildOutcome
     let plan = plan_stage(&pins, &constraints, &settings, &args.work_dir).await?;
     println!("plan: {} packages", plan.packages.len());
 
-    prepare(&args.work_dir, &settings, patches_dir.as_deref()).await?;
+    prepare(
+        &args.work_dir,
+        &settings,
+        settings_dir.as_deref(),
+        patches_dir.as_deref(),
+    )
+    .await?;
     println!("prepare: {} packages", plan.packages.len());
 
     let options = build_options(args.max_workers, args.best_effort)?;
@@ -556,6 +568,7 @@ async fn run_bootstrap(args: BootstrapArgs, global: &GlobalArgs) -> Result<Build
     prepare_with_cache(
         &args.work_dir,
         &settings,
+        settings_dir.as_deref(),
         patches_dir.as_deref(),
         args.cache_wheel_server_url.as_deref(),
     )

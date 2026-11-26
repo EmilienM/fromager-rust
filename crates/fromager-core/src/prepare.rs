@@ -10,16 +10,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
-use crate::config::Settings;
+use crate::config::{PackageSettings, Settings, is_plain_file_name, load_package_settings};
 use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
+use crate::index::{IndexClient, select_prebuilt_wheel};
 use crate::plan::{Plan, PlanPackage, read_plan, resolved_versions, verify_uv};
 use crate::requirements::canonicalize;
-use crate::source::{DownloadedSource, SourceKind};
+use crate::source::{DownloadedSource, SourceKind, SourceRequest};
 use crate::unpack::unpack_archive;
 use crate::uv::{
     UV_CACHE_DIR, filtered_parent_env, index_args_with_cache, installed_versions, uv_env,
 };
 use crate::vendor::vendor_rust;
+use crate::wheel::{remove_stale_wheels, validate_wheel_metadata};
 
 /// Name of the plan file read by the stage.
 const PLAN_FILE: &str = "plan.lock";
@@ -99,6 +101,18 @@ pub async fn download_with_digest(
         }
         Err(DownloadFailure::Transport(error)) => Err(error),
     }
+}
+
+/// Download `url` to `dest` without a known digest.
+///
+/// Used by a URL-template source, whose artifact is not the index sdist and so
+/// has no published digest to verify against. The observed SHA-256 is logged
+/// so the download can still be audited.
+pub async fn download_unverified(url: &str, dest: &Path) -> Result<PathBuf> {
+    let client = reqwest::Client::new();
+    let digest = download_and_hash(&client, url, dest).await?;
+    eprintln!("downloaded {url} (sha256 {digest})");
+    Ok(dest.to_path_buf())
 }
 
 /// Download `url` to `dest`, verifying its SHA-256 digest and keeping an
@@ -224,16 +238,18 @@ struct BuildSystemTable {
 
 /// Prepare every package of `work_dir/plan.lock`, in plan order.
 ///
-/// When `patches_dir` is given, the patches of each package are applied to its
-/// unpacked source tree before its build system is read. Rust packages have
-/// their cargo dependencies vendored after patches and before the build system
-/// is read.
+/// When `settings_dir` is given, each package's settings select its source
+/// profile and the legacy surface. When `patches_dir` is given, the patches of
+/// each package are applied to its unpacked source tree before its build system
+/// is read. Rust packages have their cargo dependencies vendored after patches
+/// and before the build system is read.
 pub async fn prepare(
     work_dir: &Path,
     settings: &Settings,
+    settings_dir: Option<&Path>,
     patches_dir: Option<&Path>,
 ) -> Result<()> {
-    prepare_with_cache(work_dir, settings, patches_dir, None).await
+    prepare_with_cache(work_dir, settings, settings_dir, patches_dir, None).await
 }
 
 /// Prepare every package, with the remote wheel cache as an extra index for
@@ -245,11 +261,19 @@ pub async fn prepare(
 pub async fn prepare_with_cache(
     work_dir: &Path,
     settings: &Settings,
+    settings_dir: Option<&Path>,
     patches_dir: Option<&Path>,
     cache_url: Option<&str>,
 ) -> Result<()> {
     let work_dir = std::path::absolute(work_dir)
         .with_context(|| format!("resolving work directory {}", work_dir.display()))?;
+    let settings_dir = match settings_dir {
+        Some(dir) => Some(
+            std::path::absolute(dir)
+                .with_context(|| format!("resolving settings directory {}", dir.display()))?,
+        ),
+        None => None,
+    };
     let patches_dir = match patches_dir {
         Some(dir) => Some(
             std::path::absolute(dir)
@@ -280,18 +304,17 @@ pub async fn prepare_with_cache(
     } else {
         BuildGraph::from_plan(&plan)?
     };
+    let context = PrepareContext {
+        plan: &plan,
+        settings,
+        settings_dir: settings_dir.as_deref(),
+        patches_dir: patches_dir.as_deref(),
+        cache_url,
+    };
     for package in &plan.packages {
-        prepare_package(
-            &work_dir,
-            package,
-            &plan,
-            settings,
-            patches_dir.as_deref(),
-            cache_url,
-            &mut graph,
-        )
-        .await
-        .with_context(|| format!("preparing {} {}", package.name, package.version))?;
+        prepare_package(&work_dir, package, &context, &mut graph)
+            .await
+            .with_context(|| format!("preparing {} {}", package.name, package.version))?;
         // Persist after every package so an interrupted prepare keeps the
         // build-system edges of the packages it already completed.
         graph.write_graph(&graph_path)?;
@@ -402,20 +425,25 @@ fn apply_patch(patch: &Path, source_dir: &Path, package: &str, version: &Version
 
 /// Download and stage a planned package's source into `source_dir`.
 ///
-/// The download kind comes from the self-contained URL produced by resolution,
-/// so the resolve and download steps can run in separate commands. Archive
-/// kinds reuse the digest-verified unpack path. Git checkouts and prebuilt
-/// wheels are staged by later tasks and currently fail with an actionable
-/// error instead of silently downloading something unusable.
+/// The request carries the effective resolver's kind, so the kind is
+/// authoritative instead of being inferred from the URL: a
+/// `github-tag-download` archive stays a tarball even though its URL looks like
+/// an sdist. A URL-template source downloads from its substituted template; an
+/// index source reuses the digest-verified plan archive. Git checkouts land in
+/// a later task, and prebuilt wheels are staged by [`stage_prebuilt_wheel`].
 pub async fn stage_source(
     work_dir: &Path,
     package: &PlanPackage,
     source_dir: &Path,
+    source: &SourceRequest,
 ) -> Result<DownloadedSource> {
-    let kind = SourceKind::from_url(&package.sdist_url)?;
-    match kind {
+    match source.kind {
         SourceKind::Sdist | SourceKind::Tarball => {
-            stage_archive(work_dir, package, source_dir, kind).await
+            if source.download_url.is_some() {
+                stage_download(work_dir, package, source_dir, source).await
+            } else {
+                stage_archive(work_dir, package, source_dir, source.kind).await
+            }
         }
         SourceKind::GitCheckout => bail!(
             "git checkout sources are not implemented yet: cannot stage {} {}",
@@ -423,7 +451,7 @@ pub async fn stage_source(
             package.version
         ),
         SourceKind::PrebuiltWheel => bail!(
-            "prebuilt wheel sources are not implemented yet: cannot stage {} {}",
+            "prebuilt wheels are staged by stage_prebuilt_wheel, not stage_source: cannot stage {} {}",
             package.name,
             package.version
         ),
@@ -441,12 +469,66 @@ async fn stage_archive(
     let extension = sdist_extension(&package.sdist_url)?;
     let archive = work_dir.join(SDISTS_DIR).join(format!("{id}{extension}"));
     download_with_digest(&package.sdist_url, &package.sdist_sha256, &archive).await?;
+    unpack_into_source(work_dir, package, &archive, source_dir)?;
+    Ok(DownloadedSource {
+        path: archive,
+        kind,
+    })
+}
 
+/// Download a URL template's artifact and unpack it into `source_dir`.
+///
+/// The template download is not the index sdist, so it has no published digest
+/// to verify; [`download_unverified`] streams it to disk and the safeness of
+/// the extraction is enforced by [`unpack_archive`].
+async fn stage_download(
+    work_dir: &Path,
+    package: &PlanPackage,
+    source_dir: &Path,
+    source: &SourceRequest,
+) -> Result<DownloadedSource> {
+    let url = source
+        .download_url
+        .as_deref()
+        .expect("a download request carries its URL");
+    let file_name = match &source.destination_filename {
+        Some(name) => name.clone(),
+        None => format!(
+            "{}-{}{}",
+            package.name,
+            package.version,
+            sdist_extension(url)?
+        ),
+    };
+    ensure!(
+        is_plain_file_name(&file_name),
+        "the download destination `{file_name}` must be a plain file name"
+    );
+    // The destination template decides the archive format, matching fromager
+    // (which derives it from the final file name, not the URL).
+    sdist_extension(&file_name)?;
+    let archive = work_dir.join(SDISTS_DIR).join(&file_name);
+    download_unverified(url, &archive).await?;
+    unpack_into_source(work_dir, package, &archive, source_dir)?;
+    Ok(DownloadedSource {
+        path: archive,
+        kind: source.kind,
+    })
+}
+
+/// Unpack `archive` into `source_dir` through a fresh staging directory.
+fn unpack_into_source(
+    work_dir: &Path,
+    package: &PlanPackage,
+    archive: &Path,
+    source_dir: &Path,
+) -> Result<()> {
+    let id = format!("{}-{}", package.name, package.version);
     let staging = work_dir.join(format!(".unpack-{id}"));
     if staging.exists() {
         fs::remove_dir_all(&staging).with_context(|| format!("removing {}", staging.display()))?;
     }
-    let unpacked = unpack_archive(&archive, &staging)?;
+    let unpacked = unpack_archive(archive, &staging)?;
     if source_dir.exists() {
         fs::remove_dir_all(source_dir)
             .with_context(|| format!("removing {}", source_dir.display()))?;
@@ -454,48 +536,181 @@ async fn stage_archive(
     fs::rename(&unpacked, source_dir)
         .with_context(|| format!("moving {} to {}", unpacked.display(), source_dir.display()))?;
     fs::remove_dir(&staging).with_context(|| format!("removing {}", staging.display()))?;
-    Ok(DownloadedSource {
-        path: archive,
-        kind,
+    Ok(())
+}
+
+/// A prebuilt wheel staged into the flat index.
+struct StagedPrebuilt {
+    /// Path of the wheel in `work_dir/index`.
+    path: PathBuf,
+    /// URL the wheel was downloaded from.
+    source_url: String,
+}
+
+/// Resolve, download, verify, and stage a prebuilt wheel.
+///
+/// Resolution queries the index's PEP 691 page for the package and selects the
+/// wheel matching the canonical name, the exact version, and the target
+/// Python's platform tags. The download is digest-verified against the index's
+/// published `sha256`, the wheel's `.dist-info/METADATA` entry is validated, and
+/// only then does the wheel enter the flat index. A wheel that fails validation
+/// is removed again.
+async fn stage_prebuilt_wheel(
+    work_dir: &Path,
+    package: &PlanPackage,
+    source: &SourceRequest,
+    python: &str,
+) -> Result<StagedPrebuilt> {
+    let canonical = canonicalize(&package.name);
+    let index_url = source
+        .index_url
+        .as_deref()
+        .with_context(|| format!("a prebuilt source needs an index URL for {canonical}"))?;
+    let client = IndexClient::new(Vec::new());
+    let body = client
+        .fetch_project_page(index_url, &canonical)
+        .await?
+        .with_context(|| format!("project {canonical} was not found on {index_url}"))?;
+    let wheel = select_prebuilt_wheel(&body, &canonical, &package.version, python)
+        .with_context(|| format!("selecting a prebuilt wheel from {index_url}"))?;
+    ensure!(
+        is_plain_file_name(&wheel.filename),
+        "the index returned an unsafe wheel file name `{}`",
+        wheel.filename
+    );
+
+    let index = work_dir.join(INDEX_DIR);
+    fs::create_dir_all(&index).with_context(|| format!("creating {}", index.display()))?;
+    // Download and validate under the wheel's real file name in a staging
+    // directory first, so a failed refresh never removes a usable wheel that an
+    // earlier run staged, and METADATA validation sees the final name.
+    let staging_dir = work_dir.join(format!(".prebuilt-{}-{}", canonical, package.version));
+    if staging_dir.exists() {
+        fs::remove_dir_all(&staging_dir)
+            .with_context(|| format!("removing {}", staging_dir.display()))?;
+    }
+    fs::create_dir_all(&staging_dir)
+        .with_context(|| format!("creating {}", staging_dir.display()))?;
+    let staged = staging_dir.join(&wheel.filename);
+    if let Err(err) = download_with_digest(&wheel.url, &wheel.sha256, &staged).await {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+    if let Err(err) = validate_wheel_metadata(&staged) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err).with_context(|| {
+            format!(
+                "validating the prebuilt wheel {} for {canonical} {}",
+                wheel.filename, package.version
+            )
+        });
+    }
+    remove_stale_wheels(&index, &canonical, &package.version)?;
+    let destination = index.join(&wheel.filename);
+    fs::rename(&staged, &destination)
+        .with_context(|| format!("moving {} to {}", staged.display(), destination.display()))?;
+    fs::remove_dir_all(&staging_dir)
+        .with_context(|| format!("removing {}", staging_dir.display()))?;
+    Ok(StagedPrebuilt {
+        path: destination,
+        source_url: wheel.url,
     })
+}
+
+/// The per-run inputs shared by every package of one prepare invocation.
+struct PrepareContext<'a> {
+    /// Plan being prepared.
+    plan: &'a Plan,
+    /// Global settings.
+    settings: &'a Settings,
+    /// Per-package settings directory, if configured.
+    settings_dir: Option<&'a Path>,
+    /// Patches directory, if configured.
+    patches_dir: Option<&'a Path>,
+    /// Remote wheel cache used as an extra index for build-requirement
+    /// installs, if configured.
+    cache_url: Option<&'a str>,
 }
 
 /// Download, unpack, and prepare the build environment of one package.
 ///
 /// When the build system declares requirements, they are installed and recorded
-/// as `build-system` edges of `graph`.
+/// as `build-system` edges of `graph`. A prebuilt package skips the whole build
+/// path: its verified wheel is staged into the flat index and the graph node is
+/// marked prebuilt.
 async fn prepare_package(
     work_dir: &Path,
     package: &PlanPackage,
-    plan: &Plan,
-    settings: &Settings,
-    patches_dir: Option<&Path>,
-    cache_url: Option<&str>,
+    context: &PrepareContext<'_>,
     graph: &mut BuildGraph,
 ) -> Result<()> {
     let id = format!("{}-{}", package.name, package.version);
-    let source_dir = work_dir.join(SOURCES_DIR).join(&id);
-    stage_source(work_dir, package, &source_dir).await?;
+    let canonical = canonicalize(&package.name);
+    let package_settings = match context.settings_dir {
+        Some(dir) => load_package_settings(dir, &canonical)?,
+        None => PackageSettings::default(),
+    };
+    let source = SourceRequest::for_package(
+        &package_settings,
+        &context.settings.variant,
+        &package.version,
+    )
+    .with_context(|| format!("resolving the source of {canonical}"))?;
+    let key = format!("{canonical}=={}", package.version);
 
-    apply_patches(patches_dir, &source_dir, &package.name, &package.version)?;
+    if source.kind == SourceKind::PrebuiltWheel {
+        let staged = stage_prebuilt_wheel(work_dir, package, &source, &context.settings.python)
+            .await
+            .with_context(|| format!("staging the prebuilt wheel for {canonical}"))?;
+        graph.mark_prebuilt(&key, Some(&staged.source_url))?;
+        println!(
+            "found prebuilt wheel for {} {} at {}",
+            canonical,
+            package.version,
+            staged.path.display()
+        );
+        return Ok(());
+    }
+
+    // A URL-template source downloads from a different URL than the plan
+    // recorded; the graph keeps the URL actually used, as fromager does.
+    if let Some(url) = &source.download_url {
+        graph.set_download_url(&key, url)?;
+    }
+
+    let source_dir = work_dir.join(SOURCES_DIR).join(&id);
+    stage_source(work_dir, package, &source_dir, &source).await?;
+
+    apply_patches(
+        context.patches_dir,
+        &source_dir,
+        &package.name,
+        &package.version,
+    )?;
 
     vendor_rust(&source_dir)?;
 
     let build_system = read_build_system(&source_dir)?;
 
     let venv = work_dir.join(VENVS_DIR).join(&id);
-    create_venv(&venv, work_dir, settings).await?;
+    create_venv(&venv, work_dir, context.settings).await?;
     if !build_system.requires.is_empty() {
-        install_build_requires(&venv, &build_system.requires, work_dir, settings, cache_url)
-            .await?;
+        install_build_requires(
+            &venv,
+            &build_system.requires,
+            work_dir,
+            context.settings,
+            context.cache_url,
+        )
+        .await?;
         record_build_system_edges(
             graph,
-            plan,
+            context.plan,
             package,
             &build_system,
             &venv,
             work_dir,
-            settings,
+            context.settings,
         )
         .await?;
     }
