@@ -94,20 +94,29 @@ fn test_from_plan_filters_markers() {
     let path = dir.path().join("graph.json");
 
     // Act
-    graph.write_json(&path).unwrap();
+    graph.write_graph(&path).unwrap();
 
     // Assert: edges are observable through the public JSON output.
     let json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    let children: Vec<&str> = json["edges"]
+    let requirements: Vec<&str> = json["demo==1.0"]["edges"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|edge| edge["child"].as_str().unwrap())
+        .map(|edge| edge["req"].as_str().unwrap())
         .collect();
-    assert!(children.contains(&"kept"), "edges: {children:?}");
-    assert!(children.contains(&"plain"), "edges: {children:?}");
-    assert!(!children.contains(&"dropped"), "edges: {children:?}");
+    assert!(
+        requirements.iter().any(|req| req.starts_with("kept")),
+        "edges: {requirements:?}"
+    );
+    assert!(
+        requirements.iter().any(|req| req == &"plain"),
+        "edges: {requirements:?}"
+    );
+    assert!(
+        !requirements.iter().any(|req| req.starts_with("dropped")),
+        "edges: {requirements:?}"
+    );
 }
 
 #[test]
@@ -119,11 +128,15 @@ fn test_graph_json_written() {
     let path = dir.path().join("graph.json");
 
     // Act
-    graph.write_json(&path).unwrap();
+    graph.write_graph(&path).unwrap();
 
-    // Assert
+    // Assert: the fromager-shaped keyed map, root included.
     let json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    assert!(json.get("nodes").is_some_and(|value| value.is_array()));
-    assert!(json.get("edges").is_some_and(|value| value.is_array()));
+    assert!(json.is_object(), "the graph must be a keyed JSON object");
+    assert_eq!(json[""]["canonicalized_name"], "");
+    assert_eq!(json[""]["version"], "0");
+    assert!(json[""]["edges"].is_array());
+    assert_eq!(json["b==1.0"]["canonicalized_name"], "b");
+    assert!(json["b==1.0"]["edges"].is_array());
 }

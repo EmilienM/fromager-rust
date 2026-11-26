@@ -11,7 +11,11 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+
 use crate::config::Settings;
+use crate::requirements::canonicalize;
 
 /// Directory under the work dir holding uv's cache.
 pub(crate) const UV_CACHE_DIR: &str = "uv-cache";
@@ -108,6 +112,51 @@ pub(crate) fn index_args(settings: &Settings) -> Vec<String> {
         args.push("--no-index".to_owned());
     }
     args
+}
+
+/// One package row of `uv pip list --format json`.
+#[derive(Debug, Deserialize)]
+struct InstalledPackage {
+    name: String,
+    version: String,
+}
+
+/// Return the versions installed in the venv at `venv_python`, keyed by
+/// canonical package name.
+///
+/// This is the resolved version of every build requirement the stages installed,
+/// so build-dependency edges can name a real version without a second network
+/// resolution.
+pub(crate) async fn installed_versions(
+    venv_python: &Path,
+    work_dir: &Path,
+    settings: &Settings,
+) -> Result<BTreeMap<String, String>> {
+    let output = tokio::process::Command::new("uv")
+        .arg("pip")
+        .arg("list")
+        .arg("--python")
+        .arg(venv_python)
+        .arg("--format")
+        .arg("json")
+        .current_dir(work_dir)
+        .env_clear()
+        .envs(uv_env(work_dir, settings, false))
+        .output()
+        .await
+        .context("running `uv pip list`; uv must be installed and on PATH")?;
+    ensure!(
+        output.status.success(),
+        "`uv pip list` for {} failed: {}",
+        venv_python.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let packages: Vec<InstalledPackage> =
+        serde_json::from_slice(&output.stdout).context("parsing the output of `uv pip list`")?;
+    Ok(packages
+        .into_iter()
+        .map(|package| (canonicalize(&package.name), package.version))
+        .collect())
 }
 
 #[cfg(test)]

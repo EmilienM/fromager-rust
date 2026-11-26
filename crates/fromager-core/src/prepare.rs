@@ -11,9 +11,11 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::config::Settings;
-use crate::plan::{PlanPackage, read_plan, verify_uv};
+use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
+use crate::plan::{Plan, PlanPackage, read_plan, resolved_versions, verify_uv};
+use crate::requirements::canonicalize;
 use crate::unpack::unpack_archive;
-use crate::uv::{UV_CACHE_DIR, filtered_parent_env, index_args, uv_env};
+use crate::uv::{UV_CACHE_DIR, filtered_parent_env, index_args, installed_versions, uv_env};
 use crate::vendor::vendor_rust;
 
 /// Name of the plan file read by the stage.
@@ -197,10 +199,26 @@ pub async fn prepare(
         fs::create_dir_all(&directory)
             .with_context(|| format!("creating {}", directory.display()))?;
     }
+    let graph_path = work_dir.join(GRAPH_FILE);
+    let mut graph = if graph_path.exists() {
+        read_graph(&graph_path)?
+    } else {
+        BuildGraph::from_plan(&plan)?
+    };
     for package in &plan.packages {
-        prepare_package(&work_dir, package, settings, patches_dir.as_deref())
-            .await
-            .with_context(|| format!("preparing {} {}", package.name, package.version))?;
+        prepare_package(
+            &work_dir,
+            package,
+            &plan,
+            settings,
+            patches_dir.as_deref(),
+            &mut graph,
+        )
+        .await
+        .with_context(|| format!("preparing {} {}", package.name, package.version))?;
+        // Persist after every package so an interrupted prepare keeps the
+        // build-system edges of the packages it already completed.
+        graph.write_graph(&graph_path)?;
     }
     Ok(())
 }
@@ -307,11 +325,16 @@ fn apply_patch(patch: &Path, source_dir: &Path, package: &str, version: &Version
 }
 
 /// Download, unpack, and prepare the build environment of one package.
+///
+/// When the build system declares requirements, they are installed and recorded
+/// as `build-system` edges of `graph`.
 async fn prepare_package(
     work_dir: &Path,
     package: &PlanPackage,
+    plan: &Plan,
     settings: &Settings,
     patches_dir: Option<&Path>,
+    graph: &mut BuildGraph,
 ) -> Result<()> {
     let id = format!("{}-{}", package.name, package.version);
     let extension = sdist_extension(&package.sdist_url)?;
@@ -342,6 +365,16 @@ async fn prepare_package(
     create_venv(&venv, work_dir, settings).await?;
     if !build_system.requires.is_empty() {
         install_build_requires(&venv, &build_system.requires, work_dir, settings).await?;
+        record_build_system_edges(
+            graph,
+            plan,
+            package,
+            &build_system,
+            &venv,
+            work_dir,
+            settings,
+        )
+        .await?;
     }
 
     let metadata = BuildMetadata {
@@ -354,6 +387,34 @@ async fn prepare_package(
     let path = work_dir.join(BUILD_META_DIR).join(format!("{id}.json"));
     let contents = serde_json::to_string_pretty(&metadata).context("serializing build metadata")?;
     fs::write(&path, contents).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Record the package's `[build-system] requires` as `build-system` edges.
+///
+/// A planned requirement resolves to the plan's version. An unplanned one
+/// resolves to the version the install produced, read back from the venv with a
+/// single `uv pip list` query, so its node never carries an empty version.
+async fn record_build_system_edges(
+    graph: &mut BuildGraph,
+    plan: &Plan,
+    package: &PlanPackage,
+    build_system: &BuildSystem,
+    venv: &Path,
+    work_dir: &Path,
+    settings: &Settings,
+) -> Result<()> {
+    let mut resolved = resolved_versions(plan);
+    let installed = installed_versions(&venv.join("bin/python"), work_dir, settings).await?;
+    for (name, version) in installed {
+        resolved.entry(name).or_insert(version);
+    }
+    let parent_key = format!("{}=={}", canonicalize(&package.name), package.version);
+    graph.record_requirements(
+        &parent_key,
+        ReqType::BuildSystem,
+        &build_system.requires,
+        &resolved,
+    )
 }
 
 /// Build metadata persisted for later stages.

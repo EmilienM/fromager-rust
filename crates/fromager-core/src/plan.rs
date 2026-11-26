@@ -61,6 +61,17 @@ pub struct Plan {
     pub packages: Vec<PlanPackage>,
 }
 
+/// Map the canonical name of every planned package to its resolved version.
+///
+/// The graph stage uses it to resolve requirement targets that are planned
+/// packages.
+pub fn resolved_versions(plan: &Plan) -> BTreeMap<String, String> {
+    plan.packages
+        .iter()
+        .map(|package| (canonicalize(&package.name), package.version.to_string()))
+        .collect()
+}
+
 /// Write `plan` to `path` as TOML.
 pub fn write_plan(plan: &Plan, path: &Path) -> Result<()> {
     let contents = toml::to_string_pretty(plan).context("serializing plan")?;

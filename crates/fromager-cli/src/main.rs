@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand};
 use fromager_core::build::build;
 use fromager_core::config::{Settings, load_settings};
 use fromager_core::finish::finish;
-use fromager_core::graph::BuildGraph;
+use fromager_core::graph::{BuildGraph, GRAPH_FILE};
 use fromager_core::plan::{Plan, resolve, verify_uv, write_plan};
 use fromager_core::prepare::prepare;
 use fromager_core::requirements::{Constraints, Pin, load_constraints, parse_pin};
@@ -238,7 +238,7 @@ async fn plan_stage(
     verify_uv().await?;
     let plan = resolve(pins, constraints, settings, work_dir).await?;
     write_plan(&plan, &work_dir.join("plan.lock"))?;
-    BuildGraph::from_plan(&plan)?.write_json(&work_dir.join("graph.json"))?;
+    BuildGraph::from_plan_with_pins(&plan, pins)?.write_graph(&work_dir.join(GRAPH_FILE))?;
     Ok(plan)
 }
 

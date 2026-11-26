@@ -14,11 +14,11 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     PackageSettings, Settings, build_tag, load_package_settings, serialize_package_settings,
 };
-use crate::graph::BuildGraph;
-use crate::plan::{PlanPackage, read_plan, verify_uv};
+use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
+use crate::plan::{PlanPackage, read_plan, resolved_versions, verify_uv};
 use crate::prepare::read_build_metadata;
 use crate::requirements::canonicalize;
-use crate::uv::{UV_CACHE_DIR, index_args, subprocess_env, uv_env};
+use crate::uv::{UV_CACHE_DIR, index_args, installed_versions, subprocess_env, uv_env};
 use crate::wheel::{add_dist_info_file, parse_wheel_filename, repack_wheel, unpack_wheel};
 
 /// Name of the plan file read by the stage.
@@ -254,7 +254,15 @@ pub async fn build(
         .with_context(|| format!("resolving work directory {}", work_dir.display()))?;
     verify_uv().await?;
     let plan = read_plan(&work_dir.join(PLAN_FILE))?;
-    let graph = BuildGraph::from_plan(&plan)?;
+    let graph_path = work_dir.join(GRAPH_FILE);
+    let mut graph = if graph_path.exists() {
+        read_graph(&graph_path)?
+    } else {
+        BuildGraph::from_plan(&plan)?
+    };
+    // Only the planned packages are built; the graph may also carry the
+    // unplanned build dependencies recorded by prepare.
+    graph.set_planned_from_plan(&plan);
     let order = graph.build_order()?;
     for directory in [BUILT_SDISTS_DIR, INDEX_DIR, WHEELS_BUILD_DIR, UV_CACHE_DIR] {
         let directory = work_dir.join(directory);
@@ -270,6 +278,7 @@ pub async fn build(
         .iter()
         .map(|package| (canonicalize(&package.name), package))
         .collect();
+    let plan_versions = resolved_versions(&plan);
     for name in order {
         let package = packages
             .get(&name)
@@ -279,24 +288,34 @@ pub async fn build(
             package,
             settings,
             settings_dir,
-            &graph,
+            &mut graph,
+            &plan_versions,
             &build_order_path,
             offline,
         )
         .await
         .with_context(|| format!("building {} {}", package.name, package.version))?;
+        // Persist after every package: a failure later in the run must not
+        // discard the edges of the packages already built, because a re-run
+        // reuses their wheels and would never re-record them.
+        graph.write_graph(&graph_path)?;
     }
     Ok(())
 }
 
 /// Build one package: discover requirements, install them, build the sdist and
 /// wheel, publish the wheel, and record the package in the build order.
+///
+/// The build-backend and build-sdist hook requirements are recorded as edges of
+/// `graph`, with their versions read back from the build venv.
+#[allow(clippy::too_many_arguments)]
 async fn build_package(
     work_dir: &Path,
     package: &PlanPackage,
     settings: &Settings,
     settings_dir: Option<&Path>,
-    graph: &BuildGraph,
+    graph: &mut BuildGraph,
+    plan_versions: &BTreeMap<String, String>,
     build_order_path: &Path,
     offline: bool,
 ) -> Result<()> {
@@ -356,6 +375,24 @@ async fn build_package(
     };
     if !sdist_requires.is_empty() {
         install_requires(&venv_python, &sdist_requires, work_dir, settings, &env).await?;
+    }
+    if !backend_requires.is_empty() || !sdist_requires.is_empty() {
+        // The versions the install resolved are the real targets of these
+        // edges; planned packages are a fallback for anything not listed.
+        let mut resolved = installed_versions(&venv_python, work_dir, settings).await?;
+        for (name, version) in plan_versions {
+            resolved
+                .entry(name.clone())
+                .or_insert_with(|| version.clone());
+        }
+        let parent_key = format!("{canonical}=={}", package.version);
+        graph.record_requirements(
+            &parent_key,
+            ReqType::BuildBackend,
+            &backend_requires,
+            &resolved,
+        )?;
+        graph.record_requirements(&parent_key, ReqType::BuildSdist, &sdist_requires, &resolved)?;
     }
 
     let sdist_dir = work_dir.join(BUILT_SDISTS_DIR);

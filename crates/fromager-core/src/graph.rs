@@ -1,163 +1,535 @@
 //! Build graph derived from a plan: nodes, dependency edges, and a
 //! dependency-first build order.
+//!
+//! The serialized shape mirrors fromager's `graph.json`: a JSON object keyed by
+//! `""` for the root node and `"<canonical_name>==<version>"` for every other
+//! node. Edges record why a node is present: top-level pins, install
+//! requirements, and the three build requirement kinds.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
-use pep440_rs::Version;
 use pep508_rs::{Requirement, VerbatimUrl};
+use serde::{Deserialize, Serialize};
 
 use crate::plan::{Plan, marker_environment};
-use crate::requirements::canonicalize;
+use crate::requirements::{Pin, canonicalize};
 
 /// Python version assumed when re-evaluating markers on a plan that was not
 /// produced by [`crate::plan::resolve`].
 const DEFAULT_TARGET_PYTHON: &str = "3.12";
 
-/// A dependency graph over the packages of a plan.
+/// Key of the synthetic root node in `graph.json`.
+const ROOT_KEY: &str = "";
+
+/// File name of the serialized graph inside the work directory.
+pub const GRAPH_FILE: &str = "graph.json";
+
+/// Why an edge exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReqType {
+    /// A top-level pin.
+    Toplevel,
+    /// An installation requirement of another package.
+    Install,
+    /// A requirement declared in `[build-system] requires`.
+    BuildSystem,
+    /// A requirement returned by `get_requires_for_build_wheel`.
+    BuildBackend,
+    /// A requirement returned by `get_requires_for_build_sdist`.
+    BuildSdist,
+}
+
+impl ReqType {
+    /// Whether the edge is part of the install (rather than build) closure.
+    pub fn is_install(self) -> bool {
+        matches!(self, ReqType::Toplevel | ReqType::Install)
+    }
+}
+
+/// One node of the build graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphNode {
+    /// Download URL of the source distribution, empty for unplanned nodes.
+    pub download_url: String,
+    /// Whether the node came from a prebuilt wheel.
+    pub pre_built: bool,
+    /// Resolved version.
+    pub version: String,
+    /// PEP 503 canonical package name; empty for the root node.
+    pub canonicalized_name: String,
+    /// Active version constraint, if any.
+    #[serde(default)]
+    pub constraint: Option<String>,
+    /// Outgoing edges, in insertion order.
+    pub edges: Vec<GraphEdge>,
+}
+
+impl GraphNode {
+    /// The node's key: `""` for the root, `"<name>==<version>"` otherwise.
+    pub fn key(&self) -> String {
+        if self.canonicalized_name.is_empty() {
+            ROOT_KEY.to_owned()
+        } else {
+            format!("{}=={}", self.canonicalized_name, self.version)
+        }
+    }
+
+    /// The synthetic root node.
+    fn root() -> GraphNode {
+        GraphNode {
+            download_url: String::new(),
+            pre_built: false,
+            version: "0".to_owned(),
+            canonicalized_name: String::new(),
+            constraint: None,
+            edges: Vec::new(),
+        }
+    }
+
+    /// A node created for a build dependency that is not a planned package.
+    fn build_dependency(name: String, version: String) -> GraphNode {
+        GraphNode {
+            download_url: String::new(),
+            pre_built: false,
+            version,
+            canonicalized_name: name,
+            constraint: None,
+            edges: Vec::new(),
+        }
+    }
+}
+
+/// One outgoing edge of a [`GraphNode`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphEdge {
+    /// Key of the destination node, `"<canonical_name>==<version>"`.
+    pub key: String,
+    /// Why the edge exists.
+    pub req_type: ReqType,
+    /// The requirement string that produced the edge.
+    pub req: String,
+}
+
+/// A dependency graph over the packages of a plan, keyed as fromager's
+/// `graph.json`.
 #[derive(Debug)]
 pub struct BuildGraph {
-    /// Canonical package name and version.
-    nodes: Vec<(String, Version)>,
-    /// Parent, child, and the PEP 508 requirement linking them.
-    edges: Vec<(String, String, String)>,
+    /// Keyed nodes, including the root node under [`ROOT_KEY`].
+    nodes: BTreeMap<String, GraphNode>,
+    /// Keys of the packages the plan builds. Not serialized; recomputed from a
+    /// plan after reading a graph file.
+    planned: BTreeSet<String>,
+}
+
+impl Default for BuildGraph {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl BuildGraph {
-    /// Build a graph from `plan`, re-parsing each package's requirements.
+    /// Create a graph holding only the root node.
+    pub fn new() -> BuildGraph {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(ROOT_KEY.to_owned(), GraphNode::root());
+        BuildGraph {
+            nodes,
+            planned: BTreeSet::new(),
+        }
+    }
+
+    /// Insert `node`, keyed by [`GraphNode::key`].
+    pub fn add_node(&mut self, node: GraphNode) {
+        self.nodes.insert(node.key(), node);
+    }
+
+    /// Append `edge` to the node keyed `parent_key`.
+    ///
+    /// An identical edge is not appended twice, so recording the same
+    /// requirement again is idempotent.
+    pub fn add_edge(&mut self, parent_key: &str, edge: GraphEdge) -> Result<()> {
+        let parent = self
+            .nodes
+            .get_mut(parent_key)
+            .with_context(|| format!("node {parent_key} is missing from the graph"))?;
+        if !parent.edges.contains(&edge) {
+            parent.edges.push(edge);
+        }
+        Ok(())
+    }
+
+    /// Return the node keyed `key`.
+    pub fn node(&self, key: &str) -> Option<&GraphNode> {
+        self.nodes.get(key)
+    }
+
+    /// Iterate over every node except the root.
+    pub fn nodes(&self) -> impl Iterator<Item = &GraphNode> {
+        self.nodes
+            .values()
+            .filter(|node| !node.canonicalized_name.is_empty())
+    }
+
+    /// The number of package nodes, excluding the root (fromager's `__len__`).
+    pub fn node_count(&self) -> usize {
+        self.nodes.len() - usize::from(self.nodes.contains_key(ROOT_KEY))
+    }
+
+    /// Record the packages of `plan` as the ones this graph builds.
+    ///
+    /// [`BuildGraph::build_order`] orders only these nodes, so a graph read
+    /// from disk does not try to build the unplanned build dependencies it
+    /// carries.
+    pub fn set_planned_from_plan(&mut self, plan: &Plan) {
+        self.planned = plan
+            .packages
+            .iter()
+            .map(|package| format!("{}=={}", canonicalize(&package.name), package.version))
+            .collect();
+    }
+
+    /// Build a graph from `plan`, inferring the top-level pins.
+    ///
+    /// A package no other planned package requires is treated as a pin.
+    pub fn from_plan(plan: &Plan) -> Result<BuildGraph> {
+        Self::from_plan_inner(plan, None)
+    }
+
+    /// Build a graph from `plan` with the exact `pins` as top-level edges.
+    pub fn from_plan_with_pins(plan: &Plan, pins: &[Pin]) -> Result<BuildGraph> {
+        Self::from_plan_inner(plan, Some(pins))
+    }
+
+    /// Build a graph from `plan`.
     ///
     /// Requirements whose markers do not apply to the M0 target are dropped.
-    pub fn from_plan(plan: &Plan) -> Result<BuildGraph> {
+    /// Install edges are recorded for every planned requirement and top-level
+    /// edges either from `pins` or, when absent, inferred.
+    fn from_plan_inner(plan: &Plan, pins: Option<&[Pin]>) -> Result<BuildGraph> {
         let environment = marker_environment(DEFAULT_TARGET_PYTHON)?;
-        let mut nodes = Vec::with_capacity(plan.packages.len());
-        let mut names = BTreeSet::new();
+        let mut graph = BuildGraph::new();
+        let mut versions: BTreeMap<String, String> = BTreeMap::new();
         for package in &plan.packages {
             let name = canonicalize(&package.name);
+            let version = package.version.to_string();
             ensure!(
-                names.insert(name.clone()),
+                versions.insert(name.clone(), version.clone()).is_none(),
                 "package {name} appears more than once in the plan"
             );
-            nodes.push((name, package.version.clone()));
+            graph.add_node(GraphNode {
+                download_url: package.sdist_url.clone(),
+                pre_built: false,
+                version,
+                canonicalized_name: name,
+                constraint: None,
+                edges: Vec::new(),
+            });
         }
 
-        let mut edges = Vec::new();
+        let mut required = BTreeSet::new();
         for package in &plan.packages {
-            let parent = canonicalize(&package.name);
+            let parent_name = canonicalize(&package.name);
+            let parent_key = format!("{parent_name}=={}", package.version);
             for spec in &package.requires {
-                let requirement: Requirement<VerbatimUrl> = spec
-                    .parse()
-                    .with_context(|| format!("parsing requirement `{spec}` of package {parent}"))?;
+                let requirement: Requirement<VerbatimUrl> = spec.parse().with_context(|| {
+                    format!("parsing requirement `{spec}` of package {parent_name}")
+                })?;
                 if !requirement.evaluate_markers(&environment, &[]) {
                     continue;
                 }
-                let child = canonicalize(requirement.name.as_ref());
-                ensure!(
-                    names.contains(&child),
-                    "package {parent} requires {child}, which is missing from the plan"
-                );
-                edges.push((parent.clone(), child, spec.clone()));
+                let child_name = canonicalize(requirement.name.as_ref());
+                let child_version = versions.get(&child_name).with_context(|| {
+                    format!("package {parent_name} requires {child_name}, which is missing from the plan")
+                })?;
+                required.insert(child_name.clone());
+                graph.add_edge(
+                    &parent_key,
+                    GraphEdge {
+                        key: format!("{child_name}=={child_version}"),
+                        req_type: ReqType::Install,
+                        req: spec.clone(),
+                    },
+                )?;
             }
         }
-        Ok(BuildGraph { nodes, edges })
+
+        let top_level: Vec<String> = match pins {
+            Some(pins) => pins
+                .iter()
+                .map(|pin| format!("{}=={}", pin.name, pin.version))
+                .collect(),
+            None => plan
+                .packages
+                .iter()
+                .map(|package| (canonicalize(&package.name), package))
+                .filter(|(name, _)| !required.contains(name))
+                .map(|(name, package)| format!("{name}=={}", package.version))
+                .collect(),
+        };
+        for key in top_level {
+            ensure!(
+                graph.nodes.contains_key(&key),
+                "top-level pin {key} is missing from the plan"
+            );
+            graph.add_edge(
+                ROOT_KEY,
+                GraphEdge {
+                    key: key.clone(),
+                    req_type: ReqType::Toplevel,
+                    req: key,
+                },
+            )?;
+        }
+
+        graph.set_planned_from_plan(plan);
+        Ok(graph)
+    }
+
+    /// Record `requirements` as edges of `req_type` from `parent_key`.
+    ///
+    /// Every requirement must resolve to a version in `resolved` (canonical
+    /// name to version). A target that is not yet a node becomes one with an
+    /// empty download URL, marking it as an unplanned build dependency. A
+    /// requirement whose marker does not apply to the target is skipped.
+    pub fn record_requirements(
+        &mut self,
+        parent_key: &str,
+        req_type: ReqType,
+        requirements: &[String],
+        resolved: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        ensure!(
+            self.nodes.contains_key(parent_key),
+            "node {parent_key} is missing from the graph"
+        );
+        let environment = marker_environment(DEFAULT_TARGET_PYTHON)?;
+        for spec in requirements {
+            let requirement: Requirement<VerbatimUrl> = spec
+                .parse()
+                .with_context(|| format!("parsing build requirement `{spec}`"))?;
+            if !requirement.evaluate_markers(&environment, &[]) {
+                continue;
+            }
+            let name = canonicalize(requirement.name.as_ref());
+            let version = resolved.get(&name).with_context(|| {
+                format!("cannot resolve the version of build requirement `{spec}` for {parent_key}")
+            })?;
+            let key = format!("{name}=={version}");
+            self.nodes
+                .entry(key.clone())
+                .or_insert_with(|| GraphNode::build_dependency(name, version.clone()));
+            self.add_edge(
+                parent_key,
+                GraphEdge {
+                    key,
+                    req_type,
+                    req: spec.clone(),
+                },
+            )?;
+        }
+        Ok(())
     }
 
     /// Return package names ordered so every dependency precedes its
     /// dependents.
     ///
-    /// Fails when the graph contains a cycle, naming the cycle's packages.
+    /// Only install edges between planned packages constrain the order; build
+    /// dependencies are not built by this stage. Fails when the graph contains
+    /// a cycle, naming the cycle's packages.
     pub fn build_order(&self) -> Result<Vec<String>> {
-        let mut dependents: BTreeMap<String, BTreeSet<String>> = self
-            .nodes
+        let planned: BTreeSet<&String> = if self.planned.is_empty() {
+            self.nodes
+                .keys()
+                .filter(|key| key.as_str() != ROOT_KEY)
+                .collect()
+        } else {
+            self.planned.iter().collect()
+        };
+        let mut dependents: BTreeMap<&str, BTreeSet<&str>> = planned
             .iter()
-            .map(|(name, _)| (name.clone(), BTreeSet::new()))
+            .map(|key| (key.as_str(), BTreeSet::new()))
             .collect();
-        for (parent, child, _) in &self.edges {
-            dependents
-                .entry(parent.clone())
-                .or_default()
-                .insert(child.clone());
+        for key in &planned {
+            let Some(node) = self.nodes.get(*key) else {
+                continue;
+            };
+            for edge in &node.edges {
+                if edge.req_type != ReqType::Install || !planned.contains(&edge.key) {
+                    continue;
+                }
+                dependents
+                    .entry(key.as_str())
+                    .or_default()
+                    .insert(edge.key.as_str());
+            }
         }
-        let mut dependents_of: BTreeMap<String, BTreeSet<String>> = self
-            .nodes
+        let mut dependents_of: BTreeMap<&str, BTreeSet<&str>> = planned
             .iter()
-            .map(|(name, _)| (name.clone(), BTreeSet::new()))
+            .map(|key| (key.as_str(), BTreeSet::new()))
             .collect();
         for (parent, children) in &dependents {
             for child in children {
-                dependents_of
-                    .entry(child.clone())
-                    .or_default()
-                    .insert(parent.clone());
+                dependents_of.entry(child).or_default().insert(parent);
             }
         }
 
-        let mut remaining: BTreeMap<String, usize> = dependents
+        let mut remaining: BTreeMap<&str, usize> = dependents
             .iter()
-            .map(|(name, children)| (name.clone(), children.len()))
+            .map(|(name, children)| (*name, children.len()))
             .collect();
-        let mut ready: BTreeSet<String> = remaining
+        let mut ready: BTreeSet<&str> = remaining
             .iter()
             .filter(|(_, count)| **count == 0)
-            .map(|(name, _)| name.clone())
+            .map(|(name, _)| *name)
             .collect();
-        let mut order = Vec::with_capacity(self.nodes.len());
+        let mut order = Vec::with_capacity(planned.len());
         while let Some(name) = ready.pop_first() {
-            order.push(name.clone());
-            for parent in dependents_of.get(&name).into_iter().flatten() {
+            order.push(name);
+            for parent in dependents_of.get(name).into_iter().flatten() {
                 if let Some(count) = remaining.get_mut(parent) {
                     *count -= 1;
                     if *count == 0 {
-                        ready.insert(parent.clone());
+                        ready.insert(parent);
                     }
                 }
             }
         }
 
-        if order.len() != self.nodes.len() {
-            let cycle = find_cycle(&dependents).unwrap_or_default();
+        if order.len() != planned.len() {
+            let string_map: BTreeMap<String, BTreeSet<String>> = dependents
+                .iter()
+                .map(|(parent, children)| {
+                    (
+                        (*parent).to_owned(),
+                        children.iter().map(|child| (*child).to_owned()).collect(),
+                    )
+                })
+                .collect();
+            let cycle = find_cycle(&string_map).unwrap_or_default();
             bail!("dependency cycle detected: {cycle}");
         }
-        Ok(order)
+        Ok(order
+            .into_iter()
+            .map(|key| {
+                self.nodes
+                    .get(key)
+                    .map_or_else(|| key.to_owned(), |node| node.canonicalized_name.clone())
+            })
+            .collect())
     }
 
-    /// Return the canonical names of the packages that depend on `name`.
+    /// Return the canonical names of the packages that install-depend on
+    /// `name`.
     ///
     /// Names are sorted and deduplicated. An empty result means the package has
-    /// no dependents in the plan, i.e. it is a top-level package.
+    /// no install dependents in the plan, i.e. it is a top-level package.
     pub fn parents_of(&self, name: &str) -> Vec<String> {
-        let mut parents: Vec<String> = self
-            .edges
-            .iter()
-            .filter(|(_, child, _)| child == name)
-            .map(|(parent, _, _)| parent.clone())
-            .collect();
+        let mut parents = Vec::new();
+        for node in self.nodes.values() {
+            if node.canonicalized_name.is_empty() {
+                continue;
+            }
+            for edge in &node.edges {
+                if edge.req_type != ReqType::Install {
+                    continue;
+                }
+                let child_is_name = self
+                    .nodes
+                    .get(&edge.key)
+                    .is_some_and(|child| child.canonicalized_name == name);
+                if child_is_name {
+                    parents.push(node.canonicalized_name.clone());
+                }
+            }
+        }
         parents.sort();
         parents.dedup();
         parents
     }
 
-    /// Write the graph to `path` as the M0 internal JSON shape.
-    pub fn write_json(&self, path: &Path) -> Result<()> {
-        let nodes: Vec<serde_json::Value> = self
-            .nodes
-            .iter()
-            .map(
-                |(name, version)| serde_json::json!({"name": name, "version": version.to_string()}),
-            )
-            .collect();
-        let edges: Vec<serde_json::Value> = self
-            .edges
-            .iter()
-            .map(|(parent, child, requirement)| {
-                serde_json::json!({"parent": parent, "child": child, "req": requirement})
-            })
-            .collect();
-        let graph = serde_json::json!({"nodes": nodes, "edges": edges});
-        let contents = serde_json::to_string_pretty(&graph).context("serializing graph")?;
-        fs::write(path, contents).with_context(|| format!("writing graph {}", path.display()))
+    /// Write the graph to `path` in fromager's `graph.json` shape.
+    ///
+    /// The file is written to a temporary sibling and renamed into place, so a
+    /// concurrent reader never sees a partial graph.
+    pub fn write_graph(&self, path: &Path) -> Result<()> {
+        let contents = serde_json::to_string_pretty(&self.nodes).context("serializing graph")?;
+        write_atomic(path, contents.as_bytes())
     }
+}
+
+/// Read a graph file.
+///
+/// The file may be fromager's keyed map or a bare array of node objects, and a
+/// node's `constraint` may be absent (older files). The root node is required.
+pub fn read_graph(path: &Path) -> Result<BuildGraph> {
+    let contents =
+        fs::read_to_string(path).with_context(|| format!("reading graph {}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&contents)
+        .with_context(|| format!("parsing graph {}", path.display()))?;
+    let mut graph = BuildGraph {
+        nodes: BTreeMap::new(),
+        planned: BTreeSet::new(),
+    };
+    match value {
+        serde_json::Value::Object(nodes) => {
+            for (key, raw) in nodes {
+                let node: GraphNode = serde_json::from_value(raw)
+                    .with_context(|| format!("parsing graph node {key}"))?;
+                graph.nodes.insert(key, node);
+            }
+        }
+        serde_json::Value::Array(nodes) => {
+            for (index, raw) in nodes.into_iter().enumerate() {
+                let node: GraphNode = serde_json::from_value(raw)
+                    .with_context(|| format!("parsing graph node {index}"))?;
+                graph.nodes.insert(node.key(), node);
+            }
+        }
+        _ => bail!(
+            "graph {} must be a JSON object or an array of nodes",
+            path.display()
+        ),
+    }
+    ensure!(
+        graph.nodes.contains_key(ROOT_KEY),
+        "graph {} is missing the root node",
+        path.display()
+    );
+    Ok(graph)
+}
+
+/// Write `contents` to `path` through a temporary sibling and a rename.
+fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(GRAPH_FILE);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(
+        ".{file_name}.{}.{nanos}.{unique}.tmp",
+        std::process::id()
+    ));
+    fs::write(&temp, contents).with_context(|| format!("writing {}", temp.display()))?;
+    if let Err(err) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(err).with_context(|| format!("replacing graph {}", path.display()));
+    }
+    Ok(())
 }
 
 /// Find one cycle in `dependents`, as a `parent -> child ... -> parent` path.

@@ -1,0 +1,38 @@
+{
+  "": {
+    "download_url": "",
+    "pre_built": false,
+    "version": "0",
+    "canonicalized_name": "",
+    "constraint": null,
+    "edges": [
+      {
+        "key": "a==1.0",
+        "req_type": "toplevel",
+        "req": "a==1.0"
+      }
+    ]
+  },
+  "a==1.0": {
+    "download_url": "https://files.test/a-1.0.0.tar.gz",
+    "pre_built": false,
+    "version": "1.0",
+    "canonicalized_name": "a",
+    "constraint": "a<2",
+    "edges": [
+      {
+        "key": "b==2.0",
+        "req_type": "install",
+        "req": "b>=2"
+      }
+    ]
+  },
+  "b==2.0": {
+    "download_url": "https://files.test/b-2.0.0.tar.gz",
+    "pre_built": false,
+    "version": "2.0",
+    "canonicalized_name": "b",
+    "constraint": null,
+    "edges": []
+  }
+}
