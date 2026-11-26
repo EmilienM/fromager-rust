@@ -97,13 +97,25 @@ pub enum ShimOutput {
 ///
 /// The subprocess inherits only the filtered parent environment; [`build`] adds
 /// the per-package environment on top through its internal helper.
+///
+/// `config_settings` entries are forwarded as `--config-setting KEY=VALUE`
+/// flags on the build hooks. The get-requires hooks never receive them, and an
+/// empty or absent map adds no flags.
 pub fn run_shim(
     venv_python: &Path,
     source_dir: &Path,
     hook: ShimHook,
     outdir: Option<&Path>,
+    config_settings: Option<&BTreeMap<String, String>>,
 ) -> Result<ShimOutput> {
-    run_shim_with_env(venv_python, source_dir, hook, outdir, &BTreeMap::new())
+    run_shim_with_env(
+        venv_python,
+        source_dir,
+        hook,
+        outdir,
+        &BTreeMap::new(),
+        config_settings,
+    )
 }
 
 /// Run one PEP 517 hook with `extra_env` layered over the filtered environment.
@@ -113,6 +125,7 @@ fn run_shim_with_env(
     hook: ShimHook,
     outdir: Option<&Path>,
     extra_env: &BTreeMap<String, String>,
+    config_settings: Option<&BTreeMap<String, String>>,
 ) -> Result<ShimOutput> {
     let shim = shim_path()?;
     ensure!(
@@ -137,6 +150,13 @@ fn run_shim_with_env(
     command.arg(&shim).arg(hook.command()).arg(source_dir);
     if let Some(outdir) = outdir {
         command.arg(outdir);
+    }
+    if let Some(settings) = config_settings.filter(|settings| !settings.is_empty()) {
+        for (key, value) in settings {
+            command
+                .arg("--config-setting")
+                .arg(format!("{key}={value}"));
+        }
     }
     let env = subprocess_env(extra_env);
     command.env_clear();
@@ -313,6 +333,7 @@ async fn build_package(
         ShimHook::GetRequiresWheel,
         None,
         &env,
+        None,
     )? {
         ShimOutput::Requires(requires) => requires,
         ShimOutput::Artifact(_) => bail!("the get-requires hook returned an artifact"),
@@ -328,6 +349,7 @@ async fn build_package(
         ShimHook::GetRequiresSdist,
         None,
         &env,
+        None,
     )? {
         ShimOutput::Requires(requires) => requires,
         ShimOutput::Artifact(_) => bail!("the get-requires hook returned an artifact"),
@@ -343,6 +365,7 @@ async fn build_package(
         ShimHook::BuildSdist,
         Some(&sdist_dir),
         &env,
+        Some(&package_settings.config_settings),
     )
     .context("building the source distribution")?;
 
@@ -353,6 +376,7 @@ async fn build_package(
         ShimHook::BuildWheel,
         Some(&staging),
         &env,
+        Some(&package_settings.config_settings),
     )
     .context("building the wheel")?
     {

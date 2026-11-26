@@ -4,12 +4,18 @@
 Invoked by fromage-rust as:
 
     python pep517_shim.py <command> <source-dir> [<outdir>]
+        [--config-setting KEY=VALUE ...]
 
 Commands:
     get-requires-for-build-wheel <source-dir>
     get-requires-for-build-sdist <source-dir>
     build-sdist <source-dir> <outdir>
     build-wheel <source-dir> <outdir>
+
+`build-sdist` and `build-wheel` accept a repeatable `--config-setting KEY=VALUE`
+flag, collected into a dict and forwarded as the backend hook's
+``config_settings`` argument. The value may contain ``=``: only the first
+separator splits the pair. Without flags the hook receives ``None``.
 
 On success the shim writes one JSON object to stdout and exits 0. If the
 backend hook raises, it writes ``{"error": "<message>"}`` and exits 2. Usage
@@ -28,7 +34,8 @@ SOURCE_ONLY_COMMANDS = ("get-requires-for-build-wheel", "get-requires-for-build-
 BUILD_COMMANDS = ("build-sdist", "build-wheel")
 
 USAGE = (
-    "usage: pep517_shim.py <command> <source-dir> [<outdir>]\n"
+    "usage: pep517_shim.py <command> <source-dir> [<outdir>] "
+    "[--config-setting KEY=VALUE ...]\n"
     "commands: get-requires-for-build-wheel, get-requires-for-build-sdist, "
     "build-sdist, build-wheel"
 )
@@ -65,7 +72,12 @@ def checked_artifact(outdir: str, filename: str) -> str:
     return path
 
 
-def run(command: str, source_dir: str, outdir: str | None) -> dict[str, Any]:
+def run(
+    command: str,
+    source_dir: str,
+    outdir: str | None,
+    config_settings: dict[str, str],
+) -> dict[str, Any]:
     """Load the backend and dispatch ``command``, returning the JSON payload."""
     os.chdir(source_dir)
     backend = load_backend(source_dir)
@@ -77,32 +89,65 @@ def run(command: str, source_dir: str, outdir: str | None) -> dict[str, Any]:
         return {"requires": list(hook(None) if hook else [])}
     assert outdir is not None
     os.makedirs(outdir, exist_ok=True)
+    settings = config_settings or None
     if command == "build-sdist":
-        filename = backend.build_sdist(outdir, None)
+        filename = backend.build_sdist(outdir, settings)
     else:
-        filename = backend.build_wheel(outdir, None)
+        filename = backend.build_wheel(outdir, settings)
     return {"path": checked_artifact(outdir, filename)}
+
+
+def parse_args(
+    argv: Sequence[str],
+) -> tuple[str, str, str | None, dict[str, str]] | None:
+    """Parse the command line, returning ``None`` for usage errors."""
+    if not argv or argv[0] not in SOURCE_ONLY_COMMANDS + BUILD_COMMANDS:
+        return None
+    command = argv[0]
+    positional_count = 1 if command in SOURCE_ONLY_COMMANDS else 2
+    positionals: list[str] = []
+    config_settings: dict[str, str] = {}
+    index = 1
+    while index < len(argv):
+        argument = argv[index]
+        if argument == "--config-setting":
+            if index + 1 >= len(argv):
+                return None
+            key, separator, value = argv[index + 1].partition("=")
+            if not separator or not key:
+                return None
+            config_settings[key] = value
+            index += 2
+            continue
+        if argument.startswith("--"):
+            return None
+        positionals.append(argument)
+        index += 1
+    if len(positionals) != positional_count:
+        return None
+    # Config settings only go to the build hooks, so the get-requires commands
+    # reject them rather than silently dropping them.
+    if config_settings and positional_count != 2:
+        return None
+    source_dir = os.path.abspath(positionals[0])
+    outdir = os.path.abspath(positionals[1]) if positional_count == 2 else None
+    return command, source_dir, outdir, config_settings
 
 
 def main(argv: Sequence[str]) -> int:
     """Validate arguments, run the command, and emit the JSON result."""
-    if not argv or argv[0] not in SOURCE_ONLY_COMMANDS + BUILD_COMMANDS:
+    parsed = parse_args(argv)
+    if parsed is None:
         print(USAGE, file=sys.stderr)
         return 1
-    command = argv[0]
-    expected_args = 2 if command in SOURCE_ONLY_COMMANDS else 3
-    if len(argv) != expected_args:
-        print(USAGE, file=sys.stderr)
-        return 1
-    source_dir = os.path.abspath(argv[1])
-    outdir = os.path.abspath(argv[2]) if expected_args == 3 else None
+    command, source_dir, outdir, config_settings = parsed
     # Keep a private handle on the real stdout, then point both fd 1 and
     # sys.stdout at stderr so backend output can never pollute the JSON stream.
     payload_stream = os.fdopen(os.dup(1), "w", encoding="utf-8")
     os.dup2(2, 1)
     sys.stdout = sys.stderr
     try:
-        payload = run(command, source_dir, outdir)
+        payload = run(command, source_dir, outdir, config_settings)
     except Exception as exc:
         payload = {"error": f"{type(exc).__name__}: {exc}"}
         status = 2

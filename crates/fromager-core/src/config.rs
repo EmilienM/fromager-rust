@@ -83,6 +83,13 @@ pub struct PackageSettings {
     pub source: SourceConfig,
     /// Extra environment variables set when building the package.
     pub env: BTreeMap<String, String>,
+    /// PEP 517 config settings forwarded to the build hooks as
+    /// `config_settings`.
+    ///
+    /// Empty by default. `build_sdist` and `build_wheel` receive one
+    /// `--config-setting KEY=VALUE` per entry; maturin reads
+    /// `maturin.build-args`, for example.
+    pub config_settings: BTreeMap<String, String>,
     /// Changelog entries keyed by the public version string.
     ///
     /// Each entry bumps the package's build tag; the key ignores a local

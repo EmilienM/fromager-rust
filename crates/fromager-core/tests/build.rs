@@ -182,6 +182,73 @@ fn read_build_order(work: &Path) -> Vec<serde_json::Value> {
     serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap()
 }
 
+/// Read the config settings the stub backend recorded for a hook output dir.
+fn read_config_settings(directory: &Path) -> serde_json::Value {
+    let path = directory.join("config_settings.json");
+    serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn test_config_settings_reach_backend() {
+    // Arrange: settings carry a maturin build argument and a value containing
+    // `=`, which the shim must split only on the first separator.
+    let fixture = setup(&[PackageSpec {
+        name: "stub-pkg",
+        project_name: "stub-pkg",
+        requires: &[],
+    }]);
+    let work = fixture.work();
+    let settings_dir = TempDir::new().unwrap();
+    fs::write(
+        settings_dir.path().join("stub-pkg.yaml"),
+        "config_settings:\n  maturin.build-args: \"--locked\"\n  probe.value: \"left=right\"\n",
+    )
+    .unwrap();
+
+    // Act
+    build(work, &hermetic_settings(), Some(settings_dir.path()), false)
+        .await
+        .unwrap();
+
+    // Assert: both build hooks received the settings unchanged.
+    for directory in ["wheels-build", "sdists-built"] {
+        let recorded = read_config_settings(&work.join(directory));
+        assert_eq!(
+            recorded["config_settings"]["maturin.build-args"], "--locked",
+            "{directory} did not receive maturin.build-args"
+        );
+        assert_eq!(
+            recorded["config_settings"]["probe.value"], "left=right",
+            "{directory} did not preserve the value's `=`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_no_config_settings_no_flag() {
+    // Arrange: no settings file, so the package has no config settings.
+    let fixture = setup(&[PackageSpec {
+        name: "stub-pkg",
+        project_name: "stub-pkg",
+        requires: &[],
+    }]);
+    let work = fixture.work();
+
+    // Act
+    build(work, &hermetic_settings(), None, false)
+        .await
+        .unwrap();
+
+    // Assert: the backend received `None`, proving the shim passed no flags.
+    for directory in ["wheels-build", "sdists-built"] {
+        let recorded = read_config_settings(&work.join(directory));
+        assert!(
+            recorded["config_settings"].is_null(),
+            "the {directory} hook must receive no config settings, got {recorded}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_build_stub_package_hermetic() {
     // Arrange: one package whose project name differs in case and separators
@@ -237,6 +304,7 @@ async fn test_build_stub_package_hermetic() {
         &work.join("sources/stub-pkg-1.0.0"),
         ShimHook::BuildSdist,
         Some(outdir.path()),
+        None,
     )
     .unwrap();
     let ShimOutput::Artifact(path) = result else {
