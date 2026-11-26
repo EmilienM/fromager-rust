@@ -1,0 +1,234 @@
+//! Shared environment and index-argument construction for uv subprocesses.
+//!
+//! Every uv invocation in the plan, prepare, and build stages builds its
+//! environment here. The parent environment is reduced to the variables a
+//! build needs, and the uv variables the stage owns are set explicitly. Parent
+//! `UV_*` variables are never inherited: a caller's `UV_INDEX`,
+//! `UV_EXTRA_INDEX_URL`, `UV_FIND_LINKS`, or `UV_OFFLINE` must not add package
+//! sources or change resolution behind the settings file's back.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::Path;
+
+use crate::config::Settings;
+
+/// Directory under the work dir holding uv's cache.
+pub(crate) const UV_CACHE_DIR: &str = "uv-cache";
+
+/// Reduce `vars` to the parent variables the build needs.
+///
+/// `PATH`, `HOME`, `LANG`, `TMPDIR`, and any `LC_*` locale variable are kept;
+/// everything else, in particular every `UV_*` variable, is dropped.
+pub(crate) fn filtered_env<I>(vars: I) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    vars.into_iter()
+        .filter_map(|(key, value)| {
+            let key = key.into_string().ok()?;
+            let value = value.into_string().ok()?;
+            let keep = matches!(key.as_str(), "PATH" | "HOME" | "LANG" | "TMPDIR")
+                || key.starts_with("LC_");
+            keep.then_some((key, value))
+        })
+        .collect()
+}
+
+/// The filtered parent environment of the current process.
+pub(crate) fn filtered_parent_env() -> BTreeMap<String, String> {
+    filtered_env(std::env::vars_os())
+}
+
+/// The filtered parent environment with `extra_env` layered on top.
+pub(crate) fn subprocess_env(extra_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut env = filtered_parent_env();
+    env.extend(
+        extra_env
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    env
+}
+
+/// The environment of a uv invocation, built from `parent`.
+///
+/// The uv cache and interpreter are scoped to the work dir and the settings;
+/// `offline` adds `UV_OFFLINE=1`. Nothing else from `parent` survives.
+pub(crate) fn uv_env_from<I>(
+    parent: I,
+    work_dir: &Path,
+    settings: &Settings,
+    offline: bool,
+) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    let mut env = filtered_env(parent);
+    env.insert(
+        "UV_CACHE_DIR".to_owned(),
+        work_dir.join(UV_CACHE_DIR).to_string_lossy().into_owned(),
+    );
+    env.insert("UV_PYTHON".to_owned(), settings.python.clone());
+    if offline {
+        env.insert("UV_OFFLINE".to_owned(), "1".to_owned());
+    }
+    env
+}
+
+/// The environment of a uv invocation, built from the current process.
+pub(crate) fn uv_env(
+    work_dir: &Path,
+    settings: &Settings,
+    offline: bool,
+) -> BTreeMap<String, String> {
+    uv_env_from(std::env::vars_os(), work_dir, settings, offline)
+}
+
+/// The index arguments of a uv install.
+///
+/// The first configured index is uv's default index and the remaining ones are
+/// extra indexes, so no unconfigured PyPI fallback is layered underneath. With
+/// no indexes configured, index lookups are disabled entirely. This is the
+/// single place that renders the settings indexes as uv arguments.
+pub(crate) fn index_args(settings: &Settings) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut indexes = settings.indexes.iter();
+    if let Some(default_index) = indexes.next() {
+        args.push("--default-index".to_owned());
+        args.push(default_index.url.clone());
+        for index in indexes {
+            args.push("--index".to_owned());
+            args.push(index.url.clone());
+        }
+    } else {
+        args.push("--no-index".to_owned());
+    }
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::IndexConfig;
+
+    /// An environment shaped like a caller that tries to redirect uv.
+    fn hostile_parent() -> Vec<(OsString, OsString)> {
+        vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from("HOME"), OsString::from("/home/build")),
+            (OsString::from("LANG"), OsString::from("C.UTF-8")),
+            (OsString::from("LC_ALL"), OsString::from("C.UTF-8")),
+            (OsString::from("TMPDIR"), OsString::from("/tmp")),
+            (OsString::from("SOME_OTHER_VAR"), OsString::from("dropped")),
+            (
+                OsString::from("UV_INDEX"),
+                OsString::from("https://attacker.test/simple/"),
+            ),
+            (
+                OsString::from("UV_EXTRA_INDEX_URL"),
+                OsString::from("https://attacker.test/extra/"),
+            ),
+            (
+                OsString::from("UV_FIND_LINKS"),
+                OsString::from("/attacker/wheels"),
+            ),
+            (OsString::from("UV_OFFLINE"), OsString::from("1")),
+        ]
+    }
+
+    #[test]
+    fn test_filtered_env_keeps_only_allowed_variables() {
+        // Act
+        let env = filtered_env(hostile_parent());
+
+        // Assert: build essentials survive, everything else is dropped.
+        assert_eq!(env["PATH"], "/usr/bin:/bin");
+        assert_eq!(env["HOME"], "/home/build");
+        assert_eq!(env["LANG"], "C.UTF-8");
+        assert_eq!(env["LC_ALL"], "C.UTF-8");
+        assert_eq!(env["TMPDIR"], "/tmp");
+        assert!(!env.contains_key("SOME_OTHER_VAR"));
+        for key in [
+            "UV_INDEX",
+            "UV_EXTRA_INDEX_URL",
+            "UV_FIND_LINKS",
+            "UV_OFFLINE",
+        ] {
+            assert!(
+                !env.contains_key(key),
+                "{key} from the parent environment must be dropped"
+            );
+        }
+    }
+
+    #[test]
+    fn test_uv_env_ignores_hostile_parent_variables() {
+        // Arrange
+        let settings = Settings::default();
+
+        // Act
+        let online = uv_env_from(hostile_parent(), Path::new("/work"), &settings, false);
+        let offline = uv_env_from(hostile_parent(), Path::new("/work"), &settings, true);
+
+        // Assert: the caller's uv sources and flags never reach uv, while the
+        // ones the stage owns are set.
+        for key in ["UV_INDEX", "UV_EXTRA_INDEX_URL", "UV_FIND_LINKS"] {
+            assert!(!online.contains_key(key), "{key} must not be inherited");
+        }
+        assert!(!online.contains_key("UV_OFFLINE"));
+        assert_eq!(
+            online["UV_CACHE_DIR"],
+            Path::new("/work/uv-cache").display().to_string()
+        );
+        assert_eq!(online["UV_PYTHON"], "3.12");
+        assert_eq!(offline.get("UV_OFFLINE").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn test_index_args_first_index_is_default() {
+        // Arrange
+        let settings = Settings {
+            indexes: vec![
+                IndexConfig {
+                    name: "primary".to_owned(),
+                    url: "https://primary.test/simple/".to_owned(),
+                },
+                IndexConfig {
+                    name: "extra".to_owned(),
+                    url: "https://extra.test/simple/".to_owned(),
+                },
+            ],
+            ..Settings::default()
+        };
+
+        // Act
+        let args = index_args(&settings);
+
+        // Assert
+        assert_eq!(
+            args,
+            vec![
+                "--default-index",
+                "https://primary.test/simple/",
+                "--index",
+                "https://extra.test/simple/",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_index_args_without_indexes_disables_lookups() {
+        // Arrange
+        let settings = Settings {
+            indexes: Vec::new(),
+            ..Settings::default()
+        };
+
+        // Act
+        let args = index_args(&settings);
+
+        // Assert
+        assert_eq!(args, vec!["--no-index"]);
+    }
+}

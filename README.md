@@ -4,7 +4,7 @@ A fast, simple, reliable Rust tool that builds Python wheels from source, replac
 
 ## Status
 
-Early development (M0). The CLI is a skeleton; pipeline stages and real builds land during M0. See [ROADMAP.md](ROADMAP.md).
+M0 is complete: the `plan`, `prepare`, `build`, and `finish` stages and the `run` composite work end to end, and the `flit_core` e2e build passes. See [ROADMAP.md](ROADMAP.md).
 
 ## Build
 

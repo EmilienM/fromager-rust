@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Settings;
 use crate::requirements::{Constraints, Pin, canonicalize};
+use crate::uv::{UV_CACHE_DIR, filtered_parent_env, uv_env};
 
 /// uv.lock format version this build understands.
 const SUPPORTED_UV_LOCK_VERSION: u32 = 1;
@@ -21,8 +22,6 @@ const SUPPORTED_UV_LOCK_VERSION: u32 = 1;
 const SOLVER_PROJECT_NAME: &str = "frm-solver";
 /// Directory under the work dir holding the ephemeral project.
 const UV_SRC_DIR: &str = "uv-src";
-/// Directory under the work dir holding uv's cache.
-const UV_CACHE_DIR: &str = "uv-cache";
 /// Log file for the `uv lock` invocation.
 const UV_LOG_FILE: &str = "uv.log";
 
@@ -104,7 +103,7 @@ pub async fn resolve(
     fs::create_dir_all(&cache_dir)
         .with_context(|| format!("creating uv cache directory {}", cache_dir.display()))?;
     write_solver_project(&uv_src.join("pyproject.toml"), pins, constraints, settings)?;
-    run_uv_lock(&uv_src, &cache_dir, settings).await?;
+    run_uv_lock(&uv_src, &work_dir, settings).await?;
 
     let lock_path = uv_src.join("uv.lock");
     let lock_text = fs::read_to_string(&lock_path)
@@ -166,6 +165,8 @@ fn retain_reachable(packages: Vec<PlanPackage>, pins: &[Pin]) -> Result<Vec<Plan
 pub async fn verify_uv() -> Result<()> {
     let output = tokio::process::Command::new("uv")
         .arg("--version")
+        .env_clear()
+        .envs(filtered_parent_env())
         .output()
         .await
         .context("`uv` is required but was not found on PATH")?;
@@ -278,12 +279,12 @@ fn constraint_dependencies(constraints: &Constraints) -> Vec<String> {
 }
 
 /// Run `uv lock` in `uv_src`, logging stdout and stderr.
-async fn run_uv_lock(uv_src: &Path, cache_dir: &Path, settings: &Settings) -> Result<()> {
+async fn run_uv_lock(uv_src: &Path, work_dir: &Path, settings: &Settings) -> Result<()> {
     let output = tokio::process::Command::new("uv")
         .arg("lock")
         .current_dir(uv_src)
-        .env("UV_CACHE_DIR", cache_dir)
-        .env("UV_PYTHON", &settings.python)
+        .env_clear()
+        .envs(uv_env(work_dir, settings, false))
         .output()
         .await
         .context("running `uv lock`; uv must be installed and on PATH")?;

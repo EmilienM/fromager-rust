@@ -37,6 +37,7 @@ async fn test_finish_collects_artifacts() {
     let artifact = root.path().join("artifact");
     fs::create_dir_all(work.join("index")).unwrap();
     fs::create_dir_all(work.join("sdists")).unwrap();
+    fs::create_dir_all(work.join("sdists-built")).unwrap();
     stage_plan(&work, vec![package("stub-pkg", "1.0.0")]);
     fs::write(work.join("index/stub_pkg-1.0.0-py3-none-any.whl"), b"wheel").unwrap();
     fs::write(
@@ -44,7 +45,11 @@ async fn test_finish_collects_artifacts() {
         b"unrelated",
     )
     .unwrap();
-    fs::write(work.join("sdists/stub_pkg-1.0.0.tar.gz"), b"built sdist").unwrap();
+    fs::write(
+        work.join("sdists-built/stub_pkg-1.0.0.tar.gz"),
+        b"built sdist",
+    )
+    .unwrap();
     fs::write(
         work.join("sdists/stub-pkg-1.0.0.tar.gz"),
         b"downloaded sdist",
@@ -84,6 +89,32 @@ async fn test_finish_collects_artifacts() {
     assert!(
         !artifact.join("stub_pkg-1.0.0.1.tar.gz").exists(),
         "a source distribution of a different version must not be collected"
+    );
+}
+
+#[tokio::test]
+async fn test_finish_keeps_verified_download_on_name_collision() {
+    // Arrange: a separator-free package whose downloaded and rebuilt sdists
+    // have the same file name.
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    let artifact = root.path().join("artifact");
+    fs::create_dir_all(work.join("index")).unwrap();
+    fs::create_dir_all(work.join("sdists")).unwrap();
+    fs::create_dir_all(work.join("sdists-built")).unwrap();
+    stage_plan(&work, vec![package("six", "1.0.0")]);
+    fs::write(work.join("index/six-1.0.0-py3-none-any.whl"), b"wheel").unwrap();
+    fs::write(work.join("sdists/six-1.0.0.tar.gz"), b"downloaded").unwrap();
+    fs::write(work.join("sdists-built/six-1.0.0.tar.gz"), b"built").unwrap();
+    fs::write(work.join("build-order.json"), b"[]").unwrap();
+
+    // Act
+    finish(&work, &artifact).await.unwrap();
+
+    // Assert: the digest-verified download is not shadowed by the rebuild.
+    assert_eq!(
+        fs::read(artifact.join("six-1.0.0.tar.gz")).unwrap(),
+        b"downloaded"
     );
 }
 

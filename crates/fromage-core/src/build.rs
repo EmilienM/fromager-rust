@@ -14,6 +14,7 @@ use crate::config::{PackageSettings, Settings, load_package_settings};
 use crate::graph::BuildGraph;
 use crate::plan::{PlanPackage, read_plan, verify_uv};
 use crate::requirements::canonicalize;
+use crate::uv::{UV_CACHE_DIR, index_args, subprocess_env, uv_env};
 
 /// Name of the plan file read by the stage.
 const PLAN_FILE: &str = "plan.lock";
@@ -22,13 +23,15 @@ const SOURCES_DIR: &str = "sources";
 /// Directory holding build virtual environments.
 const VENVS_DIR: &str = "venvs";
 /// Directory receiving source distributions built by the backend.
-const SDISTS_DIR: &str = "sdists";
+///
+/// Kept separate from the prepare stage's downloaded archives: a backend names
+/// its sdist with an underscored name, which collides with the downloaded,
+/// digest-verified archive for names without separators.
+const BUILT_SDISTS_DIR: &str = "sdists-built";
 /// Flat directory of locally built wheels used as `--find-links`.
 const INDEX_DIR: &str = "index";
 /// Staging directory receiving wheels before they are published.
 const WHEELS_BUILD_DIR: &str = "wheels-build";
-/// Directory holding uv's cache.
-const UV_CACHE_DIR: &str = "uv-cache";
 /// Incremental record of every built package.
 const BUILD_ORDER_FILE: &str = "build-order.json";
 /// Environment variable overriding the location of the PEP 517 shim.
@@ -201,33 +204,6 @@ fn shim_path() -> Result<PathBuf> {
     bail!("cannot locate shim/pep517_shim.py; set {SHIM_PATH_ENV} to its path")
 }
 
-/// The parent environment reduced to the variables the M0 build needs.
-///
-/// `UV_*` variables are deliberately not inherited: the stage sets the ones it
-/// needs, so a caller's `UV_OFFLINE` cannot leak into an online run.
-fn filtered_parent_env() -> BTreeMap<String, String> {
-    std::env::vars_os()
-        .filter_map(|(key, value)| {
-            let key = key.into_string().ok()?;
-            let value = value.into_string().ok()?;
-            let keep = matches!(key.as_str(), "PATH" | "HOME" | "LANG" | "TMPDIR")
-                || key.starts_with("LC_");
-            keep.then_some((key, value))
-        })
-        .collect()
-}
-
-/// The filtered parent environment with `extra_env` layered on top.
-fn subprocess_env(extra_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    let mut env = filtered_parent_env();
-    env.extend(
-        extra_env
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone())),
-    );
-    env
-}
-
 /// Build every package of `work_dir/plan.lock`, dependencies first.
 ///
 /// The loop is sequential in M0; a scheduler comes in M2. One failure stops the
@@ -245,7 +221,7 @@ pub async fn build(
     let plan = read_plan(&work_dir.join(PLAN_FILE))?;
     let graph = BuildGraph::from_plan(&plan)?;
     let order = graph.build_order()?;
-    for directory in [SDISTS_DIR, INDEX_DIR, WHEELS_BUILD_DIR, UV_CACHE_DIR] {
+    for directory in [BUILT_SDISTS_DIR, INDEX_DIR, WHEELS_BUILD_DIR, UV_CACHE_DIR] {
         let directory = work_dir.join(directory);
         fs::create_dir_all(&directory)
             .with_context(|| format!("creating {}", directory.display()))?;
@@ -313,7 +289,7 @@ async fn build_package(
         install_requires(&venv_python, &requires, work_dir, settings, &env).await?;
     }
 
-    let sdist_dir = work_dir.join(SDISTS_DIR);
+    let sdist_dir = work_dir.join(BUILT_SDISTS_DIR);
     run_shim_with_env(
         &venv_python,
         &source_dir,
@@ -360,15 +336,7 @@ fn package_env(
     package: &PackageSettings,
     offline: bool,
 ) -> BTreeMap<String, String> {
-    let mut env = filtered_parent_env();
-    env.insert(
-        "UV_CACHE_DIR".to_owned(),
-        work_dir.join(UV_CACHE_DIR).to_string_lossy().into_owned(),
-    );
-    env.insert("UV_PYTHON".to_owned(), settings.python.clone());
-    if offline {
-        env.insert("UV_OFFLINE".to_owned(), "1".to_owned());
-    }
+    let mut env = uv_env(work_dir, settings, offline);
     env.extend(
         package
             .env
@@ -392,17 +360,8 @@ async fn install_requires(
         .arg("pip")
         .arg("install")
         .arg("--python")
-        .arg(venv_python);
-    let mut indexes = settings.indexes.iter();
-    if let Some(default_index) = indexes.next() {
-        command.arg("--default-index").arg(&default_index.url);
-        for index in indexes {
-            command.arg("--index").arg(&index.url);
-        }
-    } else {
-        command.arg("--no-index");
-    }
-    command
+        .arg(venv_python)
+        .args(index_args(settings))
         .arg("--find-links")
         .arg(work_dir.join(INDEX_DIR))
         .args(requires)

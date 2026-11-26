@@ -14,8 +14,10 @@ use crate::plan::{PlanPackage, read_plan};
 const PLAN_FILE: &str = "plan.lock";
 /// Flat directory of locally built wheels.
 const INDEX_DIR: &str = "index";
-/// Directory holding downloaded and built source distributions.
+/// Directory holding downloaded source distributions.
 const SDISTS_DIR: &str = "sdists";
+/// Directory holding source distributions rebuilt by the build stage.
+const BUILT_SDISTS_DIR: &str = "sdists-built";
 /// Archive extensions collected as source distributions.
 const SDIST_EXTENSIONS: [&str; 4] = [".tar.gz", ".tgz", ".tar", ".zip"];
 /// Incremental record of every built package.
@@ -24,9 +26,9 @@ const BUILD_ORDER_FILE: &str = "build-order.json";
 /// Collect the artifacts of a completed build into `artifact_dir`.
 ///
 /// For every planned package, the wheels in `work_dir/index/` and the source
-/// distributions in `work_dir/sdists/` are copied, followed by
-/// `work_dir/build-order.json`. A planned package without a wheel is an error
-/// naming the package.
+/// distributions in `work_dir/sdists/` and `work_dir/sdists-built/` are
+/// copied, followed by `work_dir/build-order.json`. A planned package without
+/// a wheel is an error naming the package.
 pub async fn finish(work_dir: &Path, artifact_dir: &Path) -> Result<()> {
     let work_dir = std::path::absolute(work_dir)
         .with_context(|| format!("resolving work directory {}", work_dir.display()))?;
@@ -38,8 +40,13 @@ pub async fn finish(work_dir: &Path, artifact_dir: &Path) -> Result<()> {
 
     let index = work_dir.join(INDEX_DIR);
     let sdists = work_dir.join(SDISTS_DIR);
+    let built_sdists = work_dir.join(BUILT_SDISTS_DIR);
     for package in &plan.packages {
         copy_wheels(&index, &artifact_dir, package)?;
+        // The rebuilt archive is copied first and the downloaded one last, so
+        // a name without separators (whose downloaded and rebuilt file names
+        // are identical) keeps the digest-verified download.
+        copy_sdists(&built_sdists, &artifact_dir, package)?;
         copy_sdists(&sdists, &artifact_dir, package)?;
     }
 

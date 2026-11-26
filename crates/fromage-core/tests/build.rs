@@ -8,6 +8,7 @@ use std::process::Command;
 
 use fromage_core::build::{ShimHook, ShimOutput, build, run_shim};
 use fromage_core::config::Settings;
+use fromage_core::finish::finish;
 use fromage_core::plan::{Plan, PlanMode, PlanPackage, write_plan};
 use pep440_rs::Version;
 use tempfile::TempDir;
@@ -171,14 +172,14 @@ async fn test_build_stub_package_hermetic() {
         .unwrap();
 
     // Assert: the canonical wheel landed in the flat index and the sdist was
-    // built into work/sdists/.
+    // built into work/sdists-built/.
     assert!(
         work.join("index/stub_pkg-1.0.0-py3-none-any.whl").is_file(),
         "the built wheel must land in the flat index under its canonical name"
     );
     assert!(
-        work.join("sdists/stub_pkg-1.0.0.tar.gz").is_file(),
-        "build-sdist must write into work/sdists/"
+        work.join("sdists-built/stub_pkg-1.0.0.tar.gz").is_file(),
+        "build-sdist must write into work/sdists-built/"
     );
     let entries = read_build_order(work);
     assert_eq!(entries.len(), 1);
@@ -266,6 +267,52 @@ async fn test_build_env_applied() {
 
     // Assert
     assert!(work.join("index/stub_pkg-1.0.0-py3-none-any.whl").is_file());
+}
+
+#[tokio::test]
+async fn test_build_separator_free_sdist_keeps_downloaded_archive() {
+    // Arrange: a package name without separators, whose downloaded archive and
+    // rebuilt sdist share the same file name.
+    let fixture = setup(&[PackageSpec {
+        name: "six",
+        project_name: "six",
+        requires: &[],
+    }]);
+    let work = fixture.work();
+    let downloaded = b"downloaded sdist\n";
+    fs::create_dir_all(work.join("sdists")).unwrap();
+    fs::write(work.join("sdists/six-1.0.0.tar.gz"), downloaded).unwrap();
+
+    // Act
+    build(work, &hermetic_settings(), None, false)
+        .await
+        .unwrap();
+
+    // Assert: the digest-verified download is untouched and the rebuilt archive
+    // went to its own directory instead.
+    assert_eq!(
+        fs::read(work.join("sdists/six-1.0.0.tar.gz")).unwrap(),
+        downloaded,
+        "build-sdist must not overwrite the downloaded sdist"
+    );
+    assert_eq!(
+        fs::read(work.join("sdists-built/six-1.0.0.tar.gz")).unwrap(),
+        b"stub sdist\n",
+        "build-sdist must write the rebuilt archive into work/sdists-built/"
+    );
+
+    // Act: collect the artifacts.
+    let artifact = fixture._root.path().join("artifact");
+    finish(work, &artifact).await.unwrap();
+
+    // Assert: the artifact keeps the verified download, so the collected
+    // source distribution still matches plan.lock.
+    assert_eq!(
+        fs::read(artifact.join("six-1.0.0.tar.gz")).unwrap(),
+        downloaded,
+        "the artifact must not let the rebuilt sdist shadow the verified download"
+    );
+    assert!(artifact.join("six-1.0.0-py3-none-any.whl").is_file());
 }
 
 #[tokio::test]

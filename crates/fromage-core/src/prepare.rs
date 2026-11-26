@@ -12,6 +12,7 @@ use tokio::io::AsyncWriteExt;
 use crate::config::Settings;
 use crate::plan::{PlanPackage, read_plan, verify_uv};
 use crate::unpack::unpack_archive;
+use crate::uv::{UV_CACHE_DIR, index_args, uv_env};
 
 /// Name of the plan file read by the stage.
 const PLAN_FILE: &str = "plan.lock";
@@ -23,8 +24,6 @@ const SOURCES_DIR: &str = "sources";
 const VENVS_DIR: &str = "venvs";
 /// Directory holding per-package build metadata.
 const BUILD_META_DIR: &str = "build-meta";
-/// Directory holding uv's cache.
-const UV_CACHE_DIR: &str = "uv-cache";
 /// Flat directory of locally built wheels used as `--find-links`.
 const INDEX_DIR: &str = "index";
 /// Archive extensions understood by the unpack stage.
@@ -263,9 +262,8 @@ async fn create_venv(venv: &Path, work_dir: &Path, settings: &Settings) -> Resul
         .arg(&settings.python)
         .arg(venv)
         .current_dir(work_dir)
-        .env("UV_CACHE_DIR", work_dir.join(UV_CACHE_DIR))
-        .env("UV_PYTHON", &settings.python)
-        .env_remove("VIRTUAL_ENV")
+        .env_clear()
+        .envs(uv_env(work_dir, settings, false))
         .output()
         .await
         .context("running `uv venv`; uv must be installed and on PATH")?;
@@ -315,24 +313,14 @@ fn pip_install_command(
         .arg("pip")
         .arg("install")
         .arg("--python")
-        .arg(venv.join("bin/python"));
-    let mut indexes = settings.indexes.iter();
-    if let Some(default_index) = indexes.next() {
-        command.arg("--default-index").arg(&default_index.url);
-        for index in indexes {
-            command.arg("--index").arg(&index.url);
-        }
-    } else {
-        command.arg("--no-index");
-    }
-    command
+        .arg(venv.join("bin/python"))
+        .args(index_args(settings))
         .arg("--find-links")
         .arg(work_dir.join(INDEX_DIR))
         .args(requires)
         .current_dir(work_dir)
-        .env("UV_CACHE_DIR", work_dir.join(UV_CACHE_DIR))
-        .env("UV_PYTHON", &settings.python)
-        .env_remove("VIRTUAL_ENV");
+        .env_clear()
+        .envs(uv_env(work_dir, settings, false));
     command
 }
 
