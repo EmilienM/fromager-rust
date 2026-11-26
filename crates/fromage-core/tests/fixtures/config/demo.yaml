@@ -1,0 +1,4 @@
+source:
+  provider: pypi-sdist
+env:
+  FOO: bar

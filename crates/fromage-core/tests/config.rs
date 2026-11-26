@@ -1,0 +1,129 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use fromage_core::config::{
+    IndexConfig, PackageSettings, Settings, SourceProvider, load_package_settings, load_settings,
+};
+
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config")
+}
+
+fn fixture(name: &str) -> PathBuf {
+    fixture_dir().join(name)
+}
+
+#[test]
+fn test_settings_defaults() {
+    // Arrange
+    let empty = fixture("settings_empty.yaml");
+
+    // Act
+    let settings = load_settings(&empty).expect("an empty settings file must load");
+
+    // Assert
+    assert_eq!(settings, Settings::default());
+    assert_eq!(settings.variant, "cpu");
+    assert_eq!(settings.python, "3.12");
+    assert_eq!(
+        settings.indexes,
+        vec![IndexConfig {
+            name: "pypi".to_owned(),
+            url: "https://pypi.org/simple/".to_owned(),
+        }]
+    );
+    assert!(settings.cache_indexes.is_empty());
+}
+
+#[test]
+fn test_settings_full() {
+    // Arrange
+    let full = fixture("settings_full.yaml");
+
+    // Act
+    let settings = load_settings(&full).expect("a full settings file must load");
+
+    // Assert
+    assert_eq!(settings.variant, "cuda");
+    assert_eq!(settings.python, "3.13");
+    let indexes: Vec<(&str, &str)> = settings
+        .indexes
+        .iter()
+        .map(|index| (index.name.as_str(), index.url.as_str()))
+        .collect();
+    assert_eq!(
+        indexes,
+        vec![
+            ("pypi", "https://pypi.org/simple/"),
+            ("internal", "https://pypi.test/simple/"),
+        ]
+    );
+    let cache_indexes: Vec<(&str, &str)> = settings
+        .cache_indexes
+        .iter()
+        .map(|index| (index.name.as_str(), index.url.as_str()))
+        .collect();
+    assert_eq!(cache_indexes, vec![("cache", "https://cache.test/simple/")]);
+}
+
+#[test]
+fn test_settings_unknown_field_rejected() {
+    // Arrange
+    let unknown = fixture("settings_unknown_field.yaml");
+
+    // Act
+    let err = load_settings(&unknown).expect_err("an unknown field must be rejected");
+
+    // Assert
+    assert!(
+        format!("{err:#}").contains("indxes"),
+        "error must name the unknown field, got: {err:#}"
+    );
+}
+
+#[test]
+fn test_package_settings_default_when_missing() {
+    // Arrange
+    let missing_dir = Path::new("/nonexistent/fromage-rust/test-dir");
+
+    // Act
+    let settings =
+        load_package_settings(missing_dir, "missing-package").expect("missing file must default");
+
+    // Assert
+    assert_eq!(settings, PackageSettings::default());
+    assert_eq!(settings.source.provider, SourceProvider::PypiSdist);
+    assert!(settings.env.is_empty());
+}
+
+#[test]
+fn test_package_settings_env_and_source() {
+    // Arrange
+    let dir = fixture_dir();
+
+    // Act
+    let settings = load_package_settings(&dir, "demo").expect("package settings must load");
+
+    // Assert
+    assert_eq!(settings.source.provider, SourceProvider::PypiSdist);
+    assert_eq!(
+        settings.env,
+        BTreeMap::from([("FOO".to_owned(), "bar".to_owned())])
+    );
+}
+
+#[test]
+fn test_package_settings_unknown_field_rejected() {
+    // Arrange
+    let dir = fixture_dir();
+
+    // Act
+    let err =
+        load_package_settings(&dir, "demo_unknown").expect_err("an unknown field must be rejected");
+
+    // Assert
+    assert!(
+        format!("{err:#}").contains("environment"),
+        "error must name the unknown field, got: {err:#}"
+    );
+}

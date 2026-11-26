@@ -1,0 +1,10 @@
+variant: cuda
+python: "3.13"
+indexes:
+  - name: pypi
+    url: https://pypi.org/simple/
+  - name: internal
+    url: https://pypi.test/simple/
+cache_indexes:
+  - name: cache
+    url: https://cache.test/simple/
