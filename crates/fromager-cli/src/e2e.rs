@@ -10,8 +10,11 @@
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
+    use std::thread;
 
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
@@ -364,5 +367,84 @@ mod tests {
         // the vendored crates served it.
         assert_maturin_artifact(&artifact);
         assert_vendored_maturin(&work);
+    }
+
+    /// Serve 404 for every request, the shape of an empty remote wheel cache.
+    fn empty_cache_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binding the cache server");
+        let address = listener.local_addr().expect("reading the cache address");
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                respond_not_found(stream);
+            }
+        });
+        format!("http://{address}")
+    }
+
+    /// Read one request and answer 404.
+    fn respond_not_found(mut stream: TcpStream) {
+        let mut reader = BufReader::new(stream.try_clone().expect("cloning the stream"));
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line);
+        loop {
+            let mut header = String::new();
+            match reader.read_line(&mut header) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if header == "\r\n" => break,
+                Ok(_) => {}
+            }
+        }
+        let body = b"not found";
+        let header = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(body);
+        let _ = stream.flush();
+    }
+
+    #[test]
+    fn test_e2e_fnd_bootstrap_flit_core() {
+        // Arrange: real PyPI as the settings index and an empty local cache.
+        let root = TempDir::new().unwrap();
+        fs::write(
+            root.path().join("settings.yaml"),
+            "python: \"3.12\"\nindexes:\n  - name: pypi\n    url: https://pypi.org/simple/\n",
+        )
+        .unwrap();
+        let cache_url = format!("{}/simple/", empty_cache_server());
+
+        // Act: the exact fnd invocation, cwd as the output directory.
+        let output = run_cli(
+            root.path(),
+            &[
+                "--settings-file",
+                "settings.yaml",
+                "--no-network-isolation",
+                "bootstrap",
+                "--cache-wheel-server-url",
+                &cache_url,
+                PIN,
+            ],
+            "bootstrap.log",
+        );
+        assert_success(&output, root.path(), "bootstrap.log");
+
+        // Assert: fromager's repository layout and parity graph.
+        let wheel = root.path().join("wheels-repo/downloads").join(WHEEL);
+        assert!(wheel.is_file(), "missing {}", wheel.display());
+        let sdists = root.path().join("sdists-repo/builds");
+        let collected = fs::read_dir(&sdists)
+            .expect("reading the collected sdists")
+            .filter_map(|entry| entry.ok())
+            .count();
+        assert!(collected > 0, "sdists-repo/builds must hold the sdist");
+        let graph: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(root.path().join("work-dir/graph.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(graph["flit-core==4.2.0"]["canonicalized_name"], "flit-core");
+        assert_eq!(graph["flit-core==4.2.0"]["version"], "4.2.0");
     }
 }

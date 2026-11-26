@@ -73,6 +73,34 @@ pub async fn finish(work_dir: &Path, artifact_dir: &Path) -> Result<()> {
         .with_context(|| format!("resolving work directory {}", work_dir.display()))?;
     let artifact_dir = std::path::absolute(artifact_dir)
         .with_context(|| format!("resolving artifact directory {}", artifact_dir.display()))?;
+    finish_into(&work_dir, &artifact_dir, &artifact_dir).await?;
+
+    let build_order = work_dir.join(BUILD_ORDER_FILE);
+    let destination = artifact_dir.join(BUILD_ORDER_FILE);
+    fs::copy(&build_order, &destination).with_context(|| {
+        format!(
+            "copying {} to {}",
+            build_order.display(),
+            destination.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Collect the artifacts of a completed build into separate directories.
+///
+/// Built wheels are copied to `wheels_dir` and every source distribution to
+/// `sdists_dir`, after the install constraints are written. This is the
+/// artifact-collection step shared by [`finish`] and the fromager-compatible
+/// layout, which keeps wheels and sdists in different repository directories.
+/// The build order is not copied; it stays in the work directory.
+pub async fn finish_into(work_dir: &Path, wheels_dir: &Path, sdists_dir: &Path) -> Result<()> {
+    let work_dir = std::path::absolute(work_dir)
+        .with_context(|| format!("resolving work directory {}", work_dir.display()))?;
+    let wheels_dir = std::path::absolute(wheels_dir)
+        .with_context(|| format!("resolving wheels directory {}", wheels_dir.display()))?;
+    let sdists_dir = std::path::absolute(sdists_dir)
+        .with_context(|| format!("resolving sdists directory {}", sdists_dir.display()))?;
     let plan = read_plan(&work_dir.join(PLAN_FILE))?;
 
     if let Some(reason) = constraints_skip_reason(&plan) {
@@ -95,30 +123,22 @@ pub async fn finish(work_dir: &Path, artifact_dir: &Path) -> Result<()> {
         }
     }
 
-    fs::create_dir_all(&artifact_dir)
-        .with_context(|| format!("creating {}", artifact_dir.display()))?;
+    fs::create_dir_all(&wheels_dir)
+        .with_context(|| format!("creating {}", wheels_dir.display()))?;
+    fs::create_dir_all(&sdists_dir)
+        .with_context(|| format!("creating {}", sdists_dir.display()))?;
 
     let index = work_dir.join(INDEX_DIR);
     let sdists = work_dir.join(SDISTS_DIR);
     let built_sdists = work_dir.join(BUILT_SDISTS_DIR);
     for package in &plan.packages {
-        copy_wheels(&index, &artifact_dir, package)?;
+        copy_wheels(&index, &wheels_dir, package)?;
         // The rebuilt archive is copied first and the downloaded one last, so
         // a name without separators (whose downloaded and rebuilt file names
         // are identical) keeps the digest-verified download.
-        copy_sdists(&built_sdists, &artifact_dir, package)?;
-        copy_sdists(&sdists, &artifact_dir, package)?;
+        copy_sdists(&built_sdists, &sdists_dir, package)?;
+        copy_sdists(&sdists, &sdists_dir, package)?;
     }
-
-    let build_order = work_dir.join(BUILD_ORDER_FILE);
-    let destination = artifact_dir.join(BUILD_ORDER_FILE);
-    fs::copy(&build_order, &destination).with_context(|| {
-        format!(
-            "copying {} to {}",
-            build_order.display(),
-            destination.display()
-        )
-    })?;
     Ok(())
 }
 

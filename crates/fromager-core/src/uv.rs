@@ -31,9 +31,10 @@ pub(crate) const DEFAULT_UV_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Reduce `vars` to the parent variables the build needs.
 ///
-/// `PATH`, `HOME`, `LANG`, `TMPDIR`, `RUSTUP_HOME`, `CARGO_HOME`, and any
-/// `LC_*` locale variable are kept; everything else, in particular every
-/// `UV_*` variable, is dropped.
+/// `PATH`, `HOME`, `LANG`, `TMPDIR`, `RUSTUP_HOME`, `CARGO_HOME`, `NETRC`, and
+/// any `LC_*` locale variable are kept; everything else, in particular every
+/// `UV_*` variable, is dropped. `NETRC` points uv at a credentials file for an
+/// authenticated index and is read natively by uv.
 pub(crate) fn filtered_env<I>(vars: I) -> BTreeMap<String, String>
 where
     I: IntoIterator<Item = (OsString, OsString)>,
@@ -44,7 +45,7 @@ where
             let value = value.into_string().ok()?;
             let keep = matches!(
                 key.as_str(),
-                "PATH" | "HOME" | "LANG" | "TMPDIR" | "RUSTUP_HOME" | "CARGO_HOME"
+                "PATH" | "HOME" | "LANG" | "TMPDIR" | "RUSTUP_HOME" | "CARGO_HOME" | "NETRC"
             ) || key.starts_with("LC_");
             keep.then_some((key, value))
         })
@@ -119,6 +120,28 @@ pub(crate) fn index_args(settings: &Settings) -> Vec<String> {
         }
     } else {
         args.push("--no-index".to_owned());
+    }
+    args
+}
+
+/// The index arguments of a uv install with the remote wheel cache as an extra
+/// index.
+///
+/// The cache serves the stage index's wheels, so an install can resolve build
+/// requirements from it. It is layered on top of the configured indexes. When
+/// no index is configured but a cache is, `--no-index` is dropped so the cache
+/// is still consulted.
+pub(crate) fn index_args_with_cache(settings: &Settings, cache_url: Option<&str>) -> Vec<String> {
+    let mut args = index_args(settings);
+    if let Some(url) = cache_url {
+        if args
+            .first()
+            .is_some_and(|argument| argument == "--no-index")
+        {
+            args.clear();
+        }
+        args.push("--index".to_owned());
+        args.push(url.to_owned());
     }
     args
 }
@@ -203,6 +226,10 @@ mod tests {
                 OsString::from("CARGO_HOME"),
                 OsString::from("/home/build/.cargo"),
             ),
+            (
+                OsString::from("NETRC"),
+                OsString::from("/home/build/.netrc"),
+            ),
             (OsString::from("SOME_OTHER_VAR"), OsString::from("dropped")),
             (
                 OsString::from("UV_INDEX"),
@@ -233,6 +260,7 @@ mod tests {
         assert_eq!(env["TMPDIR"], "/tmp");
         assert_eq!(env["RUSTUP_HOME"], "/home/build/.rustup");
         assert_eq!(env["CARGO_HOME"], "/home/build/.cargo");
+        assert_eq!(env["NETRC"], "/home/build/.netrc");
         assert!(!env.contains_key("SOME_OTHER_VAR"));
         for key in [
             "UV_INDEX",
@@ -315,5 +343,46 @@ mod tests {
 
         // Assert
         assert_eq!(args, vec!["--no-index"]);
+    }
+
+    #[test]
+    fn test_index_args_with_cache_adds_extra_index() {
+        // Arrange
+        let settings = Settings {
+            indexes: vec![IndexConfig {
+                name: "primary".to_owned(),
+                url: "https://primary.test/simple/".to_owned(),
+            }],
+            ..Settings::default()
+        };
+
+        // Act
+        let args = index_args_with_cache(&settings, Some("https://cache.test/simple/"));
+
+        // Assert: the configured index stays the default and the cache is extra.
+        assert_eq!(
+            args,
+            vec![
+                "--default-index",
+                "https://primary.test/simple/",
+                "--index",
+                "https://cache.test/simple/",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_index_args_with_cache_replaces_no_index() {
+        // Arrange: no configured index, only a cache.
+        let settings = Settings {
+            indexes: Vec::new(),
+            ..Settings::default()
+        };
+
+        // Act
+        let args = index_args_with_cache(&settings, Some("https://cache.test/simple/"));
+
+        // Assert: `--no-index` would hide the cache, so it is dropped.
+        assert_eq!(args, vec!["--index", "https://cache.test/simple/"]);
     }
 }

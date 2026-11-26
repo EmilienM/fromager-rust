@@ -15,7 +15,9 @@ use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
 use crate::plan::{Plan, PlanPackage, read_plan, resolved_versions, verify_uv};
 use crate::requirements::canonicalize;
 use crate::unpack::unpack_archive;
-use crate::uv::{UV_CACHE_DIR, filtered_parent_env, index_args, installed_versions, uv_env};
+use crate::uv::{
+    UV_CACHE_DIR, filtered_parent_env, index_args_with_cache, installed_versions, uv_env,
+};
 use crate::vendor::vendor_rust;
 
 /// Name of the plan file read by the stage.
@@ -173,6 +175,21 @@ pub async fn prepare(
     settings: &Settings,
     patches_dir: Option<&Path>,
 ) -> Result<()> {
+    prepare_with_cache(work_dir, settings, patches_dir, None).await
+}
+
+/// Prepare every package, with the remote wheel cache as an extra index for
+/// build-requirement installs.
+///
+/// `cache_url` is the simple index rooted at the cache. It lets a build
+/// requirement resolve from the cache before upstream, matching how the build
+/// stage serves its own flat index first.
+pub async fn prepare_with_cache(
+    work_dir: &Path,
+    settings: &Settings,
+    patches_dir: Option<&Path>,
+    cache_url: Option<&str>,
+) -> Result<()> {
     let work_dir = std::path::absolute(work_dir)
         .with_context(|| format!("resolving work directory {}", work_dir.display()))?;
     let patches_dir = match patches_dir {
@@ -212,6 +229,7 @@ pub async fn prepare(
             &plan,
             settings,
             patches_dir.as_deref(),
+            cache_url,
             &mut graph,
         )
         .await
@@ -334,6 +352,7 @@ async fn prepare_package(
     plan: &Plan,
     settings: &Settings,
     patches_dir: Option<&Path>,
+    cache_url: Option<&str>,
     graph: &mut BuildGraph,
 ) -> Result<()> {
     let id = format!("{}-{}", package.name, package.version);
@@ -364,7 +383,8 @@ async fn prepare_package(
     let venv = work_dir.join(VENVS_DIR).join(&id);
     create_venv(&venv, work_dir, settings).await?;
     if !build_system.requires.is_empty() {
-        install_build_requires(&venv, &build_system.requires, work_dir, settings).await?;
+        install_build_requires(&venv, &build_system.requires, work_dir, settings, cache_url)
+            .await?;
         record_build_system_edges(
             graph,
             plan,
@@ -487,8 +507,9 @@ async fn install_build_requires(
     requires: &[String],
     work_dir: &Path,
     settings: &Settings,
+    cache_url: Option<&str>,
 ) -> Result<()> {
-    let mut command = pip_install_command(venv, requires, work_dir, settings);
+    let mut command = pip_install_command(venv, requires, work_dir, settings, cache_url);
     let output = command
         .output()
         .await
@@ -506,12 +527,14 @@ async fn install_build_requires(
 ///
 /// The first configured index is uv's default index and the remaining ones are
 /// extra indexes, so no unconfigured PyPI fallback is layered underneath. With
-/// no indexes configured, index lookups are disabled entirely.
+/// no indexes configured, index lookups are disabled entirely, unless a cache
+/// URL is given, in which case the cache is the only index.
 fn pip_install_command(
     venv: &Path,
     requires: &[String],
     work_dir: &Path,
     settings: &Settings,
+    cache_url: Option<&str>,
 ) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("uv");
     command
@@ -519,7 +542,7 @@ fn pip_install_command(
         .arg("install")
         .arg("--python")
         .arg(venv.join("bin/python"))
-        .args(index_args(settings))
+        .args(index_args_with_cache(settings, cache_url))
         .arg("--find-links")
         .arg(work_dir.join(INDEX_DIR))
         .args(requires)
@@ -568,6 +591,7 @@ mod tests {
             &["setuptools>=61".to_owned()],
             Path::new("/work"),
             &settings,
+            None,
         );
         let arguments = arguments(&command);
 
@@ -605,6 +629,7 @@ mod tests {
             &["setuptools>=61".to_owned()],
             Path::new("/work"),
             &settings,
+            None,
         );
         let arguments = arguments(&command);
 

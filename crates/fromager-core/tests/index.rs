@@ -5,7 +5,8 @@ use std::fs;
 use std::path::Path;
 
 use fromager_core::index::{
-    IndexFile, UploadTime, VersionRow, parse_files, rows_to_json, select_sdist, version_rows,
+    IndexFile, UploadTime, VersionRow, parse_files, rows_to_json, select_cached_wheel,
+    select_sdist, version_rows,
 };
 use fromager_core::requirements::canonicalize;
 use pep440_rs::Version;
@@ -288,5 +289,119 @@ fn test_rows_to_json_writes_indented_string_valued_array() {
     assert_eq!(
         json,
         "[\n  {\n    \"package\": \"demo\",\n    \"version\": \"1.0.0\",\n    \"upload_time\": \"2024-01-02 03:04\",\n    \"age_days\": \"5\",\n    \"cooldown\": \"\"\n  }\n]"
+    );
+}
+
+/// Render a PEP 691 response holding `files` as `(filename, sha256)` pairs.
+fn cache_body(files: &[(&str, &str)]) -> String {
+    let entries: Vec<String> = files
+        .iter()
+        .map(|(filename, sha256)| {
+            format!(
+                "{{\"filename\": \"{filename}\", \"url\": \"https://cache.test/files/{filename}\", \"hashes\": {{\"sha256\": \"{sha256}\"}}}}"
+            )
+        })
+        .collect();
+    format!(
+        "{{\"meta\": {{\"api-version\": \"1.0\"}}, \"name\": \"stub-pkg\", \"files\": [{}]}}",
+        entries.join(", ")
+    )
+}
+
+#[test]
+fn test_select_cached_wheel_matches_exact_name_version_and_tag() {
+    // Arrange: an sdist, a wheel of the right version under another tag, and
+    // the expected wheel.
+    let body = cache_body(&[
+        ("stub_pkg-1.0.0.tar.gz", "aa"),
+        ("stub_pkg-1.0.0-9-py3-none-any.whl", "bb"),
+        ("stub_pkg-1.0.0-0-py3-none-any.whl", "cc"),
+    ]);
+
+    // Act
+    let wheel = select_cached_wheel(&body, &canonicalize("stub_pkg"), &version("1.0.0"), "0")
+        .unwrap()
+        .expect("the build-tag-0 wheel must match");
+
+    // Assert
+    assert_eq!(wheel.filename, "stub_pkg-1.0.0-0-py3-none-any.whl");
+    assert_eq!(wheel.sha256, "cc");
+    assert_eq!(
+        wheel.url,
+        "https://cache.test/files/stub_pkg-1.0.0-0-py3-none-any.whl"
+    );
+}
+
+#[test]
+fn test_select_cached_wheel_rejects_wrong_tag() {
+    // Arrange: only a wheel under a different build tag exists.
+    let body = cache_body(&[("stub_pkg-1.0.0-9-py3-none-any.whl", "bb")]);
+
+    // Act
+    let wheel =
+        select_cached_wheel(&body, &canonicalize("stub_pkg"), &version("1.0.0"), "0").unwrap();
+
+    // Assert
+    assert!(wheel.is_none(), "a wrong build tag must not be reused");
+}
+
+#[test]
+fn test_select_cached_wheel_rejects_wrong_version() {
+    // Arrange: a correctly tagged wheel of a neighbouring version.
+    let body = cache_body(&[
+        ("stub_pkg-1.0.1-0-py3-none-any.whl", "aa"),
+        ("stub_pkg-1.0.0rc1-0-py3-none-any.whl", "bb"),
+    ]);
+
+    // Act
+    let wheel =
+        select_cached_wheel(&body, &canonicalize("stub_pkg"), &version("1.0.0"), "0").unwrap();
+
+    // Assert: neither a later patch nor a prerelease of the same text matches.
+    assert!(wheel.is_none(), "the version must match exactly");
+}
+
+#[test]
+fn test_select_cached_wheel_rejects_similarly_named_package() {
+    // Arrange: a wheel whose name canonicalizes to a different project.
+    let body = cache_body(&[("stub_pkg_extra-1.0.0-0-py3-none-any.whl", "aa")]);
+
+    // Act
+    let wheel =
+        select_cached_wheel(&body, &canonicalize("stub-pkg"), &version("1.0.0"), "0").unwrap();
+
+    // Assert
+    assert!(wheel.is_none(), "the canonical name must match exactly");
+}
+
+#[test]
+fn test_select_cached_wheel_requires_a_sha256_digest() {
+    // Arrange: a matching wheel with no hashes at all.
+    let body = "{\"meta\": {\"api-version\": \"1.0\"}, \"files\": [{\"filename\": \"stub_pkg-1.0.0-0-py3-none-any.whl\", \"url\": \"https://cache.test/files/w.whl\"}]}";
+
+    // Act
+    let wheel =
+        select_cached_wheel(body, &canonicalize("stub-pkg"), &version("1.0.0"), "0").unwrap();
+
+    // Assert: without a digest the download could not be verified.
+    assert!(wheel.is_none());
+}
+
+#[test]
+fn test_select_cached_wheel_skips_malformed_file_names() {
+    // Arrange: a malformed wheel name precedes the matching wheel.
+    let body = cache_body(&[
+        ("not-a-wheel.whl", "aa"),
+        ("stub_pkg-1.0.0-0-py3-none-any.whl", "cc"),
+    ]);
+
+    // Act
+    let wheel =
+        select_cached_wheel(&body, &canonicalize("stub_pkg"), &version("1.0.0"), "0").unwrap();
+
+    // Assert: the malformed entry is skipped, not fatal.
+    assert_eq!(
+        wheel.expect("the valid wheel must still match").sha256,
+        "cc"
     );
 }

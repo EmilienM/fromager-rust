@@ -5,13 +5,16 @@ use std::process::ExitCode;
 
 use anyhow::{Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use fromager_core::build::{BuildOptions, BuildOutcome, PARTIAL_FAILURES_FILE, build_with_options};
+use fromager_core::build::{
+    BuildOptions, BuildOutcome, PARTIAL_FAILURES_FILE, build_with_cache, build_with_options,
+};
 use fromager_core::config::{Settings, load_settings};
 use fromager_core::finish::finish;
+use fromager_core::fndcompat::{WHEELS_DOWNLOADS_DIR, WheelCache, finish_fromager_layout};
 use fromager_core::graph::{BuildGraph, GRAPH_FILE};
 use fromager_core::index::{IndexClient, UploadTime, VersionRow, rows_to_json, version_rows};
 use fromager_core::plan::{Plan, resolve, verify_uv, write_plan};
-use fromager_core::prepare::prepare;
+use fromager_core::prepare::{prepare, prepare_with_cache};
 use fromager_core::requirements::{Constraints, Pin, canonicalize, load_constraints, parse_pin};
 
 #[cfg(feature = "e2e")]
@@ -28,8 +31,74 @@ const EXIT_PARTIAL_FAILURES: u8 = 3;
 #[derive(Debug, Parser)]
 #[command(name = "fromager", version, about)]
 struct Cli {
+    /// fnd-compatible global flags, accepted before the subcommand.
+    #[command(flatten)]
+    global: GlobalArgs,
     #[command(subcommand)]
     command: Command,
+}
+
+/// Flags fnd passes before the subcommand.
+///
+/// They are declared on the top-level command rather than as clap `global`
+/// arguments because the pipeline stages already define the same flag names.
+/// A stage flag therefore overrides the global value it repeats; the global
+/// value is the default. `fnd` always passes them before the subcommand, which
+/// is the only position clap parses them in.
+#[derive(Debug, Args, Clone, Default)]
+struct GlobalArgs {
+    /// Global settings file.
+    ///
+    /// Defaults to `settings.yaml` when it exists, built-in settings otherwise.
+    #[arg(long, value_name = "FILE")]
+    settings_file: Option<PathBuf>,
+    /// Per-package settings directory.
+    #[arg(long, value_name = "DIR")]
+    settings_dir: Option<PathBuf>,
+    /// Directory holding per-package patches.
+    #[arg(long, value_name = "DIR")]
+    patches_dir: Option<PathBuf>,
+    /// Constraint file in pip format; may be repeated.
+    #[arg(long = "constraints-file", value_name = "FILE")]
+    constraints_files: Vec<PathBuf>,
+    /// Accepted for fromager compatibility; has no effect.
+    ///
+    /// Network isolation was never enforced at the process level, and uv's
+    /// offline mode is governed by the stage's own `--offline` flag.
+    #[arg(long)]
+    no_network_isolation: bool,
+}
+
+impl GlobalArgs {
+    /// The settings file: the stage flag wins over the global one.
+    fn settings_file(&self, local: Option<&Path>) -> Option<PathBuf> {
+        local
+            .map(Path::to_path_buf)
+            .or_else(|| self.settings_file.clone())
+    }
+
+    /// The per-package settings directory: the stage flag wins.
+    fn settings_dir(&self, local: Option<&Path>) -> Option<PathBuf> {
+        local
+            .map(Path::to_path_buf)
+            .or_else(|| self.settings_dir.clone())
+    }
+
+    /// The patches directory: the stage flag wins.
+    fn patches_dir(&self, local: Option<&Path>) -> Option<PathBuf> {
+        local
+            .map(Path::to_path_buf)
+            .or_else(|| self.patches_dir.clone())
+    }
+
+    /// The constraint files: a non-empty stage list replaces the global one.
+    fn constraints(&self, local: &[PathBuf]) -> Vec<PathBuf> {
+        if local.is_empty() {
+            self.constraints_files.clone()
+        } else {
+            local.to_vec()
+        }
+    }
 }
 
 /// Pipeline stages.
@@ -45,6 +114,8 @@ enum Command {
     Finish(FinishArgs),
     /// Run plan, prepare, build, and finish in sequence.
     Run(RunArgs),
+    /// Run the pipeline and collect artifacts in fromager's repository layout.
+    Bootstrap(BootstrapArgs),
     /// Inspect package versions and other package metadata.
     Package(PackageArgs),
 }
@@ -183,6 +254,40 @@ struct RunArgs {
     pins: Vec<String>,
 }
 
+/// Arguments for the fnd-compatible bootstrap command.
+///
+/// Settings, patches, and constraints come from the global flags before the
+/// subcommand, exactly as fnd passes them.
+#[derive(Debug, Args)]
+struct BootstrapArgs {
+    /// Simple index URL of the remote wheel cache.
+    ///
+    /// Consulted before each build and used as an extra index for build
+    /// requirements. Credentials come from `NETRC`, never the URL.
+    #[arg(long, value_name = "URL")]
+    cache_wheel_server_url: Option<String>,
+    /// Work directory shared by all stages.
+    #[arg(long, default_value = "work-dir")]
+    work_dir: PathBuf,
+    /// Build from the warmed uv cache only.
+    #[arg(long)]
+    offline: bool,
+    /// Maximum number of packages to build concurrently.
+    ///
+    /// Defaults to the number of available CPUs.
+    #[arg(long)]
+    max_workers: Option<usize>,
+    /// Skip runtime-only dependents of a failed package instead of stopping.
+    ///
+    /// The failures are recorded in `work-dir/partial-failures.json`, the
+    /// command exits 3, and artifact collection is skipped.
+    #[arg(long)]
+    best_effort: bool,
+    /// Strict `name==version` pins.
+    #[arg(required = true)]
+    pins: Vec<String>,
+}
+
 /// Commands for inspecting packages.
 #[derive(Debug, Args)]
 struct PackageArgs {
@@ -222,14 +327,20 @@ enum OutputFormat {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let outcome = match cli.command {
-        Command::Plan(args) => run_plan(args).await,
-        Command::Prepare(args) => run_prepare(args).await,
-        Command::Build(args) => run_build(args).await,
+    let Cli { global, command } = Cli::parse();
+    if global.no_network_isolation {
+        eprintln!(
+            "note: --no-network-isolation is accepted for fromager compatibility; it has no effect"
+        );
+    }
+    let outcome = match command {
+        Command::Plan(args) => run_plan(args, &global).await,
+        Command::Prepare(args) => run_prepare(args, &global).await,
+        Command::Build(args) => run_build(args, &global).await,
         Command::Finish(args) => run_finish(args).await,
-        Command::Run(args) => run_pipeline(args).await,
-        Command::Package(args) => run_package(args).await,
+        Command::Run(args) => run_pipeline(args, &global).await,
+        Command::Bootstrap(args) => run_bootstrap(args, &global).await,
+        Command::Package(args) => run_package(args, &global).await,
     };
     match &outcome {
         Ok(BuildOutcome::PartialFailures(failures)) => eprintln!(
@@ -257,10 +368,12 @@ fn exit_code(outcome: &Result<BuildOutcome>) -> u8 {
 }
 
 /// Run the plan stage.
-async fn run_plan(args: PlanArgs) -> Result<BuildOutcome> {
-    let settings = load_cli_settings(args.settings_file.as_deref())?;
-    ensure_settings_dir(args.settings_dir.as_deref())?;
-    let constraints = load_constraints(&args.constraints)?;
+async fn run_plan(args: PlanArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
+    let settings_file = global.settings_file(args.settings_file.as_deref());
+    let settings = load_cli_settings(settings_file.as_deref())?;
+    let settings_dir = global.settings_dir(args.settings_dir.as_deref());
+    ensure_settings_dir(settings_dir.as_deref())?;
+    let constraints = load_constraints(&global.constraints(&args.constraints))?;
     let pins = parse_pins(&args.pins)?;
 
     let plan = plan_stage(&pins, &constraints, &settings, &args.work_dir).await?;
@@ -271,24 +384,30 @@ async fn run_plan(args: PlanArgs) -> Result<BuildOutcome> {
 }
 
 /// Run the prepare stage.
-async fn run_prepare(args: PrepareArgs) -> Result<BuildOutcome> {
-    let settings = load_cli_settings(args.settings_file.as_deref())?;
-    ensure_settings_dir(args.settings_dir.as_deref())?;
-    ensure_patches_dir(args.patches_dir.as_deref())?;
-    prepare(&args.work_dir, &settings, args.patches_dir.as_deref()).await?;
+async fn run_prepare(args: PrepareArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
+    let settings_file = global.settings_file(args.settings_file.as_deref());
+    let settings = load_cli_settings(settings_file.as_deref())?;
+    let settings_dir = global.settings_dir(args.settings_dir.as_deref());
+    ensure_settings_dir(settings_dir.as_deref())?;
+    let patches_dir = global.patches_dir(args.patches_dir.as_deref());
+    ensure_patches_dir(patches_dir.as_deref())?;
+    prepare(&args.work_dir, &settings, patches_dir.as_deref()).await?;
     Ok(BuildOutcome::Complete)
 }
 
 /// Run the build stage.
-async fn run_build(args: BuildArgs) -> Result<BuildOutcome> {
-    let settings = load_cli_settings(args.settings_file.as_deref())?;
-    ensure_settings_dir(args.settings_dir.as_deref())?;
-    ensure_patches_dir(args.patches_dir.as_deref())?;
+async fn run_build(args: BuildArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
+    let settings_file = global.settings_file(args.settings_file.as_deref());
+    let settings = load_cli_settings(settings_file.as_deref())?;
+    let settings_dir = global.settings_dir(args.settings_dir.as_deref());
+    ensure_settings_dir(settings_dir.as_deref())?;
+    let patches_dir = global.patches_dir(args.patches_dir.as_deref());
+    ensure_patches_dir(patches_dir.as_deref())?;
     let options = build_options(args.max_workers, args.best_effort)?;
     build_with_options(
         &args.work_dir,
         &settings,
-        args.settings_dir.as_deref(),
+        settings_dir.as_deref(),
         args.offline,
         &options,
     )
@@ -302,9 +421,9 @@ async fn run_finish(args: FinishArgs) -> Result<BuildOutcome> {
 }
 
 /// Run a package inspection command.
-async fn run_package(args: PackageArgs) -> Result<BuildOutcome> {
+async fn run_package(args: PackageArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
     match args.command {
-        PackageCommand::ListVersions(args) => run_list_versions(args).await,
+        PackageCommand::ListVersions(args) => run_list_versions(args, global).await,
     }
 }
 
@@ -314,9 +433,10 @@ async fn run_package(args: PackageArgs) -> Result<BuildOutcome> {
 /// no candidate files is an error unless `--ignore-no-versions` is set, in
 /// which case a warning is printed to stderr, `[]` to stdout, and the command
 /// succeeds. M2 has no cooldown policy, so every `cooldown` value is empty.
-async fn run_list_versions(args: ListVersionsArgs) -> Result<BuildOutcome> {
+async fn run_list_versions(args: ListVersionsArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
     let name = canonicalize(&args.name);
-    let settings = load_cli_settings(None)?;
+    let settings_file = global.settings_file(None);
+    let settings = load_cli_settings(settings_file.as_deref())?;
     let client = IndexClient::new(settings.indexes);
     let files = client.list_files(&name).await?;
 
@@ -347,24 +467,27 @@ fn print_rows(rows: &[VersionRow]) -> Result<()> {
 /// A best-effort build that recorded failures cannot be collected: `finish`
 /// requires a wheel for every planned package. The build outcome is returned
 /// unchanged so the composite propagates exit code 3.
-async fn run_pipeline(args: RunArgs) -> Result<BuildOutcome> {
-    let settings = load_cli_settings(args.settings_file.as_deref())?;
-    ensure_settings_dir(args.settings_dir.as_deref())?;
-    ensure_patches_dir(args.patches_dir.as_deref())?;
-    let constraints = load_constraints(&args.constraints)?;
+async fn run_pipeline(args: RunArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
+    let settings_file = global.settings_file(args.settings_file.as_deref());
+    let settings = load_cli_settings(settings_file.as_deref())?;
+    let settings_dir = global.settings_dir(args.settings_dir.as_deref());
+    ensure_settings_dir(settings_dir.as_deref())?;
+    let patches_dir = global.patches_dir(args.patches_dir.as_deref());
+    ensure_patches_dir(patches_dir.as_deref())?;
+    let constraints = load_constraints(&global.constraints(&args.constraints))?;
     let pins = parse_pins(&args.pins)?;
 
     let plan = plan_stage(&pins, &constraints, &settings, &args.work_dir).await?;
     println!("plan: {} packages", plan.packages.len());
 
-    prepare(&args.work_dir, &settings, args.patches_dir.as_deref()).await?;
+    prepare(&args.work_dir, &settings, patches_dir.as_deref()).await?;
     println!("prepare: {} packages", plan.packages.len());
 
     let options = build_options(args.max_workers, args.best_effort)?;
     let outcome = build_with_options(
         &args.work_dir,
         &settings,
-        args.settings_dir.as_deref(),
+        settings_dir.as_deref(),
         args.offline,
         &options,
     )
@@ -374,6 +497,65 @@ async fn run_pipeline(args: RunArgs) -> Result<BuildOutcome> {
             println!("build: {} packages", plan.packages.len());
             finish(&args.work_dir, &args.artifact_dir).await?;
             println!("finish: artifacts in {}", args.artifact_dir.display());
+        }
+        BuildOutcome::PartialFailures(failures) => {
+            println!(
+                "build: {} packages, {} failure(s) recorded",
+                plan.packages.len(),
+                failures.len()
+            );
+            println!("finish: skipped because the build recorded failures");
+        }
+    }
+    Ok(outcome)
+}
+
+/// Run the fnd-compatible bootstrap: plan, prepare, build, and collect.
+///
+/// The work directory defaults to `work-dir/` and the artifacts follow
+/// fromager's repository layout under the current directory, which fnd uses as
+/// the output directory. The remote wheel cache, when given, is consulted
+/// before each build and layered onto build-requirement installs. A best-effort
+/// run that recorded failures exits 3 and skips collection, because the
+/// collector requires a wheel for every planned package.
+async fn run_bootstrap(args: BootstrapArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
+    let settings_file = global.settings_file(None);
+    let settings = load_cli_settings(settings_file.as_deref())?;
+    let settings_dir = global.settings_dir(None);
+    ensure_settings_dir(settings_dir.as_deref())?;
+    let patches_dir = global.patches_dir(None);
+    ensure_patches_dir(patches_dir.as_deref())?;
+    let constraints = load_constraints(&global.constraints_files)?;
+    let pins = parse_pins(&args.pins)?;
+
+    let plan = plan_stage(&pins, &constraints, &settings, &args.work_dir).await?;
+    println!("plan: {} packages", plan.packages.len());
+
+    prepare_with_cache(
+        &args.work_dir,
+        &settings,
+        patches_dir.as_deref(),
+        args.cache_wheel_server_url.as_deref(),
+    )
+    .await?;
+    println!("prepare: {} packages", plan.packages.len());
+
+    let options = build_options(args.max_workers, args.best_effort)?;
+    let cache = args.cache_wheel_server_url.clone().map(WheelCache::new);
+    let outcome = build_with_cache(
+        &args.work_dir,
+        &settings,
+        settings_dir.as_deref(),
+        args.offline,
+        &options,
+        cache,
+    )
+    .await?;
+    match &outcome {
+        BuildOutcome::Complete => {
+            println!("build: {} packages", plan.packages.len());
+            finish_fromager_layout(&args.work_dir, Path::new(".")).await?;
+            println!("finish: artifacts in {WHEELS_DOWNLOADS_DIR}");
         }
         BuildOutcome::PartialFailures(failures) => {
             println!(
@@ -466,5 +648,98 @@ mod tests {
             EXIT_PARTIAL_FAILURES
         );
         assert_eq!(exit_code(&Err(anyhow::anyhow!("boom"))), 1);
+    }
+
+    #[test]
+    fn test_global_flags_are_stage_flag_defaults() {
+        // Arrange
+        let global = GlobalArgs {
+            settings_file: Some(PathBuf::from("global.yaml")),
+            settings_dir: Some(PathBuf::from("global-settings")),
+            patches_dir: Some(PathBuf::from("global-patches")),
+            constraints_files: vec![PathBuf::from("global.txt")],
+            no_network_isolation: false,
+        };
+
+        // Act and assert: without a stage flag the global value applies.
+        assert_eq!(
+            global.settings_file(None),
+            Some(PathBuf::from("global.yaml"))
+        );
+        assert_eq!(
+            global.settings_dir(None),
+            Some(PathBuf::from("global-settings"))
+        );
+        assert_eq!(
+            global.patches_dir(None),
+            Some(PathBuf::from("global-patches"))
+        );
+        assert_eq!(global.constraints(&[]), vec![PathBuf::from("global.txt")]);
+
+        // Act and assert: a stage flag overrides the global value.
+        assert_eq!(
+            global.settings_file(Some(Path::new("stage.yaml"))),
+            Some(PathBuf::from("stage.yaml"))
+        );
+        assert_eq!(
+            global.constraints(&[PathBuf::from("stage.txt")]),
+            vec![PathBuf::from("stage.txt")]
+        );
+    }
+
+    #[test]
+    fn test_global_flags_parse_before_the_subcommand() {
+        // Arrange: fnd's shape, with a repeated constraints file.
+        let Cli { global, command } = Cli::try_parse_from([
+            "fromager",
+            "--settings-file",
+            "settings.yaml",
+            "--settings-dir",
+            "settings",
+            "--patches-dir",
+            "patches",
+            "--constraints-file",
+            "one.txt",
+            "--constraints-file",
+            "two.txt",
+            "--no-network-isolation",
+            "bootstrap",
+            "pkg==1.0",
+        ])
+        .expect("the fnd invocation must parse");
+
+        // Assert
+        assert!(global.no_network_isolation);
+        assert_eq!(global.constraints_files.len(), 2);
+        let Command::Bootstrap(args) = command else {
+            panic!("the bootstrap subcommand must be selected");
+        };
+        assert_eq!(args.pins, ["pkg==1.0"]);
+        assert_eq!(args.work_dir, PathBuf::from("work-dir"));
+    }
+
+    #[test]
+    fn test_stage_flag_overrides_the_global_flag() {
+        // Arrange: the same option before and after a stage subcommand.
+        let Cli { global, command } = Cli::try_parse_from([
+            "fromager",
+            "--settings-file",
+            "global.yaml",
+            "plan",
+            "--settings-file",
+            "stage.yaml",
+            "pkg==1.0",
+        ])
+        .expect("a stage flag must compose with the global one");
+
+        // Assert: both are parsed, and the stage value is the one applied.
+        assert_eq!(global.settings_file, Some(PathBuf::from("global.yaml")));
+        let Command::Plan(args) = command else {
+            panic!("the plan subcommand must be selected");
+        };
+        assert_eq!(
+            global.settings_file(args.settings_file.as_deref()),
+            Some(PathBuf::from("stage.yaml"))
+        );
     }
 }

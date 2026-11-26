@@ -1,0 +1,94 @@
+//! Compatibility surface for fondue's `fromager` adapter.
+//!
+//! `fnd` drives the binary as if it were upstream fromager: a `bootstrap`
+//! subcommand run with the output directory as the working directory, and a
+//! remote wheel cache consulted before a package is built. This module holds
+//! the two pieces of that contract that are not plain pipeline stages: the
+//! cache gate and the mapping of our work directory onto fromager's repository
+//! layout.
+//!
+//! The layout mapping writes the built wheels to `wheels-repo/downloads/` and
+//! every source distribution to `sdists-repo/builds/`, relative to the output
+//! root. The graph already lives at `work-dir/graph.json`, which is where
+//! `fnd` reads it.
+
+use std::path::Path;
+
+use anyhow::Result;
+use pep440_rs::Version;
+
+use crate::finish::finish_into;
+use crate::index::{CachedWheel, IndexClient, select_cached_wheel};
+
+/// Directory, relative to the output root, receiving the built wheels.
+pub const WHEELS_DOWNLOADS_DIR: &str = "wheels-repo/downloads";
+/// Directory, relative to the output root, receiving the source distributions.
+pub const SDISTS_BUILDS_DIR: &str = "sdists-repo/builds";
+
+/// Collect a completed build into fromager's repository layout.
+///
+/// `output_root` is the directory `fnd` runs the process in. Wheels land in
+/// [`WHEELS_DOWNLOADS_DIR`] and source distributions in [`SDISTS_BUILDS_DIR`];
+/// `work-dir/graph.json` is already in place.
+pub async fn finish_fromager_layout(work_dir: &Path, output_root: &Path) -> Result<()> {
+    let wheels = output_root.join(WHEELS_DOWNLOADS_DIR);
+    let sdists = output_root.join(SDISTS_BUILDS_DIR);
+    finish_into(work_dir, &wheels, &sdists).await
+}
+
+/// A remote wheel cache consulted before a package is built.
+///
+/// The cache is a PEP 691 simple index. Looking a package up is best effort:
+/// a 404 is a miss, and a network or parse failure is reported and treated as
+/// a miss so a cache outage never prevents a build. A real hit is downloaded
+/// with its published SHA-256 digest and skips the build.
+pub struct WheelCache {
+    client: IndexClient,
+    base_url: String,
+}
+
+impl WheelCache {
+    /// Build a cache client for the simple index rooted at `base_url`.
+    pub fn new(base_url: String) -> Self {
+        Self {
+            client: IndexClient::new(Vec::new()),
+            base_url,
+        }
+    }
+
+    /// The cache's simple index URL, used as an extra index for uv installs.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Find a wheel matching `canonical_name`, exactly `version`, and
+    /// `build_tag`.
+    ///
+    /// Returns `None` on a miss, a 404, or an unreadable cache response.
+    pub async fn find(
+        &self,
+        canonical_name: &str,
+        version: &Version,
+        build_tag: &str,
+    ) -> Result<Option<CachedWheel>> {
+        let body = match self
+            .client
+            .fetch_project_page(&self.base_url, canonical_name)
+            .await
+        {
+            Ok(Some(body)) => body,
+            Ok(None) => return Ok(None),
+            Err(err) => {
+                eprintln!("warning: cannot query the wheel cache for {canonical_name}: {err:#}");
+                return Ok(None);
+            }
+        };
+        match select_cached_wheel(&body, canonical_name, version, build_tag) {
+            Ok(hit) => Ok(hit),
+            Err(err) => {
+                eprintln!("warning: cannot read the wheel cache for {canonical_name}: {err:#}");
+                Ok(None)
+            }
+        }
+    }
+}

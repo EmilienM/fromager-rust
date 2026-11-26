@@ -22,12 +22,14 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     PackageSettings, Settings, build_tag, load_package_settings, serialize_package_settings,
 };
+use crate::fndcompat::WheelCache;
 use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
 use crate::plan::{PlanPackage, read_plan, resolved_versions, verify_uv};
-use crate::prepare::read_build_metadata;
+use crate::prepare::{download_with_digest, read_build_metadata};
 use crate::requirements::canonicalize;
 use crate::uv::{
-    DEFAULT_UV_TIMEOUT, UV_CACHE_DIR, index_args, installed_versions, subprocess_env, uv_env,
+    DEFAULT_UV_TIMEOUT, UV_CACHE_DIR, index_args_with_cache, installed_versions, subprocess_env,
+    uv_env,
 };
 use crate::wheel::{add_dist_info_file, parse_wheel_filename, repack_wheel, unpack_wheel};
 
@@ -375,6 +377,8 @@ pub(crate) struct BuildContext {
     pub(crate) options: BuildOptions,
     /// Whether uv may use only the warmed cache and the flat index.
     pub(crate) offline: bool,
+    /// Remote wheel cache consulted before a package is built, when configured.
+    pub(crate) cache: Option<WheelCache>,
 }
 
 /// State shared by the concurrent package tasks.
@@ -449,6 +453,26 @@ pub async fn build_with_options(
     offline: bool,
     options: &BuildOptions,
 ) -> Result<BuildOutcome> {
+    build_with_cache(work_dir, settings, settings_dir, offline, options, None).await
+}
+
+/// Build every package of `work_dir/plan.lock`, consulting a remote wheel
+/// cache first.
+///
+/// Behaves like [`build_with_options`]. Before a package is built, the cache
+/// gate looks for a wheel of the same canonical name and exact version under
+/// the build tag this build would produce; a hit is downloaded with its
+/// published digest into the flat index and the build is skipped. The cache is
+/// also layered onto build-requirement installs as an extra index, so a cached
+/// dependency serves the build.
+pub async fn build_with_cache(
+    work_dir: &Path,
+    settings: &Settings,
+    settings_dir: Option<&Path>,
+    offline: bool,
+    options: &BuildOptions,
+    cache: Option<WheelCache>,
+) -> Result<BuildOutcome> {
     ensure!(
         options.max_workers >= 1,
         "the number of build workers must be at least 1"
@@ -482,6 +506,7 @@ pub async fn build_with_options(
         plan_versions: resolved_versions(&plan),
         options: options.clone(),
         offline,
+        cache,
     });
     let state = Arc::new(Mutex::new(SharedState {
         graph,
@@ -534,7 +559,37 @@ pub(crate) async fn build_package(
         return Ok(());
     }
 
+    // The remote cache gate: a wheel published under this exact name, version,
+    // and build tag is adopted instead of rebuilt.
+    if let Some(cache) = &context.cache
+        && let Some(cached) = cache
+            .find(&canonical, &package.version, &expected_tag)
+            .await?
+    {
+        remove_stale_wheels(&index, &canonical, &package.version)?;
+        download_with_digest(&cached.url, &cached.sha256, &index.join(&cached.filename))
+            .await
+            .with_context(|| {
+                format!(
+                    "downloading the cached wheel {} for {canonical} {}",
+                    cached.filename, package.version
+                )
+            })?;
+        println!(
+            "found cached wheel for {} {} with build tag {}",
+            canonical, package.version, expected_tag
+        );
+        with_state(state, |state| {
+            state
+                .build_order
+                .push(build_order_entry(package, &state.graph, true));
+            state.persist()
+        })?;
+        return Ok(());
+    }
+
     let env = package_env(work_dir, settings, &package_settings, context.offline);
+    let cache_url = context.cache.as_ref().map(WheelCache::base_url);
 
     let build_metadata = read_build_metadata(work_dir, &id)
         .with_context(|| format!("reading the build metadata of {canonical}"))?;
@@ -554,7 +609,15 @@ pub(crate) async fn build_package(
         ShimOutput::Artifact(_) => bail!("the get-requires hook returned an artifact"),
     };
     if !backend_requires.is_empty() {
-        install_requires(&venv_python, &backend_requires, work_dir, settings, &env).await?;
+        install_requires(
+            &venv_python,
+            &backend_requires,
+            work_dir,
+            settings,
+            &env,
+            cache_url,
+        )
+        .await?;
     }
 
     // The sdist hook's requirements must be installed before build-sdist runs.
@@ -573,7 +636,15 @@ pub(crate) async fn build_package(
         ShimOutput::Artifact(_) => bail!("the get-requires hook returned an artifact"),
     };
     if !sdist_requires.is_empty() {
-        install_requires(&venv_python, &sdist_requires, work_dir, settings, &env).await?;
+        install_requires(
+            &venv_python,
+            &sdist_requires,
+            work_dir,
+            settings,
+            &env,
+            cache_url,
+        )
+        .await?;
     }
     let resolved = if backend_requires.is_empty() && sdist_requires.is_empty() {
         None
@@ -817,6 +888,7 @@ async fn install_requires(
     work_dir: &Path,
     settings: &Settings,
     env: &BTreeMap<String, String>,
+    cache_url: Option<&str>,
 ) -> Result<()> {
     let mut command = tokio::process::Command::new("uv");
     command
@@ -824,7 +896,7 @@ async fn install_requires(
         .arg("install")
         .arg("--python")
         .arg(venv_python)
-        .args(index_args(settings))
+        .args(index_args_with_cache(settings, cache_url))
         .arg("--find-links")
         .arg(work_dir.join(INDEX_DIR))
         .args(requires)

@@ -1,15 +1,18 @@
 //! Client for the PEP 691 JSON simple index.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use pep440_rs::Version;
+use reqwest::StatusCode;
 use reqwest::header::ACCEPT;
 use serde::{Deserialize, Serialize};
 
 use crate::config::IndexConfig;
 use crate::requirements::canonicalize;
+use crate::wheel::parse_wheel_filename;
 
 /// Accept header value for the PEP 691 JSON simple API.
 const SIMPLE_JSON_MEDIA_TYPE: &str = "application/vnd.pypi.simple.v1+json";
@@ -32,6 +35,17 @@ pub struct SdistFile {
     /// Download URL.
     pub url: String,
     /// Hex-encoded SHA-256 digest.
+    pub sha256: String,
+}
+
+/// A wheel selected from a remote wheel cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedWheel {
+    /// File name as published on the cache.
+    pub filename: String,
+    /// Download URL.
+    pub url: String,
+    /// Hex-encoded SHA-256 digest from the cache's `hashes` field.
     pub sha256: String,
 }
 
@@ -235,6 +249,50 @@ pub fn select_sdist(body: &str, canonical_name: &str, version: &Version) -> Resu
         url: file.url.clone(),
         sha256: sha256.clone(),
     })
+}
+
+/// Select the wheel for `canonical_name` at exactly `version` whose build tag
+/// equals `build_tag` from a PEP 691 response.
+///
+/// The match uses the same rules as the local flat-index gate: the
+/// distribution name is canonicalized, the version is compared as a parsed
+/// PEP 440 value (never by substring), and the build tag must be present and
+/// equal. A file whose name cannot be parsed as a wheel is skipped rather than
+/// failing the lookup, so an unrelated malformed file on the cache cannot
+/// break a build. The wheel's `sha256` digest must be published; without one
+/// the file cannot be verified and is skipped. Returns `None` when nothing
+/// matches, which the caller treats as a cache miss.
+pub fn select_cached_wheel(
+    body: &str,
+    canonical_name: &str,
+    version: &Version,
+    build_tag: &str,
+) -> Result<Option<CachedWheel>> {
+    let index: SimpleIndex = serde_json::from_str(body)
+        .with_context(|| format!("parsing simple index response for {canonical_name}"))?;
+    for file in &index.files {
+        if !file.filename.ends_with(WHEEL_EXTENSION) {
+            continue;
+        }
+        let Ok(parsed) = parse_wheel_filename(Path::new(&file.filename)) else {
+            continue;
+        };
+        if canonicalize(&parsed.dist_name) != canonical_name
+            || parsed.version != *version
+            || parsed.build_tag.as_deref() != Some(build_tag)
+        {
+            continue;
+        }
+        let Some(sha256) = file.hashes.get("sha256") else {
+            continue;
+        };
+        return Ok(Some(CachedWheel {
+            filename: file.filename.clone(),
+            url: file.url.clone(),
+            sha256: sha256.clone(),
+        }));
+    }
+    Ok(None)
 }
 
 /// Whether `file` is a source distribution.
@@ -481,6 +539,54 @@ impl IndexClient {
             "no versions found for {canonical_name} in any configured index ({})",
             failures.join("; ")
         )
+    }
+
+    /// Fetch the PEP 691 page for `canonical_name` from `base_url`.
+    ///
+    /// Used for a single, arbitrary index such as the remote wheel cache.
+    /// Returns `Ok(None)` when the index answers 404, which is a cache miss
+    /// rather than an error, and an error for any other failure.
+    pub async fn fetch_project_page(
+        &self,
+        base_url: &str,
+        canonical_name: &str,
+    ) -> Result<Option<String>> {
+        let url = format!("{}/{canonical_name}/", base_url.trim_end_matches('/'));
+        self.fetch_optional(&url).await
+    }
+
+    /// GET `url` as PEP 691 JSON, retrying once, treating a 404 as `None`.
+    async fn fetch_optional(&self, url: &str) -> Result<Option<String>> {
+        let mut last_error = None;
+        for _ in 0..ATTEMPTS {
+            match self.request_optional(url).await {
+                Ok(body) => return Ok(body),
+                Err(err) => last_error = Some(err),
+            }
+        }
+        Err(last_error.expect("at least one attempt is made"))
+    }
+
+    /// Perform one request, mapping a 404 to `Ok(None)`.
+    async fn request_optional(&self, url: &str) -> Result<Option<String>> {
+        let response = self
+            .client
+            .get(url)
+            .header(ACCEPT, SIMPLE_JSON_MEDIA_TYPE)
+            .send()
+            .await
+            .with_context(|| format!("requesting {url}"))?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let response = response
+            .error_for_status()
+            .with_context(|| format!("requesting {url}"))?;
+        let body = response
+            .text()
+            .await
+            .with_context(|| format!("reading response from {url}"))?;
+        Ok(Some(body))
     }
 
     /// GET `url` as PEP 691 JSON, retrying once.
