@@ -223,6 +223,35 @@ fn test_version_rows_sort_and_take_max_upload_time() {
 }
 
 #[test]
+fn test_version_rows_take_latest_file_time_across_day_and_minute_boundaries() {
+    // Arrange: one version whose files straddle both a day and a minute
+    // boundary. Taking the first, last, or earliest file would yield
+    // "2024-01-01 23:59" and 8 days instead of the later file's values.
+    let early = IndexFile {
+        filename: "demo-1.0.0.tar.gz".to_owned(),
+        version: version("1.0.0"),
+        upload_time: UploadTime::parse("2024-01-01T23:59:45Z"),
+    };
+    let late = IndexFile {
+        filename: "demo-1.0.0-py3-none-any.whl".to_owned(),
+        version: version("1.0.0"),
+        upload_time: UploadTime::parse("2024-01-05T00:00:30Z"),
+    };
+    let reference = UploadTime::parse("2024-01-10T12:00:00Z").unwrap();
+
+    // Act / Assert: the later file wins regardless of its position.
+    for files in [
+        vec![early.clone(), late.clone()],
+        vec![late.clone(), early.clone()],
+    ] {
+        let rows = version_rows("demo", &files, reference);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].upload_time, "2024-01-05 00:00");
+        assert_eq!(rows[0].age_days, "5");
+    }
+}
+
+#[test]
 fn test_version_rows_without_upload_time_use_empty_strings() {
     // Arrange
     let files = vec![IndexFile {
