@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/logo.svg" alt="fromage-rust logo: a cheese wheel with gear teeth" width="560">
+</p>
+
 # fromage-rust
 
 A fast, simple, reliable Rust tool that builds Python wheels from source, replacing fromager's builder role and optimized for Konflux/Lightwell as the primary build environment and the Fondue catalog model as its driver.
