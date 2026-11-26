@@ -1,0 +1,15 @@
+[package]
+name = "fromage-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "fromage"
+path = "src/main.rs"
+
+[features]
+e2e = []
+
+[dependencies]
+clap.workspace = true
+fromage-core = { path = "../fromage-core" }
