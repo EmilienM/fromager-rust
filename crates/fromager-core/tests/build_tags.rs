@@ -230,6 +230,78 @@ fn test_build_tag_ignores_local_version_suffix() {
 }
 
 #[test]
+fn test_build_tag_counts_variant_changelog_for_active_variant() {
+    // Arrange: the global settings seed one cpu entry and two cuda entries.
+    let settings = load_settings(&build_tags_fixtures().join("settings_changelog.yaml")).unwrap();
+    assert_eq!(settings.variant, "cpu");
+
+    // Act: only the active variant's entries count.
+    let cpu = build_tag(&settings, &PackageSettings::default(), &version(VERSION)).unwrap();
+
+    // Assert
+    assert_eq!(cpu, "1");
+
+    // Arrange: switching the active variant to cuda counts its two entries.
+    let settings = Settings {
+        variant: "cuda".to_owned(),
+        ..settings
+    };
+
+    // Act
+    let cuda = build_tag(&settings, &PackageSettings::default(), &version(VERSION)).unwrap();
+
+    // Assert: the cpu entry does not leak into the cuda tag.
+    assert_eq!(cuda, "2");
+}
+
+#[test]
+fn test_build_tag_ignores_variant_changelog_of_other_variants() {
+    // Arrange: the settings seed cpu and cuda entries only.
+    let settings = load_settings(&build_tags_fixtures().join("settings_changelog.yaml")).unwrap();
+    let settings = Settings {
+        variant: "rocm".to_owned(),
+        ..settings
+    };
+
+    // Act
+    let tag = build_tag(&settings, &PackageSettings::default(), &version(VERSION)).unwrap();
+
+    // Assert: a variant without entries counts nothing.
+    assert_eq!(tag, "0");
+}
+
+#[test]
+fn test_build_tag_adds_variant_and_package_changelog() {
+    // Arrange: one cpu-variant entry and one package entry for the version.
+    let settings = load_settings(&build_tags_fixtures().join("settings_changelog.yaml")).unwrap();
+    let package_settings =
+        load_package_settings(&build_tags_fixtures().join("packages"), NAME).unwrap();
+
+    // Act
+    let tag = build_tag(&settings, &package_settings, &version(VERSION)).unwrap();
+
+    // Assert: both sources count, yielding tag 2.
+    assert_eq!(tag, "2");
+}
+
+#[test]
+fn test_build_tag_variant_changelog_ignores_local_version_suffix() {
+    // Arrange
+    let settings = load_settings(&build_tags_fixtures().join("settings_changelog.yaml")).unwrap();
+
+    // Act: the local suffix is ignored, so the 1.0.0 variant entry is counted.
+    let tag = build_tag(
+        &settings,
+        &PackageSettings::default(),
+        &version("1.0.0+local.1"),
+    )
+    .unwrap();
+
+    // Assert
+    assert_eq!(tag, "1");
+}
+
+#[test]
 fn test_build_tag_suffix_segments() {
     // Arrange: one valid suffix segment loaded from a settings file.
     let settings = load_settings(&build_tags_fixtures().join("settings_suffix.yaml")).unwrap();

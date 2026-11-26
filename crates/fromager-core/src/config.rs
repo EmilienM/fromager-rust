@@ -41,6 +41,12 @@ pub struct Settings {
     pub cache_indexes: Vec<IndexConfig>,
     /// Wheel build settings.
     pub wheels: WheelSettings,
+    /// Changelog entries keyed by build variant, then by public version.
+    ///
+    /// The entries of the active `variant` count toward every package's build
+    /// tag, in addition to that package's own changelog. Keys ignore a local
+    /// version suffix, so `1.0.0` covers `1.0.0+local.1`.
+    pub changelog: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 }
 
 impl Default for Settings {
@@ -54,6 +60,7 @@ impl Default for Settings {
             }],
             cache_indexes: Vec::new(),
             wheels: WheelSettings::default(),
+            changelog: BTreeMap::new(),
         }
     }
 }
@@ -100,23 +107,26 @@ pub struct PackageSettings {
 /// Compute the build tag for `version`.
 ///
 /// The numeric part is the number of changelog entries recorded for the public
-/// version, so a package without entries gets `0`. A local version suffix is
-/// ignored: `1.0.0+local.1` counts the entries for `1.0.0`.
+/// version in the active variant's global changelog plus the package changelog,
+/// so a version without entries gets `0`. A local version suffix is ignored:
+/// `1.0.0+local.1` counts the entries for `1.0.0`.
 ///
 /// Each configured suffix segment must match `^[a-zA-Z0-9.]+$`; the validated
 /// segments are joined with `_` and appended to the number, yielding a tag such
 /// as `2_el9.6`. An invalid segment is an error naming that segment.
-///
-/// Fromager also counts the variant changelog held by the global settings; the
-/// M1 settings schema carries only the per-package changelog.
 pub fn build_tag(
     settings: &Settings,
     package_settings: &PackageSettings,
     version: &Version,
 ) -> Result<String> {
     let public = version.clone().without_local().to_string();
-    let changes = package_settings.changelog.get(&public).map_or(0, Vec::len);
-    let mut tag = changes.to_string();
+    let variant_changes = settings
+        .changelog
+        .get(&settings.variant)
+        .and_then(|versions| versions.get(&public))
+        .map_or(0, Vec::len);
+    let package_changes = package_settings.changelog.get(&public).map_or(0, Vec::len);
+    let mut tag = (variant_changes + package_changes).to_string();
 
     let segments = &settings.wheels.build_tag_suffix;
     if !segments.is_empty() {
