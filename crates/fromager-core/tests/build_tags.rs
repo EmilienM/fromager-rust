@@ -69,8 +69,28 @@ fn setup(project_name: &str) -> Fixture {
     write_plan(&plan, &work.join("plan.lock")).unwrap();
     write_source(&work, project_name);
     create_venv(&work);
+    write_build_meta(&work);
     write_stub_dep_wheel(&work.join("index"));
     Fixture { _root: root, work }
+}
+
+/// Record the build metadata `prepare` would have written, so the build stage
+/// can read its build-system requirements.
+fn write_build_meta(work: &Path) {
+    let directory = work.join("build-meta");
+    fs::create_dir_all(&directory).unwrap();
+    let metadata = serde_json::json!({
+        "name": NAME,
+        "version": VERSION,
+        "sdist_url": format!("https://files.test/{NAME}-{VERSION}.tar.gz"),
+        "sdist_sha256": "0".repeat(64),
+        "build_system": {"requires": [], "backend": "stub_backend"},
+    });
+    fs::write(
+        directory.join(format!("{NAME}-{VERSION}.json")),
+        serde_json::to_string_pretty(&metadata).unwrap(),
+    )
+    .unwrap();
 }
 
 /// Write an unpacked source tree whose test backend lives in `sources/backend`.
@@ -115,27 +135,34 @@ fn create_venv(work: &Path) {
     assert!(venv.join("bin/python").exists());
 }
 
-/// Add the wheel satisfying the stub backend's build requirement to the flat
-/// index, so the build requirement install stays hermetic.
+/// Add the wheels satisfying the stub backend's build and sdist requirements to
+/// the flat index, so the build requirement installs stay hermetic.
 fn write_stub_dep_wheel(index: &Path) {
+    write_wheel(index, "stub_dep", "stub-dep", "1.0.0");
+    write_wheel(index, "stub_sdep", "stub-sdep", "2.0.0");
+}
+
+/// Write a minimal wheel into `index` for the module `module`.
+fn write_wheel(index: &Path, module: &str, dist: &str, version: &str) {
     fs::create_dir_all(index).unwrap();
-    let file = fs::File::create(index.join("stub_dep-1.0.0-py3-none-any.whl")).unwrap();
+    let file =
+        fs::File::create(index.join(format!("{module}-{version}-py3-none-any.whl"))).unwrap();
     let mut writer = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default();
     let mut add = |name: &str, contents: &str| {
         writer.start_file(name, options).unwrap();
         writer.write_all(contents.as_bytes()).unwrap();
     };
-    add("stub_dep/__init__.py", "");
+    add(&format!("{module}/__init__.py"), "");
     add(
-        "stub_dep-1.0.0.dist-info/METADATA",
-        "Metadata-Version: 2.1\nName: stub-dep\nVersion: 1.0.0\n",
+        &format!("{module}-{version}.dist-info/METADATA"),
+        &format!("Metadata-Version: 2.1\nName: {dist}\nVersion: {version}\n"),
     );
     add(
-        "stub_dep-1.0.0.dist-info/WHEEL",
+        &format!("{module}-{version}.dist-info/WHEEL"),
         "Wheel-Version: 1.0\nGenerator: stub\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
     );
-    add("stub_dep-1.0.0.dist-info/RECORD", "");
+    add(&format!("{module}-{version}.dist-info/RECORD"), "");
     writer.finish().unwrap();
 }
 

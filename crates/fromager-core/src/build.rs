@@ -1,7 +1,7 @@
 //! Build stage: drive PEP 517 hooks through the shim for every planned
 //! package, in dependency order, and publish the wheels to the flat index.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,12 +11,15 @@ use anyhow::{Context, Result, bail, ensure};
 use pep440_rs::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{PackageSettings, Settings, build_tag, load_package_settings};
+use crate::config::{
+    PackageSettings, Settings, build_tag, load_package_settings, serialize_package_settings,
+};
 use crate::graph::BuildGraph;
 use crate::plan::{PlanPackage, read_plan, verify_uv};
+use crate::prepare::read_build_metadata;
 use crate::requirements::canonicalize;
 use crate::uv::{UV_CACHE_DIR, index_args, subprocess_env, uv_env};
-use crate::wheel::{parse_wheel_filename, repack_wheel, unpack_wheel};
+use crate::wheel::{add_dist_info_file, parse_wheel_filename, repack_wheel, unpack_wheel};
 
 /// Name of the plan file read by the stage.
 const PLAN_FILE: &str = "plan.lock";
@@ -42,6 +45,14 @@ const BUILD_ORDER_FILE: &str = "build-order.json";
 const SHIM_PATH_ENV: &str = "FROMAGER_SHIM_PATH";
 /// Source provider recorded for packages built from their PyPI sdist.
 const SOURCE_PROVIDER: &str = "pypi-sdist";
+/// Embedded settings metadata file inside `.dist-info`.
+const BUILD_SETTINGS_FILE: &str = "fromager-build-settings";
+/// Embedded build-system requirements file inside `.dist-info`.
+const BUILD_SYSTEM_REQUIREMENTS_FILE: &str = "fromager-build-system-requirements.txt";
+/// Embedded build-backend requirements file inside `.dist-info`.
+const BUILD_BACKEND_REQUIREMENTS_FILE: &str = "fromager-build-backend-requirements.txt";
+/// Embedded sdist requirements file inside `.dist-info`.
+const BUILD_SDIST_REQUIREMENTS_FILE: &str = "fromager-build-sdist-requirements.txt";
 
 /// A PEP 517 hook invoked through the shim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,7 +304,10 @@ async fn build_package(
 
     let env = package_env(work_dir, settings, &package_settings, offline);
 
-    let requires = match run_shim_with_env(
+    let build_metadata = read_build_metadata(work_dir, &id)
+        .with_context(|| format!("reading the build metadata of {canonical}"))?;
+
+    let backend_requires = match run_shim_with_env(
         &venv_python,
         &source_dir,
         ShimHook::GetRequiresWheel,
@@ -303,8 +317,23 @@ async fn build_package(
         ShimOutput::Requires(requires) => requires,
         ShimOutput::Artifact(_) => bail!("the get-requires hook returned an artifact"),
     };
-    if !requires.is_empty() {
-        install_requires(&venv_python, &requires, work_dir, settings, &env).await?;
+    if !backend_requires.is_empty() {
+        install_requires(&venv_python, &backend_requires, work_dir, settings, &env).await?;
+    }
+
+    // The sdist hook's requirements must be installed before build-sdist runs.
+    let sdist_requires = match run_shim_with_env(
+        &venv_python,
+        &source_dir,
+        ShimHook::GetRequiresSdist,
+        None,
+        &env,
+    )? {
+        ShimOutput::Requires(requires) => requires,
+        ShimOutput::Artifact(_) => bail!("the get-requires hook returned an artifact"),
+    };
+    if !sdist_requires.is_empty() {
+        install_requires(&venv_python, &sdist_requires, work_dir, settings, &env).await?;
     }
 
     let sdist_dir = work_dir.join(BUILT_SDISTS_DIR);
@@ -340,6 +369,15 @@ async fn build_package(
     }
     let (root, _) = unpack_wheel(&artifact, &unpack_dir)
         .with_context(|| format!("unpacking {}", artifact.display()))?;
+    embed_metadata(
+        &root,
+        &canonical,
+        settings_dir,
+        &build_metadata.build_system.requires,
+        &backend_requires,
+        &sdist_requires,
+    )
+    .context("embedding the build metadata")?;
     let tagged = repack_wheel(&root, &staging, &expected_tag)
         .with_context(|| format!("repacking {}", artifact.display()))?;
     fs::remove_dir_all(&unpack_dir)
@@ -349,6 +387,54 @@ async fn build_package(
     publish_wheel(&tagged, &canonical, &package.version, &index)?;
 
     append_build_order(build_order_path, build_order_entry(package, graph, false))
+}
+
+/// Write the fromager-compatible metadata files into the unpacked wheel's
+/// `.dist-info` directory.
+///
+/// `root` is the unpacked wheel root, named `{dist_name}-{version}` exactly as
+/// the wheel's `.dist-info` directory, so appending `.dist-info` finds it.
+fn embed_metadata(
+    root: &Path,
+    canonical: &str,
+    settings_dir: Option<&Path>,
+    system_requires: &[String],
+    backend_requires: &[String],
+    sdist_requires: &[String],
+) -> Result<()> {
+    let root_name = root
+        .file_name()
+        .and_then(OsStr::to_str)
+        .with_context(|| format!("unpacked wheel root {} has no file name", root.display()))?;
+    let dist_info = format!("{root_name}.dist-info");
+    let dist_info = Path::new(&dist_info);
+
+    let settings = serialize_package_settings(settings_dir, canonical)
+        .with_context(|| format!("serializing the settings of {canonical}"))?;
+    add_dist_info_file(root, dist_info, BUILD_SETTINGS_FILE, settings.as_bytes())?;
+    for (name, requires) in [
+        (BUILD_SYSTEM_REQUIREMENTS_FILE, system_requires),
+        (BUILD_BACKEND_REQUIREMENTS_FILE, backend_requires),
+        (BUILD_SDIST_REQUIREMENTS_FILE, sdist_requires),
+    ] {
+        let contents = render_requirements(requires);
+        add_dist_info_file(root, dist_info, name, contents.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Render requirement sets as sorted, deduplicated, one-per-line content.
+fn render_requirements(requirements: &[String]) -> String {
+    let mut rendered = String::new();
+    for requirement in requirements
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>()
+    {
+        rendered.push_str(requirement);
+        rendered.push('\n');
+    }
+    rendered
 }
 
 /// Build the `build-order.json` entry of `package`, marking whether its wheel

@@ -166,3 +166,83 @@ where
     serde_yaml_ng::from_str(&contents)
         .with_context(|| format!("parsing settings file {}", path.display()))
 }
+
+/// Payload of the `fromager-build-settings` metadata file when nothing is set.
+const EMPTY_SETTINGS: &str = "{}";
+
+/// Serialize the explicitly-set fields of `<dir>/<canonical_name>.yaml` as a
+/// TOML document for the `fromager-build-settings` wheel metadata file.
+///
+/// This mirrors fromager's
+/// `PackageSettings.serialize(mode="json", exclude_unset=True,
+/// exclude={"name", "has_config"})`: only fields present in the settings file
+/// appear, with JSON-typed values, so a field explicitly set to its default is
+/// still emitted. A package without a settings file serializes to `{}`.
+///
+/// The raw YAML is read as JSON so the keys the file carries survive; the
+/// typed [`PackageSettings`] load in [`load_package_settings`] is the path that
+/// validates the file's shape.
+pub fn serialize_package_settings(
+    settings_dir: Option<&Path>,
+    canonical_name: &str,
+) -> Result<String> {
+    let Some(dir) = settings_dir else {
+        return Ok(EMPTY_SETTINGS.to_owned());
+    };
+    let path = dir.join(format!("{canonical_name}.yaml"));
+    if !path.exists() {
+        return Ok(EMPTY_SETTINGS.to_owned());
+    }
+    let contents = fs::read_to_string(&path)
+        .with_context(|| format!("reading settings file {}", path.display()))?;
+    if contents.trim().is_empty() {
+        return Ok(EMPTY_SETTINGS.to_owned());
+    }
+    let value: serde_json::Value = serde_yaml_ng::from_str(&contents)
+        .with_context(|| format!("parsing settings file {}", path.display()))?;
+    settings_json_to_toml(&value)
+}
+
+/// Convert the JSON-typed settings object to TOML, dropping the excluded
+/// `name` field.
+///
+/// The settings schema holds only scalars, arrays, and tables, which TOML
+/// represents directly. A JSON `null` has no TOML equivalent and is an error.
+fn settings_json_to_toml(value: &serde_json::Value) -> Result<String> {
+    let serde_json::Value::Object(fields) = value else {
+        bail!("package settings must be a mapping");
+    };
+    let mut fields = fields.clone();
+    fields.remove("name");
+    if fields.is_empty() {
+        return Ok(EMPTY_SETTINGS.to_owned());
+    }
+    toml::to_string(&serde_json::Value::Object(fields))
+        .context("serializing package settings as TOML")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_serialize_package_settings_keeps_dotted_keys_and_explicit_defaults() {
+        // Arrange: a file setting the default source provider and a changelog
+        // key containing dots, which TOML must quote.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("demo.yaml"),
+            "source:\n  provider: pypi-sdist\nchangelog:\n  \"1.0.0\":\n    - fixed\n",
+        )
+        .unwrap();
+
+        // Act
+        let contents = serialize_package_settings(Some(dir.path()), "demo").unwrap();
+
+        // Assert: the explicit default survives and the dotted key round-trips.
+        let value: toml::Value = toml::from_str(&contents).unwrap();
+        assert_eq!(value["source"]["provider"].as_str(), Some("pypi-sdist"));
+        assert_eq!(value["changelog"]["1.0.0"][0].as_str(), Some("fixed"));
+        assert!(value.get("name").is_none());
+    }
+}

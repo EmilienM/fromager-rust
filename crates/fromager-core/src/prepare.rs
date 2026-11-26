@@ -218,11 +218,11 @@ async fn prepare_package(
     }
 
     let metadata = BuildMetadata {
-        name: &package.name,
+        name: package.name.clone(),
         version: package.version.to_string(),
-        sdist_url: &package.sdist_url,
-        sdist_sha256: &package.sdist_sha256,
-        build_system: &build_system,
+        sdist_url: package.sdist_url.clone(),
+        sdist_sha256: package.sdist_sha256.clone(),
+        build_system,
     };
     let path = work_dir.join(BUILD_META_DIR).join(format!("{id}.json"));
     let contents = serde_json::to_string_pretty(&metadata).context("serializing build metadata")?;
@@ -230,13 +230,30 @@ async fn prepare_package(
 }
 
 /// Build metadata persisted for later stages.
-#[derive(Debug, Serialize)]
-struct BuildMetadata<'a> {
-    name: &'a str,
-    version: String,
-    sdist_url: &'a str,
-    sdist_sha256: &'a str,
-    build_system: &'a BuildSystem,
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BuildMetadata {
+    /// Package name as it appears in the plan.
+    pub name: String,
+    /// Resolved version.
+    pub version: String,
+    /// URL of the downloaded source distribution.
+    pub sdist_url: String,
+    /// Hex-encoded SHA-256 digest of the source distribution.
+    pub sdist_sha256: String,
+    /// Build system declared by the source tree.
+    pub build_system: BuildSystem,
+}
+
+/// Read the build metadata recorded by [`prepare`] for package `id`
+/// (`{name}-{version}`).
+///
+/// The build stage uses it for the build-system requirement set it embeds in
+/// the wheel.
+pub fn read_build_metadata(work_dir: &Path, id: &str) -> Result<BuildMetadata> {
+    let path = work_dir.join(BUILD_META_DIR).join(format!("{id}.json"));
+    let contents =
+        fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_str(&contents).with_context(|| format!("parsing {}", path.display()))
 }
 
 /// Determine the archive extension from an sdist URL.

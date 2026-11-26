@@ -1,5 +1,6 @@
 """Minimal PEP 517 backend used by the PEP 517 shim and build tests."""
 
+import importlib
 import os
 import re
 import tomllib
@@ -8,6 +9,10 @@ import zipfile
 FAIL_ENV = "STUB_BACKEND_FAIL"
 RETURN_ENV = "STUB_BACKEND_RETURN"
 REQUIRED_ENV_FILE = "require_env.txt"
+
+# Distinct requirement sets so tests can tell which hook supplied which set.
+WHEEL_REQUIREMENTS = ["stub-dep>=1"]
+SDIST_REQUIREMENTS = ["stub-sdep>=2"]
 
 
 def _maybe_fail():
@@ -19,6 +24,13 @@ def _maybe_fail():
             key, _, value = fh.read().strip().partition("=")
         if os.environ.get(key) != value:
             raise RuntimeError(f"build environment is missing {key}={value}")
+
+
+def _import_requirements(requirements):
+    """Import each requirement's module, proving it was installed first."""
+    for requirement in requirements:
+        module = re.split(r"[<>=!~\[;\s]", requirement, maxsplit=1)[0]
+        importlib.import_module(module.replace("-", "_"))
 
 
 def _project_metadata():
@@ -37,11 +49,11 @@ def _dist_name(name):
 
 
 def get_requires_for_build_wheel(config_settings=None):
-    return ["stub-dep>=1"]
+    return list(WHEEL_REQUIREMENTS)
 
 
 def get_requires_for_build_sdist(config_settings=None):
-    return ["stub-dep>=1"]
+    return list(SDIST_REQUIREMENTS)
 
 
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
@@ -71,6 +83,9 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
 
 def build_sdist(sdist_directory, config_settings=None):
     _maybe_fail()
+    # The build stage must install the sdist hook's requirements before this
+    # hook runs, so importing them here fails the build if that order is wrong.
+    _import_requirements(SDIST_REQUIREMENTS)
     name, version = _project_metadata()
     filename = f"{_dist_name(name)}-{version}.tar.gz"
     with open(os.path.join(sdist_directory, filename), "w", encoding="utf-8") as fh:
