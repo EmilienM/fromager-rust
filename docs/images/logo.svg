@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 200" width="640" height="200" role="img" aria-labelledby="title">
+  <title id="title">fromage-rust</title>
+  <style>
+    .word { fill: #1f2328; }
+    .tag { fill: #59636e; }
+    .rust { fill: #B7410E; }
+    @media (prefers-color-scheme: dark) {
+      .word { fill: #f0f6fc; }
+      .tag { fill: #9198a1; }
+      .rust { fill: #E0642E; }
+    }
+  </style>
+  <g>
+    <g fill="#B7410E">
+      <rect x="168.00" y="95.00" width="11" height="10" rx="2" transform="rotate(45 100 100)"/>
+      <rect x="168.00" y="95.00" width="11" height="10" rx="2" transform="rotate(63 100 100)"/>
+      <rect x="168.00" y="95.00" width="11" height="10" rx="2" transform="rotate(81 100 100)"/>
+      <rect x="168.00" y="95.00" width="11" height="10" rx="2" transform="rotate(99 100 100)"/>
+      <rect x="168.00" y="95.00" width="11" height="10" rx="2" transform="rotate(117 100 100)"/>
+      <rect x="168.00" y="95.00" width="11" height="10" rx="2" transform="rotate(135 100 100)"/>
+      <rect x="168.00" y="95.00" width="11" height="10" rx="2" transform="rotate(153 100 100)"/>
+      <rect x="168.00" y="95.00" width="11" height="10" rx="2" transform="rotate(171 100 100)"/>
+      <rect x="168.00" y="95.00" width="11" height="10" rx="2" transform="rotate(189 100 100)"/>
+      <rect x="168.00" y="95.00" width="11" height="10" rx="2" transform="rotate(207 100 100)"/>
+      <rect x="168.00" y="95.00" width="11" height="10" rx="2" transform="rotate(225 100 100)"/>
+      <rect x="168.00" y="95.00" width="11" height="10" rx="2" transform="rotate(243 100 100)"/>
+      <rect x="168.00" y="95.00" width="11" height="10" rx="2" transform="rotate(261 100 100)"/>
+      <rect x="168.00" y="95.00" width="11" height="10" rx="2" transform="rotate(279 100 100)"/>
+      <rect x="168.00" y="95.00" width="11" height="10" rx="2" transform="rotate(297 100 100)"/>
+      <rect x="168.00" y="95.00" width="11" height="10" rx="2" transform="rotate(315 100 100)"/>
+      <rect x="184.00" y="95.00" width="11" height="10" rx="2" transform="rotate(-12 116 100)"/>
+      <rect x="184.00" y="95.00" width="11" height="10" rx="2" transform="rotate(6 116 100)"/>
+    </g>
+    <path d="M100,100 L160.62,135.00 A70,70 0 1 1 160.62,65.00 Z" fill="#F6C445"/>
+    <path d="M156.29,132.50 A65,65 0 1 1 156.29,67.50" fill="none" stroke="#B7410E" stroke-width="10"/>
+    <path d="M116,100 L178.92,69.31 A70,70 0 0 1 178.92,130.69 Z" fill="#F6C445"/>
+    <path d="M174.42,71.51 A65,65 0 0 1 174.42,128.49" fill="none" stroke="#B7410E" stroke-width="10"/>
+    <g fill="#E3A520">
+      <circle cx="70" cy="75" r="9"/>
+      <circle cx="118" cy="140" r="7"/>
+      <circle cx="62" cy="128" r="6"/>
+      <circle cx="96" cy="108" r="5"/>
+      <circle cx="128" cy="62" r="6"/>
+      <circle cx="84" cy="48" r="4"/>
+      <circle cx="44" cy="100" r="4"/>
+      <circle cx="100" cy="150" r="4"/>
+      <circle cx="146" cy="98" r="6"/>
+      <circle cx="160" cy="112" r="3.5"/>
+    </g>
+  </g>
+  <text x="222" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="56" font-weight="700" letter-spacing="-1"><tspan class="word">fromage-</tspan><tspan class="rust">rust</tspan></text>
+  <text class="tag" x="224" y="146" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20">Python wheels, built from source</text>
+</svg>
