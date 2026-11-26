@@ -11,3 +11,4 @@ pub mod prepare;
 pub mod requirements;
 pub mod unpack;
 pub(crate) mod uv;
+pub mod wheel;

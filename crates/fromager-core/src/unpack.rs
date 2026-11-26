@@ -190,7 +190,7 @@ fn unpack_zip(archive: &Path, dest: &Path) -> Result<()> {
 }
 
 /// Resolve `entry` against `dest`, rejecting absolute paths and `..`.
-fn safe_target(dest: &Path, entry: &Path) -> Result<PathBuf> {
+pub(crate) fn safe_target(dest: &Path, entry: &Path) -> Result<PathBuf> {
     let mut target = dest.to_path_buf();
     for component in entry.components() {
         match component {
@@ -211,7 +211,7 @@ fn safe_target(dest: &Path, entry: &Path) -> Result<PathBuf> {
 }
 
 /// Create the parent directories of `target` and return the canonical parent.
-fn create_parent_within(dest: &Path, entry: &Path, target: &Path) -> Result<PathBuf> {
+pub(crate) fn create_parent_within(dest: &Path, entry: &Path, target: &Path) -> Result<PathBuf> {
     let parent = target.parent().with_context(|| {
         format!(
             "archive entry `{}` has no parent directory",
@@ -227,7 +227,11 @@ fn create_parent_within(dest: &Path, entry: &Path, target: &Path) -> Result<Path
 /// inside `dest`, so neither symlinks in the archive nor symlinks already
 /// extracted can redirect a later write outside the destination. Returns the
 /// canonical directory.
-fn create_directories_within(dest: &Path, entry: &Path, directory: &Path) -> Result<PathBuf> {
+pub(crate) fn create_directories_within(
+    dest: &Path,
+    entry: &Path,
+    directory: &Path,
+) -> Result<PathBuf> {
     let relative = directory.strip_prefix(dest).with_context(|| {
         format!(
             "archive entry `{}` escapes the destination directory",
@@ -281,7 +285,12 @@ fn create_directories_within(dest: &Path, entry: &Path, directory: &Path) -> Res
 ///
 /// `parent` must be the canonical parent directory of the link. Depth is
 /// counted from that real location, not from the alias path in the archive.
-fn symlink_stays_within(dest: &Path, parent: &Path, entry: &Path, link: &Path) -> Result<()> {
+pub(crate) fn symlink_stays_within(
+    dest: &Path,
+    parent: &Path,
+    entry: &Path,
+    link: &Path,
+) -> Result<()> {
     ensure!(
         !link.is_absolute(),
         "archive entry `{}` has an absolute symlink target `{}`",
@@ -355,7 +364,7 @@ fn single_root(dest: &Path) -> Result<PathBuf> {
 }
 
 /// Remove `target` when it already exists, without following symlinks.
-fn remove_existing(target: &Path) -> Result<()> {
+pub(crate) fn remove_existing(target: &Path) -> Result<()> {
     if fs::symlink_metadata(target).is_ok() {
         fs::remove_file(target).with_context(|| format!("removing {}", target.display()))?;
     }
@@ -363,7 +372,7 @@ fn remove_existing(target: &Path) -> Result<()> {
 }
 
 /// Remove `target` when it is a symlink, so a file write never follows it.
-fn remove_symlink_if_present(target: &Path) -> Result<()> {
+pub(crate) fn remove_symlink_if_present(target: &Path) -> Result<()> {
     let metadata = match fs::symlink_metadata(target) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -378,7 +387,7 @@ fn remove_symlink_if_present(target: &Path) -> Result<()> {
 }
 
 /// Apply unix permission bits to `path`.
-fn set_mode(path: &Path, mode: u32) -> Result<()> {
+pub(crate) fn set_mode(path: &Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
         .with_context(|| format!("setting permissions on {}", path.display()))
