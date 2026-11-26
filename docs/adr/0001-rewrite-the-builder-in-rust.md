@@ -11,7 +11,7 @@ A rewrite also fits the target environment: a static binary in a Konflux/Lightwe
 
 ## Decision
 
-Rewrite the builder in Rust as `fromage-rust`. This is a rewrite, not a port: fromager's architecture is not carried over where it does not fit, and its codebase is a reference for behavior and output shapes only. The new design uses declarative config, solver-planned builds (ADR 0002), and supply-chain security in the core.
+Rewrite the builder in Rust as `fromager-rust`. This is a rewrite, not a port: fromager's architecture is not carried over where it does not fit, and its codebase is a reference for behavior and output shapes only. The new design uses declarative config, solver-planned builds (ADR 0002), and supply-chain security in the core.
 
 ## Alternatives rejected
 

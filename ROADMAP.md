@@ -1,6 +1,6 @@
 # Roadmap
 
-Milestones from [the design](docs/superpowers/specs/2026-11-25-fromage-rust-design.md). Each milestone is usable on its own; later work builds on what ships earlier.
+Milestones from [the design](docs/superpowers/specs/2026-11-25-fromager-rust-design.md). Each milestone is usable on its own; later work builds on what ships earlier.
 
 ## M0: Foundation
 

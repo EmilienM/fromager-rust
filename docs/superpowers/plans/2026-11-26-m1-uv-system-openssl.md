@@ -8,7 +8,7 @@
 
 **Tech Stack:** existing workspace + the `zip` crate (already a dependency); external `patch` and `cargo` CLIs as subprocesses; no new dependencies.
 
-**Spec:** `docs/superpowers/specs/2026-11-25-fromage-rust-design.md`
+**Spec:** `docs/superpowers/specs/2026-11-25-fromager-rust-design.md`
 
 ## Decision (supersedes the original TLS approach; Emilien, 2026-11-26)
 

@@ -27,4 +27,4 @@ Adopt a clean-slate contract: new CLI and new YAML schema, with a small adapter 
 ## Consequences
 
 - Migration needs a converter for settings and patches plus a deliberate port of plugin logic to config; the corpus is the compatibility checklist.
-- The parallel-run and cutover bar stays an open question in the design: whether the whole corpus must build under fromage-rust before Python fromager retires, and how long both run side by side.
+- The parallel-run and cutover bar stays an open question in the design: whether the whole corpus must build under fromager-rust before Python fromager retires, and how long both run side by side.

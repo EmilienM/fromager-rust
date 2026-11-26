@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust (edition 2024, tokio, clap, serde, reqwest with rustls, pep508_rs/pep440_rs, sha2, tar/zip/flate2), uv as subprocess (venvs, installs, solver), one stdlib-only Python shim.
 
-**Spec:** `docs/superpowers/specs/2026-11-25-fromage-rust-design.md`
+**Spec:** `docs/superpowers/specs/2026-11-25-fromager-rust-design.md`
 
 ## Global Constraints
 

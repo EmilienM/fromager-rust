@@ -1,6 +1,6 @@
-# Agent guide: fromage-rust
+# Agent guide: fromager-rust
 
-Rust rewrite of fromager's builder role. Read the [design](docs/superpowers/specs/2026-11-25-fromage-rust-design.md) for the why and the [ADRs](docs/adr/) for decisions already made.
+Rust rewrite of fromager's builder role. Read the [design](docs/superpowers/specs/2026-11-25-fromager-rust-design.md) for the why and the [ADRs](docs/adr/) for decisions already made.
 
 ## Commands
 
