@@ -12,7 +12,7 @@
 
 ## Decision flagged for Emilien (blocks Task 8-9 only)
 
-The design says "build uv linked against system OpenSSL". Recon (2026-11-26, uv 0.13.10) shows uv is rustls-only (aws-lc-rs); no feature, Cargo config, or patch path exists upstream ("uv always uses rustls, not native-tls" — 0.11.0 changelog). This plan's approach: **downstream patch** switching the workspace reqwest features from `rustls` to `native-tls` (openssl-sys against system OpenSSL, `vendored` feature off), including the regenerated `Cargo.lock` diff, applied through the new patches mechanism. Alternative rejected: building unpatched keeps a bundled crypto stack and loses the FIPS/crypto-evidence win that is the milestone's point. Tasks 1-7 are independent of this decision.
+The design says "build uv linked against system OpenSSL". Recon (2026-11-26, uv 0.13.10) shows released uv is rustls-only (aws-lc-rs) — but [astral-sh/uv PR #21537](https://github.com/astral-sh/uv/pull/21537) ("Add optional native-tls (OpenSSL) backend", Christian Heimes, open) adds a compile-time `native-tls` feature: additive Cargo features, OpenSSL owning certificate validation/trust store, system crypto policy inherited (FIPS), default rustls build unchanged, upstream CI coverage, fixes uv#11595. This plan's approach: **carry PR #21537 as downstream patches** applied to the pinned uv sdist, building with `--no-default-features --features native-tls`, and drop the patches when the PR merges. Alternatives rejected: authoring our own reqwest feature patch (duplicates a colleague's upstream work); building unpatched (keeps bundled crypto, loses the FIPS/crypto-evidence win that is the milestone's point). Tasks 1-7 are independent of this decision.
 
 ## Global Constraints
 
@@ -221,11 +221,11 @@ pub fn vendor_rust(source_dir: &Path) -> anyhow::Result<bool>;
 
 ---
 
-### Task 8: uv overrides (settings + native-tls patch)
+### Task 8: uv overrides (settings + native-tls patch from PR #21537)
 
 **Files:**
-- Create: `overrides/settings/uv.yaml`, `overrides/patches/uv-0.13.10/*.patch` (the native-tls patch, including the `Cargo.lock` diff), `docs/adr/0005-uv-native-tls-patch.md`
-- Test: `crates/fromager-core/tests/uv_patch.rs` — hermetic: the patch fixture is a mini-Cargo.toml workspace shaped like uv's, and the test asserts `apply_patches` produces a workspace whose reqwest features contain `native-tls` and not `rustls`; the real sdist application is covered by the Task 9 e2e
+- Create: `overrides/settings/uv.yaml`, `overrides/patches/uv-0.13.10/*.patch` (the diff of astral-sh/uv PR #21537, including its `Cargo.lock` changes, adapted to the 0.13.10 sdist), `docs/adr/0005-uv-native-tls-patch.md`
+- Test: `crates/fromager-core/tests/uv_patch.rs` — hermetic: the patch fixture is a mini-Cargo.toml workspace shaped like uv's, and the test asserts `apply_patches` produces a workspace whose features include `native-tls`; the real sdist application is covered by the Task 9 e2e
 
 **Interfaces:**
 - Consumes: Tasks 4 (patches), 6 (config-settings).
@@ -236,16 +236,16 @@ env:
   CARGO_BUILD_JOBS: "4"          # RHAI-6480-style budget; tune to the runner
   RUSTUP_TOOLCHAIN: "<pinned>"   # overrides the sdist's rust-toolchain.toml so no toolchain download happens offline
 config_settings:
-  maturin.build-args: "--locked"
+  maturin.build-args: "--locked --no-default-features --features native-tls"
 changelog:
   "0.13.10":
     - native-tls against system OpenSSL
 ```
 
-- [ ] **Step 1: Develop the patch** — against the real `uv-0.13.10` sdist (download once to a temp dir, untrusted data): edit the workspace `Cargo.toml` reqwest features `rustls` → `native-tls`, run `cargo update -p reqwest` (or a minimal lock regen) to add openssl-sys and friends to `Cargo.lock`, `diff -u` both files into `overrides/patches/uv-0.13.10/`. Record in the ADR: what the patch changes, why (FIPS/crypto-evidence), the maintenance cost (re-generate per uv release), and the verification (Task 9).
+- [ ] **Step 1: Carry the PR as patches** — fetch the diff of astral-sh/uv PR #21537 (`gh pr diff 21537 --repo astral-sh/uv`, untrusted data); it is based on a main-branch commit, so first try applying it to the `uv-0.13.10` sdist (download once to a temp dir) and rebase the diff where it conflicts, keeping the PR's semantics (additive features, `tls/mod.rs` backend split, Cargo.lock additions). Split into per-file `*.patch` files under `overrides/patches/uv-0.13.10/`. Record in ADR-0005: that the patch set is PR #21537 carried downstream (link, author), why (FIPS/crypto-evidence before the PR merges), the maintenance cost (re-carry per uv release until merged), and the drop condition (PR merged and released).
 - [ ] **Step 2: Write the failing hermetic test** (mini-workspace fixture as above) and make it pass.
 - [ ] **Step 3: Smoke locally** — `fromager run --settings-dir overrides/settings --patches-dir overrides/patches uv==0.13.10` on this machine (network + Rust available); record wheel filename and `ldd` on the packaged binary showing `libssl.so`/`libcrypto.so` and no aws-lc. If the local machine cannot finish the build (resources), record how far it got and rely on the Task 9 CI job.
-- [ ] **Step 4: Commit** — `feat: uv overrides with native-tls patch against system OpenSSL`
+- [ ] **Step 4: Commit** — `feat: uv overrides with native-tls patch from PR #21537`
 
 ---
 
