@@ -1,0 +1,11 @@
+# Build settings for the maturin Rust e2e.
+#
+# One changelog entry gives the wheel build tag 1, which the e2e asserts in
+# the artifact file name. The cargo job budget keeps the vendored-crate build
+# bounded on small runners; the shim subprocess inherits it, and maturin
+# passes it on to cargo.
+changelog:
+  "1.16.0":
+    - Prove vendored crates serve an offline Rust build.
+env:
+  CARGO_BUILD_JOBS: "4"

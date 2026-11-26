@@ -41,6 +41,7 @@ jobs:
     outputs:
       code: ${{ steps.diff.outputs.code }}
       containerfiles: ${{ steps.diff.outputs.containerfiles }}
+      rust: ${{ steps.diff.outputs.rust }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -57,6 +58,11 @@ jobs:
             echo "containerfiles=true" >> "$GITHUB_OUTPUT"
           else
             echo "containerfiles=false" >> "$GITHUB_OUTPUT"
+          fi
+          if git diff --name-only "origin/${{ github.base_ref }}" HEAD | grep -Eq '^(crates/fromager-core/src/(build|prepare|vendor|wheel)\.rs|shim/)'; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
           fi
 
   e2e:
@@ -75,6 +81,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v10.4.0
       - run: cargo test -p fromager-cli --features e2e
+
+  rust-e2e:
+    name: rust-e2e
+    needs: [changes]
+    if: |
+      !cancelled() && (
+        github.event_name == 'workflow_dispatch' ||
+        contains(github.event.pull_request.labels.*.name, 'rust-e2e') ||
+        needs.changes.outputs.rust == 'true'
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v10.4.0
+      - run: cargo test -p fromager-cli --features e2e test_e2e_maturin -- --test-threads=1
 
   builder-image:
     name: builder-image

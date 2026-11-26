@@ -1,10 +1,11 @@
 //! End-to-end tests against PyPI and real builds.
 //!
 //! These tests are compiled only with the `e2e` feature and use the network:
-//! they resolve `flit_core` from PyPI, download its source distribution, and
-//! build it. They invoke the CLI binary like a user would. The binary is
-//! located next to the test harness because Cargo sets `CARGO_BIN_EXE_*` only
-//! for integration tests, not for unit tests.
+//! they resolve `flit_core` and `maturin` from PyPI, download their source
+//! distributions, and build them. The maturin tests vendor its crates and
+//! prove an offline Rust build. They invoke the CLI binary like a user would.
+//! The binary is located next to the test harness because Cargo sets
+//! `CARGO_BIN_EXE_*` only for integration tests, not for unit tests.
 
 #[cfg(test)]
 mod tests {
@@ -19,18 +20,32 @@ mod tests {
     const PIN: &str = "flit_core==4.2.0";
     /// Wheel expected in the artifact directory, tagged with build tag 0.
     const WHEEL: &str = "flit_core-4.2.0-0-py3-none-any.whl";
+    /// maturin version pinned for the Rust build proof.
+    const MATURIN_PIN: &str = "maturin==1.16.0";
+    /// Build tag produced by the `overrides/settings/maturin.yaml` changelog,
+    /// which holds one entry.
+    const MATURIN_TAG: &str = "1";
+    /// CPython 3.12 interpreter and ABI tags of the compiled wheel.
+    const MATURIN_TAGS: &str = "cp312-cp312";
+    /// The four fromager metadata files embedded in every built wheel.
+    const FROMAGER_METADATA: [&str; 4] = [
+        "fromager-build-settings",
+        "fromager-build-system-requirements.txt",
+        "fromager-build-backend-requirements.txt",
+        "fromager-build-sdist-requirements.txt",
+    ];
 
-    /// Locate the `fromage` binary built alongside the test harness.
-    fn fromage_binary() -> PathBuf {
+    /// Locate the `fromager` binary built alongside the test harness.
+    fn fromager_binary() -> PathBuf {
         let test_binary = std::env::current_exe().expect("locating the test executable");
         let profile_dir = test_binary
             .parent()
             .and_then(Path::parent)
             .expect("the test executable lives under target/<profile>/deps");
-        let binary = profile_dir.join("fromage");
+        let binary = profile_dir.join("fromager");
         assert!(
             binary.is_file(),
-            "the fromage binary is missing at {}",
+            "the fromager binary is missing at {}",
             binary.display()
         );
         binary
@@ -38,15 +53,15 @@ mod tests {
 
     /// Run the CLI in `root`, writing the combined output to `log_name`.
     fn run_cli(root: &Path, args: &[&str], log_name: &str) -> Output {
-        let output = Command::new(fromage_binary())
+        let output = Command::new(fromager_binary())
             .args(args)
             .current_dir(root)
             .env_remove("VIRTUAL_ENV")
             .env_remove("UV_OFFLINE")
             .output()
-            .expect("running the fromage binary");
+            .expect("running the fromager binary");
         let log = format!(
-            "$ fromage {}\n\n--- stdout ---\n{}--- stderr ---\n{}",
+            "$ fromager {}\n\n--- stdout ---\n{}--- stderr ---\n{}",
             args.join(" "),
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -59,11 +74,19 @@ mod tests {
     fn assert_success(output: &Output, root: &Path, log_name: &str) {
         assert!(
             output.status.success(),
-            "fromage exited with {:?}; log at {}\n{}",
+            "fromager exited with {:?}; log at {}\n{}",
             output.status.code(),
             root.join(log_name).display(),
             fs::read_to_string(root.join(log_name)).unwrap_or_default()
         );
+    }
+
+    /// The per-package settings directory shipped with the repository.
+    ///
+    /// The test binary is compiled from `crates/fromager-cli`, so the manifest
+    /// directory points two levels below the repository root.
+    fn settings_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../overrides/settings")
     }
 
     fn sha256(path: &Path) -> String {
@@ -89,6 +112,83 @@ mod tests {
         assert!(
             artifact_dir.join("build-order.json").is_file(),
             "the collected build order must be present"
+        );
+    }
+
+    /// Find the compiled, platform-tagged maturin wheel in `artifact_dir`.
+    fn maturin_wheel(artifact_dir: &Path) -> PathBuf {
+        let prefix = format!("maturin-1.16.0-{MATURIN_TAG}-{MATURIN_TAGS}-");
+        let wheels: Vec<PathBuf> = fs::read_dir(artifact_dir)
+            .expect("reading the artifact directory")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".whl"))
+            })
+            .collect();
+        assert_eq!(
+            wheels.len(),
+            1,
+            "expected exactly one {prefix}*.whl in {}",
+            artifact_dir.display()
+        );
+        let wheel = wheels.into_iter().next().unwrap();
+        let name = wheel.file_name().unwrap().to_str().unwrap();
+        let platform = name
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".whl"));
+        assert!(
+            platform.is_some_and(|platform| !platform.is_empty()),
+            "the maturin wheel must be platform-tagged, got {name}"
+        );
+        wheel
+    }
+
+    /// Assert that `artifact_dir` holds the compiled maturin wheel with the
+    /// four fromager metadata files in its `.dist-info` directory.
+    fn assert_maturin_artifact(artifact_dir: &Path) {
+        let wheel = maturin_wheel(artifact_dir);
+        let archive = zip::ZipArchive::new(fs::File::open(&wheel).unwrap())
+            .expect("the artifact wheel must be a valid zip");
+        for metadata in FROMAGER_METADATA {
+            let expected = format!("maturin-1.16.0.dist-info/{metadata}");
+            assert!(
+                archive
+                    .file_names()
+                    .any(|name| name.is_ok_and(|name| name.as_ref() == expected.as_str())),
+                "the artifact wheel must contain {expected}"
+            );
+        }
+    }
+
+    /// Assert that prepare vendored maturin's crates and pointed cargo at them.
+    fn assert_vendored_maturin(work: &Path) {
+        let source = work.join("sources").join("maturin-1.16.0");
+        let vendor = source.join("vendor");
+        assert!(
+            vendor.is_dir(),
+            "prepare must vendor the crates into {}",
+            vendor.display()
+        );
+        let crates = fs::read_dir(&vendor)
+            .expect("reading the vendor directory")
+            .filter(|entry| entry.as_ref().is_ok_and(|entry| entry.path().is_dir()))
+            .count();
+        assert!(
+            crates > 0,
+            "the vendor directory must hold at least one crate"
+        );
+        let config = source.join(".cargo").join("config.toml");
+        let contents = fs::read_to_string(&config)
+            .unwrap_or_else(|_| panic!("prepare must write {}", config.display()));
+        assert!(
+            contents.contains("replace-with = \"vendored-sources\""),
+            "the cargo config must replace crates-io with vendored sources, got:\n{contents}"
+        );
+        assert!(
+            contents.contains("directory = \"vendor\""),
+            "the cargo config must point at the vendor directory, got:\n{contents}"
         );
     }
 
@@ -183,5 +283,86 @@ mod tests {
 
         // Assert: the offline build produced the same artifact shape.
         assert_flit_core_artifact(&artifact);
+    }
+
+    #[test]
+    fn test_e2e_maturin() {
+        // Arrange
+        let root = TempDir::new().unwrap();
+        let work = root.path().join("work");
+        let artifact = root.path().join("artifact");
+        let work_arg = work.display().to_string();
+        let artifact_arg = artifact.display().to_string();
+        let settings_arg = settings_dir().display().to_string();
+
+        // Act: run the whole pipeline with the shipped maturin settings, which
+        // add one changelog entry (build tag 1) and a cargo job budget.
+        let output = run_cli(
+            root.path(),
+            &[
+                "run",
+                "--work-dir",
+                &work_arg,
+                "--artifact-dir",
+                &artifact_arg,
+                "--settings-dir",
+                &settings_arg,
+                MATURIN_PIN,
+            ],
+            "run.log",
+        );
+
+        // Assert: a compiled, tagged wheel with the embedded metadata, built
+        // from cargo-vendored crates.
+        assert_success(&output, root.path(), "run.log");
+        assert_maturin_artifact(&artifact);
+        assert_vendored_maturin(&work);
+    }
+
+    #[test]
+    fn test_e2e_maturin_offline_build() {
+        // Arrange
+        let root = TempDir::new().unwrap();
+        let work = root.path().join("work");
+        let artifact = root.path().join("artifact");
+        let work_arg = work.display().to_string();
+        let artifact_arg = artifact.display().to_string();
+        let settings_arg = settings_dir().display().to_string();
+
+        // Act: plan and prepare online, then build from the vendored crates.
+        let steps: [(&[&str], &str); 4] = [
+            (&["plan", "--work-dir", &work_arg, MATURIN_PIN], "plan.log"),
+            (&["prepare", "--work-dir", &work_arg], "prepare.log"),
+            (
+                &[
+                    "build",
+                    "--work-dir",
+                    &work_arg,
+                    "--settings-dir",
+                    &settings_arg,
+                    "--offline",
+                ],
+                "build.log",
+            ),
+            (
+                &[
+                    "finish",
+                    "--work-dir",
+                    &work_arg,
+                    "--artifact-dir",
+                    &artifact_arg,
+                ],
+                "finish.log",
+            ),
+        ];
+        for (args, log_name) in steps {
+            let output = run_cli(root.path(), args, log_name);
+            assert_success(&output, root.path(), log_name);
+        }
+
+        // Assert: the offline build produced the same artifact shape, proving
+        // the vendored crates served it.
+        assert_maturin_artifact(&artifact);
+        assert_vendored_maturin(&work);
     }
 }
