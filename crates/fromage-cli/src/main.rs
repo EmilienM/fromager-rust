@@ -6,10 +6,14 @@ use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use fromage_core::build::build;
 use fromage_core::config::{Settings, load_settings};
+use fromage_core::finish::finish;
 use fromage_core::graph::BuildGraph;
-use fromage_core::plan::{resolve, verify_uv, write_plan};
+use fromage_core::plan::{Plan, resolve, verify_uv, write_plan};
 use fromage_core::prepare::prepare;
-use fromage_core::requirements::{load_constraints, parse_pin};
+use fromage_core::requirements::{Constraints, Pin, load_constraints, parse_pin};
+
+#[cfg(feature = "e2e")]
+mod e2e;
 
 /// Settings file read when present.
 const DEFAULT_SETTINGS_FILE: &str = "settings.yaml";
@@ -31,6 +35,10 @@ enum Command {
     Prepare(PrepareArgs),
     /// Build every planned package in dependency order.
     Build(BuildArgs),
+    /// Collect built wheels, sdists, and the build order into an artifact dir.
+    Finish(FinishArgs),
+    /// Run plan, prepare, build, and finish in sequence.
+    Run(RunArgs),
 }
 
 /// Arguments for the plan stage.
@@ -90,6 +98,45 @@ struct BuildArgs {
     offline: bool,
 }
 
+/// Arguments for the finish stage.
+#[derive(Debug, Args)]
+struct FinishArgs {
+    /// Work directory shared by all stages.
+    #[arg(long, default_value = "work")]
+    work_dir: PathBuf,
+    /// Directory receiving the collected artifacts.
+    #[arg(long, default_value = "artifact")]
+    artifact_dir: PathBuf,
+}
+
+/// Arguments for the composite run command.
+#[derive(Debug, Args)]
+struct RunArgs {
+    /// Global settings file.
+    ///
+    /// Defaults to `settings.yaml` when it exists, built-in settings otherwise.
+    #[arg(long)]
+    settings_file: Option<PathBuf>,
+    /// Per-package settings directory.
+    #[arg(long)]
+    settings_dir: Option<PathBuf>,
+    /// Constraint file in pip format; may be repeated.
+    #[arg(short = 'c', long = "constraint")]
+    constraints: Vec<PathBuf>,
+    /// Work directory shared by all stages.
+    #[arg(long, default_value = "work")]
+    work_dir: PathBuf,
+    /// Directory receiving the collected artifacts.
+    #[arg(long, default_value = "artifact")]
+    artifact_dir: PathBuf,
+    /// Build from the warmed uv cache only.
+    #[arg(long)]
+    offline: bool,
+    /// Strict `name==version` pins.
+    #[arg(required = true)]
+    pins: Vec<String>,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -97,31 +144,19 @@ async fn main() -> Result<()> {
         Command::Plan(args) => run_plan(args).await,
         Command::Prepare(args) => run_prepare(args).await,
         Command::Build(args) => run_build(args).await,
+        Command::Finish(args) => run_finish(args).await,
+        Command::Run(args) => run_pipeline(args).await,
     }
 }
 
 /// Run the plan stage.
 async fn run_plan(args: PlanArgs) -> Result<()> {
     let settings = load_cli_settings(args.settings_file.as_deref())?;
-    if let Some(dir) = &args.settings_dir {
-        ensure!(
-            dir.is_dir(),
-            "settings directory {} does not exist",
-            dir.display()
-        );
-    }
+    ensure_settings_dir(args.settings_dir.as_deref())?;
     let constraints = load_constraints(&args.constraints)?;
-    let pins = args
-        .pins
-        .iter()
-        .map(|spec| parse_pin(spec))
-        .collect::<Result<Vec<_>>>()?;
+    let pins = parse_pins(&args.pins)?;
 
-    verify_uv().await?;
-    let plan = resolve(&pins, &constraints, &settings, &args.work_dir).await?;
-    write_plan(&plan, &args.work_dir.join("plan.lock"))?;
-    let graph = BuildGraph::from_plan(&plan)?;
-    graph.write_json(&args.work_dir.join("graph.json"))?;
+    let plan = plan_stage(&pins, &constraints, &settings, &args.work_dir).await?;
     for package in &plan.packages {
         println!("{}=={}", package.name, package.version);
     }
@@ -131,26 +166,14 @@ async fn run_plan(args: PlanArgs) -> Result<()> {
 /// Run the prepare stage.
 async fn run_prepare(args: PrepareArgs) -> Result<()> {
     let settings = load_cli_settings(args.settings_file.as_deref())?;
-    if let Some(dir) = &args.settings_dir {
-        ensure!(
-            dir.is_dir(),
-            "settings directory {} does not exist",
-            dir.display()
-        );
-    }
+    ensure_settings_dir(args.settings_dir.as_deref())?;
     prepare(&args.work_dir, &settings).await
 }
 
 /// Run the build stage.
 async fn run_build(args: BuildArgs) -> Result<()> {
     let settings = load_cli_settings(args.settings_file.as_deref())?;
-    if let Some(dir) = &args.settings_dir {
-        ensure!(
-            dir.is_dir(),
-            "settings directory {} does not exist",
-            dir.display()
-        );
-    }
+    ensure_settings_dir(args.settings_dir.as_deref())?;
     build(
         &args.work_dir,
         &settings,
@@ -158,6 +181,69 @@ async fn run_build(args: BuildArgs) -> Result<()> {
         args.offline,
     )
     .await
+}
+
+/// Run the finish stage.
+async fn run_finish(args: FinishArgs) -> Result<()> {
+    finish(&args.work_dir, &args.artifact_dir).await
+}
+
+/// Run every stage in sequence, printing a one-line summary per stage.
+async fn run_pipeline(args: RunArgs) -> Result<()> {
+    let settings = load_cli_settings(args.settings_file.as_deref())?;
+    ensure_settings_dir(args.settings_dir.as_deref())?;
+    let constraints = load_constraints(&args.constraints)?;
+    let pins = parse_pins(&args.pins)?;
+
+    let plan = plan_stage(&pins, &constraints, &settings, &args.work_dir).await?;
+    println!("plan: {} packages", plan.packages.len());
+
+    prepare(&args.work_dir, &settings).await?;
+    println!("prepare: {} packages", plan.packages.len());
+
+    build(
+        &args.work_dir,
+        &settings,
+        args.settings_dir.as_deref(),
+        args.offline,
+    )
+    .await?;
+    println!("build: {} packages", plan.packages.len());
+
+    finish(&args.work_dir, &args.artifact_dir).await?;
+    println!("finish: artifacts in {}", args.artifact_dir.display());
+    Ok(())
+}
+
+/// Resolve, write `plan.lock`, and write `graph.json`.
+async fn plan_stage(
+    pins: &[Pin],
+    constraints: &Constraints,
+    settings: &Settings,
+    work_dir: &Path,
+) -> Result<Plan> {
+    verify_uv().await?;
+    let plan = resolve(pins, constraints, settings, work_dir).await?;
+    write_plan(&plan, &work_dir.join("plan.lock"))?;
+    BuildGraph::from_plan(&plan)?.write_json(&work_dir.join("graph.json"))?;
+    Ok(plan)
+}
+
+/// Parse strict `name==version` pin specifications.
+fn parse_pins(specs: &[String]) -> Result<Vec<Pin>> {
+    specs.iter().map(|spec| parse_pin(spec)).collect()
+}
+
+/// Reject an explicit settings directory that does not exist.
+fn ensure_settings_dir(dir: Option<&Path>) -> Result<()> {
+    if let Some(dir) = dir {
+        ensure!(
+            dir.is_dir(),
+            "settings directory {} does not exist",
+            dir.display()
+        );
+    }
+    Ok(())
 }
 
 /// Load settings from an explicit file, the default file, or the defaults.

@@ -85,6 +85,8 @@ pub async fn resolve(
     settings: &Settings,
     work_dir: &Path,
 ) -> Result<Plan> {
+    let work_dir = std::path::absolute(work_dir)
+        .with_context(|| format!("resolving work directory {}", work_dir.display()))?;
     for pin in pins {
         ensure!(
             constraints.allows(&pin.name, &pin.version),

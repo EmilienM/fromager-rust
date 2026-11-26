@@ -239,6 +239,8 @@ pub async fn build(
     settings_dir: Option<&Path>,
     offline: bool,
 ) -> Result<()> {
+    let work_dir = std::path::absolute(work_dir)
+        .with_context(|| format!("resolving work directory {}", work_dir.display()))?;
     verify_uv().await?;
     let plan = read_plan(&work_dir.join(PLAN_FILE))?;
     let graph = BuildGraph::from_plan(&plan)?;
@@ -262,7 +264,7 @@ pub async fn build(
             .get(&name)
             .with_context(|| format!("package {name} is missing from the plan"))?;
         build_package(
-            work_dir,
+            &work_dir,
             package,
             settings,
             settings_dir,

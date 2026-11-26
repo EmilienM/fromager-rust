@@ -161,6 +161,8 @@ struct BuildSystemTable {
 
 /// Prepare every package of `work_dir/plan.lock`, in plan order.
 pub async fn prepare(work_dir: &Path, settings: &Settings) -> Result<()> {
+    let work_dir = std::path::absolute(work_dir)
+        .with_context(|| format!("resolving work directory {}", work_dir.display()))?;
     verify_uv().await?;
     let plan = read_plan(&work_dir.join(PLAN_FILE))?;
     for directory in [
@@ -176,7 +178,7 @@ pub async fn prepare(work_dir: &Path, settings: &Settings) -> Result<()> {
             .with_context(|| format!("creating {}", directory.display()))?;
     }
     for package in &plan.packages {
-        prepare_package(work_dir, package, settings)
+        prepare_package(&work_dir, package, settings)
             .await
             .with_context(|| format!("preparing {} {}", package.name, package.version))?;
     }

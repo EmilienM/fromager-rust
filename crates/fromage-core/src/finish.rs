@@ -1,0 +1,168 @@
+//! Finish stage: collect the built wheels, source distributions, and build
+//! order of a completed build into the artifact directory.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+
+use crate::plan::{PlanPackage, read_plan};
+
+/// Name of the plan file read by the stage.
+const PLAN_FILE: &str = "plan.lock";
+/// Flat directory of locally built wheels.
+const INDEX_DIR: &str = "index";
+/// Directory holding downloaded and built source distributions.
+const SDISTS_DIR: &str = "sdists";
+/// Archive extensions collected as source distributions.
+const SDIST_EXTENSIONS: [&str; 4] = [".tar.gz", ".tgz", ".tar", ".zip"];
+/// Incremental record of every built package.
+const BUILD_ORDER_FILE: &str = "build-order.json";
+
+/// Collect the artifacts of a completed build into `artifact_dir`.
+///
+/// For every planned package, the wheels in `work_dir/index/` and the source
+/// distributions in `work_dir/sdists/` are copied, followed by
+/// `work_dir/build-order.json`. A planned package without a wheel is an error
+/// naming the package.
+pub async fn finish(work_dir: &Path, artifact_dir: &Path) -> Result<()> {
+    let work_dir = std::path::absolute(work_dir)
+        .with_context(|| format!("resolving work directory {}", work_dir.display()))?;
+    let artifact_dir = std::path::absolute(artifact_dir)
+        .with_context(|| format!("resolving artifact directory {}", artifact_dir.display()))?;
+    let plan = read_plan(&work_dir.join(PLAN_FILE))?;
+    fs::create_dir_all(&artifact_dir)
+        .with_context(|| format!("creating {}", artifact_dir.display()))?;
+
+    let index = work_dir.join(INDEX_DIR);
+    let sdists = work_dir.join(SDISTS_DIR);
+    for package in &plan.packages {
+        copy_wheels(&index, &artifact_dir, package)?;
+        copy_sdists(&sdists, &artifact_dir, package)?;
+    }
+
+    let build_order = work_dir.join(BUILD_ORDER_FILE);
+    let destination = artifact_dir.join(BUILD_ORDER_FILE);
+    fs::copy(&build_order, &destination).with_context(|| {
+        format!(
+            "copying {} to {}",
+            build_order.display(),
+            destination.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Copy every wheel of `package` from `index` into `artifact_dir`.
+///
+/// Fails when the package has no wheel, so an incomplete build never produces
+/// a partial artifact directory silently.
+fn copy_wheels(index: &Path, artifact_dir: &Path, package: &PlanPackage) -> Result<()> {
+    let wheels: Vec<PathBuf> = matching_files(index, |name| {
+        suffix_after_version(name, package).is_some_and(is_wheel)
+    })?;
+    if wheels.is_empty() {
+        bail!(
+            "no built wheel for {} {} in {}",
+            package.name,
+            package.version,
+            index.display()
+        );
+    }
+    for wheel in wheels {
+        copy_into(&wheel, artifact_dir)?;
+    }
+    Ok(())
+}
+
+/// Copy every source distribution of `package` from `sdists` into
+/// `artifact_dir`.
+///
+/// Both the archive downloaded by the prepare stage and the source
+/// distribution written by the build stage are collected. A package with no
+/// source distribution is not an error: only wheels are required.
+fn copy_sdists(sdists: &Path, artifact_dir: &Path, package: &PlanPackage) -> Result<()> {
+    let files = matching_files(sdists, |name| {
+        suffix_after_version(name, package).is_some_and(is_sdist)
+    })?;
+    for sdist in files {
+        copy_into(&sdist, artifact_dir)?;
+    }
+    Ok(())
+}
+
+/// Whether a filename suffix, after the version, names a wheel.
+fn is_wheel(suffix: &str) -> bool {
+    suffix.starts_with('-') && suffix.ends_with(".whl")
+}
+
+/// Whether a filename suffix, after the version, is a source archive.
+///
+/// The suffix must be one of the known archive extensions exactly, so a
+/// different version whose text begins with this one (for example `1.0.1`
+/// when the planned version is `1.0`) is not collected.
+fn is_sdist(suffix: &str) -> bool {
+    SDIST_EXTENSIONS.contains(&suffix)
+}
+
+/// Return the part of `file_name` following the package name and version.
+///
+/// Distribution filenames normalize `-`, `.`, and `_` to `_` in the name
+/// portion, while the plan holds the canonical (hyphenated) name, so both
+/// forms are accepted. The returned suffix starts with the character after
+/// the version.
+fn suffix_after_version<'a>(file_name: &'a str, package: &PlanPackage) -> Option<&'a str> {
+    let version = package.version.to_string();
+    let underscored = package.name.replace('-', "_");
+    [package.name.as_str(), underscored.as_str()]
+        .iter()
+        .find_map(|name| {
+            let rest = file_name.strip_prefix(name)?.strip_prefix('-')?;
+            rest.strip_prefix(version.as_str())
+        })
+}
+
+/// List the files of `directory` whose name satisfies `predicate`.
+///
+/// A missing directory yields no files, so the caller can report a
+/// package-specific error instead of a generic I/O failure.
+fn matching_files(directory: &Path, predicate: impl Fn(&str) -> bool) -> Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading {}", directory.display()));
+        }
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry
+            .with_context(|| format!("reading {}", directory.display()))?
+            .path();
+        if !path.is_file() {
+            continue;
+        }
+        if path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(&predicate)
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Copy `source` into `artifact_dir`, keeping its file name.
+fn copy_into(source: &Path, artifact_dir: &Path) -> Result<()> {
+    let file_name = source
+        .file_name()
+        .with_context(|| format!("{} has no file name", source.display()))?;
+    let destination = artifact_dir.join(file_name);
+    fs::copy(source, &destination)
+        .with_context(|| format!("copying {} to {}", source.display(), destination.display()))?;
+    Ok(())
+}

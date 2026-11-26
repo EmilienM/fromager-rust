@@ -1,0 +1,114 @@
+//! Tests for the finish stage: artifact collection and missing-wheel errors.
+
+use std::fs;
+use std::path::Path;
+
+use fromage_core::finish::finish;
+use fromage_core::plan::{Plan, PlanMode, PlanPackage, write_plan};
+use pep440_rs::Version;
+use tempfile::TempDir;
+
+fn package(name: &str, version: &str) -> PlanPackage {
+    PlanPackage {
+        name: name.to_owned(),
+        version: version.parse::<Version>().unwrap(),
+        sdist_url: format!("https://files.test/{name}-{version}.tar.gz"),
+        sdist_sha256: "0".repeat(64),
+        requires: Vec::new(),
+    }
+}
+
+/// Write `plan.lock` for `packages` under `work`.
+fn stage_plan(work: &Path, packages: Vec<PlanPackage>) {
+    let plan = Plan {
+        variant: "cpu".to_owned(),
+        mode: PlanMode::PerPackage,
+        packages,
+    };
+    write_plan(&plan, &work.join("plan.lock")).unwrap();
+}
+
+#[tokio::test]
+async fn test_finish_collects_artifacts() {
+    // Arrange: a completed build for one package, with both the downloaded and
+    // the built source distribution, an unrelated wheel, and a build order.
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    let artifact = root.path().join("artifact");
+    fs::create_dir_all(work.join("index")).unwrap();
+    fs::create_dir_all(work.join("sdists")).unwrap();
+    stage_plan(&work, vec![package("stub-pkg", "1.0.0")]);
+    fs::write(work.join("index/stub_pkg-1.0.0-py3-none-any.whl"), b"wheel").unwrap();
+    fs::write(
+        work.join("index/unrelated-2.0.0-py3-none-any.whl"),
+        b"unrelated",
+    )
+    .unwrap();
+    fs::write(work.join("sdists/stub_pkg-1.0.0.tar.gz"), b"built sdist").unwrap();
+    fs::write(
+        work.join("sdists/stub-pkg-1.0.0.tar.gz"),
+        b"downloaded sdist",
+    )
+    .unwrap();
+    fs::write(work.join("sdists/other-3.0.0.tar.gz"), b"other").unwrap();
+    // A different version whose text begins with the planned version.
+    fs::write(work.join("sdists/stub_pkg-1.0.0.1.tar.gz"), b"phantom").unwrap();
+    fs::write(work.join("build-order.json"), b"[]").unwrap();
+
+    // Act
+    finish(&work, &artifact).await.unwrap();
+
+    // Assert: the wheel, both source distributions of the planned package, and
+    // the build order are collected; unrelated files are not.
+    assert_eq!(
+        fs::read(artifact.join("stub_pkg-1.0.0-py3-none-any.whl")).unwrap(),
+        b"wheel"
+    );
+    assert_eq!(
+        fs::read(artifact.join("stub_pkg-1.0.0.tar.gz")).unwrap(),
+        b"built sdist"
+    );
+    assert_eq!(
+        fs::read(artifact.join("stub-pkg-1.0.0.tar.gz")).unwrap(),
+        b"downloaded sdist"
+    );
+    assert_eq!(fs::read(artifact.join("build-order.json")).unwrap(), b"[]");
+    assert!(
+        !artifact.join("unrelated-2.0.0-py3-none-any.whl").exists(),
+        "wheels of packages outside the plan must not be collected"
+    );
+    assert!(
+        !artifact.join("other-3.0.0.tar.gz").exists(),
+        "source distributions of packages outside the plan must not be collected"
+    );
+    assert!(
+        !artifact.join("stub_pkg-1.0.0.1.tar.gz").exists(),
+        "a source distribution of a different version must not be collected"
+    );
+}
+
+#[tokio::test]
+async fn test_finish_fails_on_missing_wheel() {
+    // Arrange: two planned packages but only one built wheel.
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    let artifact = root.path().join("artifact");
+    fs::create_dir_all(work.join("index")).unwrap();
+    fs::create_dir_all(work.join("sdists")).unwrap();
+    stage_plan(
+        &work,
+        vec![package("stub-a", "1.0.0"), package("stub-b", "2.0.0")],
+    );
+    fs::write(work.join("index/stub_a-1.0.0-py3-none-any.whl"), b"wheel").unwrap();
+    fs::write(work.join("build-order.json"), b"[]").unwrap();
+
+    // Act
+    let err = finish(&work, &artifact).await.unwrap_err();
+
+    // Assert: the error names the package without a wheel.
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("stub-b"),
+        "the error must name the package without a wheel, got: {message}"
+    );
+}
