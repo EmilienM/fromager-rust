@@ -151,6 +151,33 @@ async fn test_finish_keeps_verified_download_on_name_collision() {
 }
 
 #[tokio::test]
+async fn test_finish_writes_constraints_file() {
+    // Arrange: a completed build of two top-level packages, staged in reverse
+    // name order.
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    let artifact = root.path().join("artifact");
+    fs::create_dir_all(work.join("index")).unwrap();
+    stage_plan(
+        &work,
+        vec![package("stub-b", "2.0.0"), package("stub-a", "1.0.0")],
+    );
+    fs::write(work.join("index/stub_a-1.0.0-py3-none-any.whl"), b"wheel").unwrap();
+    fs::write(work.join("index/stub_b-2.0.0-py3-none-any.whl"), b"wheel").unwrap();
+    fs::write(work.join("build-order.json"), b"[]").unwrap();
+
+    // Act
+    finish(&work, &artifact).await.unwrap();
+
+    // Assert: the install dependencies are pinned in sorted order in the work
+    // directory.
+    assert_eq!(
+        fs::read_to_string(work.join("constraints.txt")).unwrap(),
+        "stub-a==1.0.0\nstub-b==2.0.0\n"
+    );
+}
+
+#[tokio::test]
 async fn test_finish_fails_on_missing_wheel() {
     // Arrange: two planned packages but only one built wheel.
     let root = TempDir::new().unwrap();

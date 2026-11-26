@@ -177,6 +177,14 @@ impl BuildGraph {
             .filter(|node| !node.canonicalized_name.is_empty())
     }
 
+    /// Iterate over every node, including the synthetic root.
+    ///
+    /// Consumers that also need the root's top-level edges, such as the
+    /// constraints writer, use this instead of [`BuildGraph::nodes`].
+    pub fn all_nodes(&self) -> impl Iterator<Item = &GraphNode> {
+        self.nodes.values()
+    }
+
     /// The number of package nodes, excluding the root (fromager's `__len__`).
     pub fn node_count(&self) -> usize {
         self.nodes.len() - usize::from(self.nodes.contains_key(ROOT_KEY))

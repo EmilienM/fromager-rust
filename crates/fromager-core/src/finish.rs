@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::constraints::{CONSTRAINTS_FILE, write_constraints_file};
+use crate::graph::{BuildGraph, GRAPH_FILE, read_graph};
 use crate::plan::{PlanPackage, read_plan};
 use crate::requirements::canonicalize;
 
@@ -30,12 +32,33 @@ const BUILD_ORDER_FILE: &str = "build-order.json";
 /// distributions in `work_dir/sdists/` and `work_dir/sdists-built/` are
 /// copied, followed by `work_dir/build-order.json`. A planned package without
 /// a wheel is an error naming the package.
+///
+/// The install dependencies are first written to `work_dir/constraints.txt`.
+/// When no single version can satisfy every consumer, the resolvable subset is
+/// written and the stage fails so the caller exits non-zero.
 pub async fn finish(work_dir: &Path, artifact_dir: &Path) -> Result<()> {
     let work_dir = std::path::absolute(work_dir)
         .with_context(|| format!("resolving work directory {}", work_dir.display()))?;
     let artifact_dir = std::path::absolute(artifact_dir)
         .with_context(|| format!("resolving artifact directory {}", artifact_dir.display()))?;
     let plan = read_plan(&work_dir.join(PLAN_FILE))?;
+
+    // The build stage records install and build edges in the graph; a plan-only
+    // work dir still yields the install dependencies.
+    let graph_path = work_dir.join(GRAPH_FILE);
+    let graph = if graph_path.exists() {
+        read_graph(&graph_path)?
+    } else {
+        BuildGraph::from_plan(&plan)?
+    };
+    let constraints = work_dir.join(CONSTRAINTS_FILE);
+    if !write_constraints_file(&graph, &constraints)? {
+        bail!(
+            "could not produce a pip compatible constraints file; review {}",
+            constraints.display()
+        );
+    }
+
     fs::create_dir_all(&artifact_dir)
         .with_context(|| format!("creating {}", artifact_dir.display()))?;
 

@@ -279,7 +279,13 @@ async fn test_build_stub_package_hermetic() {
     let entries = read_build_order(work);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["req"], "stub-pkg==1.0.0");
-    assert_eq!(entries[0]["source_provider"], "pypi-sdist");
+    assert_eq!(entries[0]["constraint"], "");
+    assert_eq!(entries[0]["dist"], "stub-pkg");
+    assert_eq!(entries[0]["source_url_type"], "sdist");
+    assert!(
+        entries[0].get("source_provider").is_none(),
+        "source_provider is only written when a source resolver is configured"
+    );
     assert_eq!(
         entries[0]["source_url"],
         "https://files.test/stub-pkg-1.0.0.tar.gz"

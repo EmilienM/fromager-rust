@@ -43,8 +43,6 @@ const WHEEL_UNPACK_DIR: &str = "wheels-unpacked";
 const BUILD_ORDER_FILE: &str = "build-order.json";
 /// Environment variable overriding the location of the PEP 517 shim.
 const SHIM_PATH_ENV: &str = "FROMAGER_SHIM_PATH";
-/// Source provider recorded for packages built from their PyPI sdist.
-const SOURCE_PROVIDER: &str = "pypi-sdist";
 /// Embedded settings metadata file inside `.dist-info`.
 const BUILD_SETTINGS_FILE: &str = "fromager-build-settings";
 /// Embedded build-system requirements file inside `.dist-info`.
@@ -505,10 +503,12 @@ fn build_order_entry(package: &PlanPackage, graph: &BuildGraph, reused: bool) ->
     BuildOrderEntry {
         req: format!("{canonical}=={}", package.version),
         constraint: String::new(),
+        dist: canonical.clone(),
         version: package.version.to_string(),
         prebuilt: false,
         source_url: package.sdist_url.clone(),
-        source_provider: SOURCE_PROVIDER.to_owned(),
+        source_url_type: SourceUrlType::Sdist,
+        source_provider: None,
         why: why(graph, &canonical),
         reused,
     }
@@ -666,21 +666,43 @@ fn why(graph: &BuildGraph, name: &str) -> String {
     }
 }
 
+/// How the source behind a build-order entry was obtained.
+///
+/// fromager records this legacy classification next to the source URL. M2 has
+/// no prebuilt or override sources, so every entry is [`SourceUrlType::Sdist`],
+/// but the full set is modeled for parity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SourceUrlType {
+    /// A source distribution built from source.
+    Sdist,
+    /// A wheel taken from a prebuilt cache.
+    Prebuilt,
+    /// A source supplied by an override.
+    Override,
+}
+
 /// One entry of `build-order.json`.
 #[derive(Debug, Serialize, Deserialize)]
 struct BuildOrderEntry {
     /// Requirement string recorded for the package.
     req: String,
-    /// Active version constraint; empty in M0, which has no constraints here.
+    /// Active version constraint; always present, empty when unconstrained.
     constraint: String,
+    /// Canonical distribution name.
+    dist: String,
     /// Resolved version.
     version: String,
     /// Whether the wheel was taken from a prebuilt cache.
     prebuilt: bool,
     /// URL of the source distribution.
     source_url: String,
-    /// Provider that produced the source.
-    source_provider: String,
+    /// How the source was obtained.
+    source_url_type: SourceUrlType,
+    /// Provider that produced the source; only written when a source resolver
+    /// is configured, which M2 does not support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_provider: Option<String>,
     /// Why the package is in the order.
     why: String,
     /// Whether the wheel was reused from the flat index instead of built.

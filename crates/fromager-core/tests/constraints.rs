@@ -1,0 +1,192 @@
+//! Tests for constraints file generation and the parity shape of
+//! `build-order.json` entries.
+
+use std::fs;
+use std::path::Path;
+
+use fromager_core::build::build;
+use fromager_core::config::Settings;
+use fromager_core::constraints::write_constraints_file;
+use fromager_core::graph::{BuildGraph, GraphEdge, GraphNode, ReqType};
+use fromager_core::plan::{Plan, PlanMode, PlanPackage, write_plan};
+use pep440_rs::Version;
+use tempfile::TempDir;
+
+/// A planned package node.
+fn node(name: &str, version: &str) -> GraphNode {
+    GraphNode {
+        download_url: format!("https://files.test/{name}-{version}.tar.gz"),
+        pre_built: false,
+        version: version.to_owned(),
+        canonicalized_name: name.to_owned(),
+        constraint: None,
+        edges: Vec::new(),
+    }
+}
+
+/// Record `name==version` as a top-level pin.
+fn pin(graph: &mut BuildGraph, name: &str, version: &str) {
+    graph
+        .add_edge(
+            "",
+            GraphEdge {
+                key: format!("{name}=={version}"),
+                req_type: ReqType::Toplevel,
+                req: format!("{name}=={version}"),
+            },
+        )
+        .unwrap();
+}
+
+/// Record an install requirement of `parent` on the node keyed `target`.
+fn install(graph: &mut BuildGraph, parent: &str, target: &str, req: &str) {
+    graph
+        .add_edge(
+            &format!("{parent}==1.0.0"),
+            GraphEdge {
+                key: target.to_owned(),
+                req_type: ReqType::Install,
+                req: req.to_owned(),
+            },
+        )
+        .unwrap();
+}
+
+/// Write a minimal plan for `packages` under `work`.
+fn stage_plan(work: &Path, packages: Vec<PlanPackage>) {
+    let plan = Plan {
+        variant: "cpu".to_owned(),
+        mode: PlanMode::PerPackage,
+        packages,
+    };
+    write_plan(&plan, &work.join("plan.lock")).unwrap();
+}
+
+fn plan_package(name: &str) -> PlanPackage {
+    PlanPackage {
+        name: name.to_owned(),
+        version: "1.0.0".parse::<Version>().unwrap(),
+        sdist_url: format!("https://files.test/{name}-1.0.0.tar.gz"),
+        sdist_sha256: "0".repeat(64),
+        requires: Vec::new(),
+    }
+}
+
+#[test]
+fn test_constraints_pins_sorted() {
+    // Arrange: three top-level packages inserted out of name order.
+    let mut graph = BuildGraph::new();
+    for (name, version) in [("zeta", "1.0.0"), ("alpha", "2.0.0"), ("mid", "3.0.0")] {
+        graph.add_node(node(name, version));
+        pin(&mut graph, name, version);
+    }
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("constraints.txt");
+
+    // Act
+    let resolved = write_constraints_file(&graph, &path).unwrap();
+
+    // Assert: one `name==version` line per package, sorted by name.
+    assert!(resolved);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "alpha==2.0.0\nmid==3.0.0\nzeta==1.0.0\n"
+    );
+}
+
+#[test]
+fn test_constraints_note_comment() {
+    // Arrange: two versions of stub-pkg. Both are consumers' targets, and only
+    // 2.0.0 satisfies every consumer.
+    let mut graph = BuildGraph::new();
+    for version in ["1.0.0", "2.0.0"] {
+        graph.add_node(node("stub-pkg", version));
+    }
+    for name in ["stub-a", "stub-b"] {
+        graph.add_node(node(name, "1.0.0"));
+        pin(&mut graph, name, "1.0.0");
+    }
+    install(&mut graph, "stub-a", "stub-pkg==1.0.0", "stub-pkg>=1");
+    install(&mut graph, "stub-b", "stub-pkg==2.0.0", "stub-pkg>=2");
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("constraints.txt");
+
+    // Act
+    let resolved = write_constraints_file(&graph, &path).unwrap();
+
+    // Assert: the selected version is pinned after a note listing candidates.
+    assert!(resolved);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "stub-a==1.0.0\nstub-b==1.0.0\n\
+         # NOTE: fromager selected stub-pkg==2.0.0 from: ['1.0.0', '2.0.0']\n\
+         stub-pkg==2.0.0\n"
+    );
+}
+
+#[test]
+fn test_constraints_conflict_returns_false_and_writes_subset() {
+    // Arrange: no single version of stub-pkg satisfies both consumers.
+    let mut graph = BuildGraph::new();
+    for version in ["1.0.0", "2.0.0"] {
+        graph.add_node(node("stub-pkg", version));
+    }
+    for name in ["stub-a", "stub-b"] {
+        graph.add_node(node(name, "1.0.0"));
+        pin(&mut graph, name, "1.0.0");
+    }
+    install(&mut graph, "stub-a", "stub-pkg==1.0.0", "stub-pkg<2");
+    install(&mut graph, "stub-b", "stub-pkg==2.0.0", "stub-pkg>=2");
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("constraints.txt");
+
+    // Act
+    let resolved = write_constraints_file(&graph, &path).unwrap();
+
+    // Assert: the conflict is reported and the resolvable subset is written.
+    assert!(!resolved);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "stub-a==1.0.0\nstub-b==1.0.0\n"
+    );
+}
+
+#[tokio::test]
+async fn test_build_order_fields() {
+    // Arrange: a plan whose wheel is already in the flat index, so the build
+    // stage reuses it and records the entry without invoking a backend.
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    fs::create_dir_all(work.join("index")).unwrap();
+    stage_plan(&work, vec![plan_package("stub-pkg")]);
+    fs::write(
+        work.join("index/stub_pkg-1.0.0-0-py3-none-any.whl"),
+        b"wheel",
+    )
+    .unwrap();
+
+    // Act
+    build(&work, &Settings::default(), None, false)
+        .await
+        .unwrap();
+
+    // Assert: the entry carries fromager's fields.
+    let contents = fs::read_to_string(work.join("build-order.json")).unwrap();
+    let entries: Vec<serde_json::Value> = serde_json::from_str(&contents).unwrap();
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
+    assert_eq!(entry["req"], "stub-pkg==1.0.0");
+    assert_eq!(entry["constraint"], "");
+    assert_eq!(entry["dist"], "stub-pkg");
+    assert_eq!(entry["version"], "1.0.0");
+    assert_eq!(entry["prebuilt"], false);
+    assert_eq!(
+        entry["source_url"],
+        "https://files.test/stub-pkg-1.0.0.tar.gz"
+    );
+    assert_eq!(entry["source_url_type"], "sdist");
+    assert!(
+        entry.get("source_provider").is_none(),
+        "source_provider is only written when a source resolver is configured"
+    );
+}

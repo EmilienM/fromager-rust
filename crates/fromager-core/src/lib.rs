@@ -3,6 +3,7 @@
 
 pub mod build;
 pub mod config;
+pub mod constraints;
 pub mod finish;
 pub mod graph;
 pub mod index;
