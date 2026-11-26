@@ -1,0 +1,3 @@
+wheels:
+  build_tag_suffix:
+    - bad-suffix!

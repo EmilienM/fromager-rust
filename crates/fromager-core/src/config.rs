@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use pep440_rs::Version;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -16,6 +17,14 @@ pub struct IndexConfig {
     pub name: String,
     /// Base URL of the index's simple API.
     pub url: String,
+}
+
+/// Wheel build settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WheelSettings {
+    /// Segments appended to the changelog-derived build tag.
+    pub build_tag_suffix: Vec<String>,
 }
 
 /// Global build settings.
@@ -30,6 +39,8 @@ pub struct Settings {
     pub indexes: Vec<IndexConfig>,
     /// Ordered indexes consulted before upstream, serving cached wheels.
     pub cache_indexes: Vec<IndexConfig>,
+    /// Wheel build settings.
+    pub wheels: WheelSettings,
 }
 
 impl Default for Settings {
@@ -42,6 +53,7 @@ impl Default for Settings {
                 url: "https://pypi.org/simple/".to_owned(),
             }],
             cache_indexes: Vec::new(),
+            wheels: WheelSettings::default(),
         }
     }
 }
@@ -71,6 +83,55 @@ pub struct PackageSettings {
     pub source: SourceConfig,
     /// Extra environment variables set when building the package.
     pub env: BTreeMap<String, String>,
+    /// Changelog entries keyed by the public version string.
+    ///
+    /// Each entry bumps the package's build tag; the key ignores a local
+    /// version suffix, so `1.0.0` covers `1.0.0+local.1`.
+    pub changelog: BTreeMap<String, Vec<String>>,
+}
+
+/// Compute the build tag for `version`.
+///
+/// The numeric part is the number of changelog entries recorded for the public
+/// version, so a package without entries gets `0`. A local version suffix is
+/// ignored: `1.0.0+local.1` counts the entries for `1.0.0`.
+///
+/// Each configured suffix segment must match `^[a-zA-Z0-9.]+$`; the validated
+/// segments are joined with `_` and appended to the number, yielding a tag such
+/// as `2_el9.6`. An invalid segment is an error naming that segment.
+///
+/// Fromager also counts the variant changelog held by the global settings; the
+/// M1 settings schema carries only the per-package changelog.
+pub fn build_tag(
+    settings: &Settings,
+    package_settings: &PackageSettings,
+    version: &Version,
+) -> Result<String> {
+    let public = version.clone().without_local().to_string();
+    let changes = package_settings.changelog.get(&public).map_or(0, Vec::len);
+    let mut tag = changes.to_string();
+
+    let segments = &settings.wheels.build_tag_suffix;
+    if !segments.is_empty() {
+        for segment in segments {
+            if !is_valid_build_tag_segment(segment) {
+                bail!(
+                    "invalid build tag suffix segment `{segment}`: each segment must match [a-zA-Z0-9.]"
+                );
+            }
+        }
+        tag.push('_');
+        tag.push_str(&segments.join("_"));
+    }
+    Ok(tag)
+}
+
+/// Whether a build tag suffix segment matches `^[a-zA-Z0-9.]+$`.
+fn is_valid_build_tag_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '.')
 }
 
 /// Load global settings from `path`.

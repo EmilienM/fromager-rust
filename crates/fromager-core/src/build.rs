@@ -8,13 +8,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
+use pep440_rs::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{PackageSettings, Settings, load_package_settings};
+use crate::config::{PackageSettings, Settings, build_tag, load_package_settings};
 use crate::graph::BuildGraph;
 use crate::plan::{PlanPackage, read_plan, verify_uv};
 use crate::requirements::canonicalize;
 use crate::uv::{UV_CACHE_DIR, index_args, subprocess_env, uv_env};
+use crate::wheel::{parse_wheel_filename, repack_wheel, unpack_wheel};
 
 /// Name of the plan file read by the stage.
 const PLAN_FILE: &str = "plan.lock";
@@ -32,6 +34,8 @@ const BUILT_SDISTS_DIR: &str = "sdists-built";
 const INDEX_DIR: &str = "index";
 /// Staging directory receiving wheels before they are published.
 const WHEELS_BUILD_DIR: &str = "wheels-build";
+/// Directory receiving wheels unpacked for repacking.
+const WHEEL_UNPACK_DIR: &str = "wheels-unpacked";
 /// Incremental record of every built package.
 const BUILD_ORDER_FILE: &str = "build-order.json";
 /// Environment variable overriding the location of the PEP 517 shim.
@@ -273,6 +277,20 @@ async fn build_package(
         Some(dir) => load_package_settings(dir, &canonical)?,
         None => PackageSettings::default(),
     };
+
+    // The flat-index cache gate: a wheel already carrying the tag this build
+    // would produce needs no rebuild.
+    let index = work_dir.join(INDEX_DIR);
+    let expected_tag = build_tag(settings, &package_settings, &package.version)
+        .with_context(|| format!("computing the build tag for {canonical}"))?;
+    if reusable_wheel(&index, &canonical, &package.version, &expected_tag)? {
+        println!(
+            "found existing wheel for {} {} with build tag {}",
+            canonical, package.version, expected_tag
+        );
+        return append_build_order(build_order_path, build_order_entry(package, graph, true));
+    }
+
     let env = package_env(work_dir, settings, &package_settings, offline);
 
     let requires = match run_shim_with_env(
@@ -312,9 +330,32 @@ async fn build_package(
         ShimOutput::Artifact(path) => path,
         ShimOutput::Requires(_) => bail!("the build-wheel hook returned requirements"),
     };
-    publish_wheel(&artifact, &canonical, &work_dir.join(INDEX_DIR))?;
 
-    let entry = BuildOrderEntry {
+    // Repack under the computed build tag and publish only the tagged wheel, so
+    // a stale wheel is replaced only after the new build has succeeded.
+    let unpack_dir = work_dir.join(WHEEL_UNPACK_DIR).join(&id);
+    if unpack_dir.exists() {
+        fs::remove_dir_all(&unpack_dir)
+            .with_context(|| format!("removing {}", unpack_dir.display()))?;
+    }
+    let (root, _) = unpack_wheel(&artifact, &unpack_dir)
+        .with_context(|| format!("unpacking {}", artifact.display()))?;
+    let tagged = repack_wheel(&root, &staging, &expected_tag)
+        .with_context(|| format!("repacking {}", artifact.display()))?;
+    fs::remove_dir_all(&unpack_dir)
+        .with_context(|| format!("removing {}", unpack_dir.display()))?;
+    fs::remove_file(&artifact)
+        .with_context(|| format!("removing the untagged wheel {}", artifact.display()))?;
+    publish_wheel(&tagged, &canonical, &package.version, &index)?;
+
+    append_build_order(build_order_path, build_order_entry(package, graph, false))
+}
+
+/// Build the `build-order.json` entry of `package`, marking whether its wheel
+/// was reused from the flat index.
+fn build_order_entry(package: &PlanPackage, graph: &BuildGraph, reused: bool) -> BuildOrderEntry {
+    let canonical = canonicalize(&package.name);
+    BuildOrderEntry {
         req: format!("{canonical}=={}", package.version),
         constraint: String::new(),
         version: package.version.to_string(),
@@ -322,8 +363,52 @@ async fn build_package(
         source_url: package.sdist_url.clone(),
         source_provider: SOURCE_PROVIDER.to_owned(),
         why: why(graph, &canonical),
+        reused,
+    }
+}
+
+/// Whether the flat index already holds a wheel of `canonical` at `version`
+/// whose parsed build tag equals `expected_tag`.
+fn reusable_wheel(
+    index: &Path,
+    canonical: &str,
+    version: &Version,
+    expected_tag: &str,
+) -> Result<bool> {
+    let prefix = format!("{}-{version}-", canonical.replace('-', "_"));
+    for path in matching_wheels(index, &prefix)? {
+        if parse_wheel_filename(&path)?.build_tag.as_deref() == Some(expected_tag) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// List the wheels in `index` whose name starts with `prefix`.
+///
+/// A missing index yields no wheels, so the first build has nothing to reuse.
+fn matching_wheels(index: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(index) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading {}", index.display()));
+        }
     };
-    append_build_order(build_order_path, entry)
+    let mut wheels = Vec::new();
+    for entry in entries {
+        let path = entry
+            .with_context(|| format!("reading {}", index.display()))?
+            .path();
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if path.is_file() && name.starts_with(prefix) && name.ends_with(".whl") {
+            wheels.push(path);
+        }
+    }
+    wheels.sort();
+    Ok(wheels)
 }
 
 /// The environment of every subprocess run for a package.
@@ -380,27 +465,39 @@ async fn install_requires(
     Ok(())
 }
 
-/// Move a built wheel into the flat index after checking its name.
+/// Move a tagged wheel into the flat index after checking its name.
 ///
 /// Wheel filenames normalize the distribution name to lowercase with `-`, `.`,
 /// and `_` collapsed to `_`, so the canonical name is compared in that form.
-fn publish_wheel(artifact: &Path, canonical: &str, index: &Path) -> Result<()> {
+/// Wheels of the same package and version carrying an older build tag are
+/// removed now that the new build has succeeded.
+fn publish_wheel(artifact: &Path, canonical: &str, version: &Version, index: &Path) -> Result<()> {
     let file_name = artifact
         .file_name()
         .and_then(OsStr::to_str)
         .with_context(|| format!("built artifact {} has no filename", artifact.display()))?;
-    let expected = format!("{}-", canonical.replace('-', "_"));
+    let underscored = canonical.replace('-', "_");
+    let expected = format!("{underscored}-");
     ensure!(
         file_name.starts_with(&expected),
         "built wheel {file_name} does not start with the canonical package name {expected}"
     );
+    remove_stale_wheels(index, &format!("{underscored}-{version}-"))?;
     let destination = index.join(file_name);
-    if destination.exists() {
-        fs::remove_file(&destination)
-            .with_context(|| format!("removing stale wheel {}", destination.display()))?;
-    }
     fs::rename(artifact, &destination)
         .with_context(|| format!("moving {} to {}", artifact.display(), destination.display()))
+}
+
+/// Remove every wheel in `index` whose name starts with `prefix`.
+///
+/// The prefix names one package at one version, so it covers wheels built under
+/// any earlier build tag.
+fn remove_stale_wheels(index: &Path, prefix: &str) -> Result<()> {
+    for path in matching_wheels(index, prefix)? {
+        fs::remove_file(&path)
+            .with_context(|| format!("removing stale wheel {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Explain why `name` is in the build order, using the graph's edges.
@@ -430,6 +527,8 @@ struct BuildOrderEntry {
     source_provider: String,
     /// Why the package is in the order.
     why: String,
+    /// Whether the wheel was reused from the flat index instead of built.
+    reused: bool,
 }
 
 /// Replace the build order file with `entries`.

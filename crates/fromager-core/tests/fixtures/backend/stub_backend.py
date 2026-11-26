@@ -3,6 +3,7 @@
 import os
 import re
 import tomllib
+import zipfile
 
 FAIL_ENV = "STUB_BACKEND_FAIL"
 RETURN_ENV = "STUB_BACKEND_RETURN"
@@ -47,10 +48,24 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     print("stub backend: building wheel")
     _maybe_fail()
     name, version = _project_metadata()
-    filename = os.environ.get(RETURN_ENV) or f"{_dist_name(name)}-{version}-py3-none-any.whl"
+    dist = _dist_name(name)
+    filename = os.environ.get(RETURN_ENV) or f"{dist}-{version}-py3-none-any.whl"
     if RETURN_ENV not in os.environ:
-        with open(os.path.join(wheel_directory, filename), "w", encoding="utf-8") as fh:
-            fh.write("stub wheel\n")
+        # A valid zip wheel: the build stage unpacks and repacks it to add the
+        # build tag, so the archive and its .dist-info must be well formed.
+        path = os.path.join(wheel_directory, filename)
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(f"{dist}/__init__.py", "")
+            archive.writestr(
+                f"{dist}-{version}.dist-info/METADATA",
+                f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n",
+            )
+            archive.writestr(
+                f"{dist}-{version}.dist-info/WHEEL",
+                "Wheel-Version: 1.0\nGenerator: stub\nRoot-Is-Purelib: true\n"
+                "Tag: py3-none-any\n",
+            )
+            archive.writestr(f"{dist}-{version}.dist-info/RECORD", "")
     return filename
 
 

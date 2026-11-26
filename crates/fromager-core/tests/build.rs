@@ -174,7 +174,8 @@ async fn test_build_stub_package_hermetic() {
     // Assert: the canonical wheel landed in the flat index and the sdist was
     // built into work/sdists-built/.
     assert!(
-        work.join("index/stub_pkg-1.0.0-py3-none-any.whl").is_file(),
+        work.join("index/stub_pkg-1.0.0-0-py3-none-any.whl")
+            .is_file(),
         "the built wheel must land in the flat index under its canonical name"
     );
     assert!(
@@ -230,11 +231,15 @@ async fn test_build_offline_uses_cache() {
     let settings = hermetic_settings();
     build(work, &settings, None, false).await.unwrap();
 
-    // Act: build again with offline mode enabled.
+    // Act: drop the built wheel so the next run rebuilds, then build offline.
+    fs::remove_file(work.join("index/stub_pkg-1.0.0-0-py3-none-any.whl")).unwrap();
     build(work, &settings, None, true).await.unwrap();
 
     // Assert: the offline run still produced the wheel and one order entry.
-    assert!(work.join("index/stub_pkg-1.0.0-py3-none-any.whl").is_file());
+    assert!(
+        work.join("index/stub_pkg-1.0.0-0-py3-none-any.whl")
+            .is_file()
+    );
     assert_eq!(read_build_order(work).len(), 1);
 }
 
@@ -266,7 +271,10 @@ async fn test_build_env_applied() {
         .unwrap();
 
     // Assert
-    assert!(work.join("index/stub_pkg-1.0.0-py3-none-any.whl").is_file());
+    assert!(
+        work.join("index/stub_pkg-1.0.0-0-py3-none-any.whl")
+            .is_file()
+    );
 }
 
 #[tokio::test]
@@ -312,7 +320,7 @@ async fn test_build_separator_free_sdist_keeps_downloaded_archive() {
         downloaded,
         "the artifact must not let the rebuilt sdist shadow the verified download"
     );
-    assert!(artifact.join("six-1.0.0-py3-none-any.whl").is_file());
+    assert!(artifact.join("six-1.0.0-0-py3-none-any.whl").is_file());
 }
 
 #[tokio::test]
@@ -344,6 +352,6 @@ async fn test_build_order_dependency_first() {
     assert_eq!(entries[0]["why"], "dependency of stub-a");
     assert_eq!(entries[1]["req"], "stub-a==1.0.0");
     assert_eq!(entries[1]["why"], "top-level");
-    assert!(work.join("index/stub_a-1.0.0-py3-none-any.whl").is_file());
-    assert!(work.join("index/stub_b-1.0.0-py3-none-any.whl").is_file());
+    assert!(work.join("index/stub_a-1.0.0-0-py3-none-any.whl").is_file());
+    assert!(work.join("index/stub_b-1.0.0-0-py3-none-any.whl").is_file());
 }

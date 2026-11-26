@@ -19,8 +19,8 @@ use tempfile::TempDir;
 
 /// The stub project resolved by the local index.
 const PIN: &str = "stub-pkg==1.0.0";
-/// Wheel produced by the stub backend.
-const WHEEL: &str = "stub_pkg-1.0.0-py3-none-any.whl";
+/// Wheel produced by the stub backend and tagged by the build stage.
+const WHEEL: &str = "stub_pkg-1.0.0-0-py3-none-any.whl";
 /// Source distribution produced by the stub backend.
 const BUILT_SDIST: &str = "stub_pkg-1.0.0.tar.gz";
 

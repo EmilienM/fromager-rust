@@ -17,8 +17,8 @@ mod tests {
 
     /// Version pinned by the plan-stage `uv.lock` fixture.
     const PIN: &str = "flit_core==4.2.0";
-    /// Wheel expected in the artifact directory.
-    const WHEEL: &str = "flit_core-4.2.0-py3-none-any.whl";
+    /// Wheel expected in the artifact directory, tagged with build tag 0.
+    const WHEEL: &str = "flit_core-4.2.0-0-py3-none-any.whl";
 
     /// Locate the `fromage` binary built alongside the test harness.
     fn fromage_binary() -> PathBuf {
