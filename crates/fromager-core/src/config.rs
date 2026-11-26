@@ -9,6 +9,8 @@ use pep440_rs::Version;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::source::SourceResolver;
+
 /// A package index: a short name and the URL of its simple API.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,21 +78,16 @@ impl Default for Settings {
     }
 }
 
-/// Where a package's source distribution comes from.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SourceProvider {
-    /// Build from the source distribution published on PyPI.
-    #[default]
-    PypiSdist,
-}
-
-/// Source configuration for a package.
+/// Per-variant overrides for a package.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct SourceConfig {
-    /// Provider used to obtain the source distribution.
-    pub provider: SourceProvider,
+pub struct VariantSettings {
+    /// Source resolver override for this variant.
+    ///
+    /// It wins over the package-level `source:`, matching fromager's
+    /// precedence. Legacy variant fields (`env`, `pre_built`, and so on) land
+    /// with the legacy settings surface.
+    pub source: Option<SourceResolver>,
 }
 
 /// Per-package build options.
@@ -114,8 +111,14 @@ pub struct PackageBuildOptions {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PackageSettings {
-    /// Source configuration for the package.
-    pub source: SourceConfig,
+    /// Package-level source resolver.
+    ///
+    /// `None` keeps the default `pypi-sdist` behavior. The resolved profile is
+    /// invalid when it names a provider without its required fields; see
+    /// [`PackageSettings::validate`].
+    pub source: Option<SourceResolver>,
+    /// Per-variant overrides, keyed by variant name.
+    pub variants: BTreeMap<String, VariantSettings>,
     /// Scheduling options for the package's build.
     pub build_options: PackageBuildOptions,
     /// Extra environment variables set when building the package.
@@ -132,6 +135,30 @@ pub struct PackageSettings {
     /// Each entry bumps the package's build tag; the key ignores a local
     /// version suffix, so `1.0.0` covers `1.0.0+local.1`.
     pub changelog: BTreeMap<String, Vec<String>>,
+}
+
+impl PackageSettings {
+    /// Validate the source profiles the settings configure.
+    ///
+    /// Profile validation runs after deserialization because the checks span
+    /// fields whose required-ness depends on the provider. Cross-field
+    /// exclusivity between `source:` and the legacy source settings lands with
+    /// those settings.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(source) = &self.source {
+            source
+                .validate()
+                .context("validating the package-level source")?;
+        }
+        for (name, variant) in &self.variants {
+            if let Some(source) = &variant.source {
+                source
+                    .validate()
+                    .with_context(|| format!("validating the source of variant `{name}`"))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Compute the build tag for `version`.
@@ -198,7 +225,11 @@ pub fn load_package_settings(dir: &Path, canonical_name: &str) -> Result<Package
     if !path.exists() {
         return Ok(PackageSettings::default());
     }
-    load_yaml_or_default(&path)
+    let settings: PackageSettings = load_yaml_or_default(&path)?;
+    settings
+        .validate()
+        .with_context(|| format!("parsing settings file {}", path.display()))?;
+    Ok(settings)
 }
 
 /// Read `path` as YAML, falling back to `T::default()` for an empty file.

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use fromager_core::config::Settings;
 use fromager_core::plan::{Plan, PlanMode, PlanPackage, write_plan};
-use fromager_core::prepare::{download_with_digest, prepare, read_build_system};
+use fromager_core::prepare::{download_with_digest, prepare, read_build_system, stage_source};
 use pep440_rs::Version;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -166,4 +166,55 @@ async fn test_prepare_end_to_end_local() {
     assert_eq!(meta["sdist_sha256"], digest);
     assert_eq!(meta["build_system"]["requires"], serde_json::json!([]));
     assert_eq!(meta["build_system"]["backend"], "setuptools.build_meta");
+}
+
+/// A plan package whose source URL is `url`.
+fn planned_package(url: &str) -> PlanPackage {
+    PlanPackage {
+        name: "demo".to_owned(),
+        version: "1.0.0".parse::<Version>().unwrap(),
+        sdist_url: url.to_owned(),
+        sdist_sha256: "0".repeat(64),
+        requires: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn test_stage_source_reports_git_checkout_not_implemented() {
+    // Arrange: a self-contained git URL.
+    let work = tempfile::tempdir().unwrap();
+    let package = planned_package("git+https://github.com/org/repo@refs/tags/v1.0.0");
+    let source_dir = work.path().join("sources/demo-1.0.0");
+
+    // Act
+    let err = stage_source(work.path(), &package, &source_dir)
+        .await
+        .expect_err("git checkouts land in a later task");
+
+    // Assert: the error is actionable and names the unsupported kind.
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("git checkout") && message.contains("not implemented"),
+        "got: {message}"
+    );
+}
+
+#[tokio::test]
+async fn test_stage_source_reports_prebuilt_wheel_not_implemented() {
+    // Arrange: a wheel URL resolved by a prebuilt provider.
+    let work = tempfile::tempdir().unwrap();
+    let package = planned_package("https://files.test/demo-1.0.0-py3-none-any.whl");
+    let source_dir = work.path().join("sources/demo-1.0.0");
+
+    // Act
+    let err = stage_source(work.path(), &package, &source_dir)
+        .await
+        .expect_err("prebuilt wheels land in a later task");
+
+    // Assert
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("prebuilt wheel") && message.contains("not implemented"),
+        "got: {message}"
+    );
 }

@@ -12,6 +12,7 @@ pub mod plan;
 pub mod prepare;
 pub mod requirements;
 mod scheduler;
+pub mod source;
 pub mod unpack;
 pub(crate) mod uv;
 pub mod vendor;

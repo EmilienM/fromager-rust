@@ -131,6 +131,9 @@ struct PlanArgs {
     /// Per-package settings directory (accepted for adapter symmetry; unused in M0).
     #[arg(long)]
     settings_dir: Option<PathBuf>,
+    /// Build variant; overrides the variant from the settings file.
+    #[arg(long)]
+    variant: Option<String>,
     /// Constraint file in pip format; may be repeated.
     #[arg(short = 'c', long = "constraint")]
     constraints: Vec<PathBuf>,
@@ -159,6 +162,9 @@ struct PrepareArgs {
     /// Directory holding per-package patches.
     #[arg(long)]
     patches_dir: Option<PathBuf>,
+    /// Build variant; overrides the variant from the settings file.
+    #[arg(long)]
+    variant: Option<String>,
     /// Work directory shared by all stages.
     #[arg(long, default_value = "work")]
     work_dir: PathBuf,
@@ -179,6 +185,9 @@ struct BuildArgs {
     /// patches are applied during prepare).
     #[arg(long)]
     patches_dir: Option<PathBuf>,
+    /// Build variant; overrides the variant from the settings file.
+    #[arg(long)]
+    variant: Option<String>,
     /// Work directory shared by all stages.
     #[arg(long, default_value = "work")]
     work_dir: PathBuf,
@@ -226,6 +235,9 @@ struct RunArgs {
     /// Directory holding per-package patches.
     #[arg(long)]
     patches_dir: Option<PathBuf>,
+    /// Build variant; overrides the variant from the settings file.
+    #[arg(long)]
+    variant: Option<String>,
     /// Work directory shared by all stages.
     #[arg(long, default_value = "work")]
     work_dir: PathBuf,
@@ -268,6 +280,9 @@ struct BootstrapArgs {
     /// warning and the package is rebuilt.
     #[arg(long, value_name = "URL")]
     cache_wheel_server_url: Option<String>,
+    /// Build variant; overrides the variant from the settings file.
+    #[arg(long)]
+    variant: Option<String>,
     /// Work directory shared by all stages.
     #[arg(long, default_value = "work-dir")]
     work_dir: PathBuf,
@@ -372,7 +387,8 @@ fn exit_code(outcome: &Result<BuildOutcome>) -> u8 {
 /// Run the plan stage.
 async fn run_plan(args: PlanArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
     let settings_file = global.settings_file(args.settings_file.as_deref());
-    let settings = load_cli_settings(settings_file.as_deref())?;
+    let mut settings = load_cli_settings(settings_file.as_deref())?;
+    apply_variant(&mut settings, args.variant.as_deref());
     let settings_dir = global.settings_dir(args.settings_dir.as_deref());
     ensure_settings_dir(settings_dir.as_deref())?;
     let constraints = load_constraints(&global.constraints(&args.constraints))?;
@@ -388,7 +404,8 @@ async fn run_plan(args: PlanArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
 /// Run the prepare stage.
 async fn run_prepare(args: PrepareArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
     let settings_file = global.settings_file(args.settings_file.as_deref());
-    let settings = load_cli_settings(settings_file.as_deref())?;
+    let mut settings = load_cli_settings(settings_file.as_deref())?;
+    apply_variant(&mut settings, args.variant.as_deref());
     let settings_dir = global.settings_dir(args.settings_dir.as_deref());
     ensure_settings_dir(settings_dir.as_deref())?;
     let patches_dir = global.patches_dir(args.patches_dir.as_deref());
@@ -400,7 +417,8 @@ async fn run_prepare(args: PrepareArgs, global: &GlobalArgs) -> Result<BuildOutc
 /// Run the build stage.
 async fn run_build(args: BuildArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
     let settings_file = global.settings_file(args.settings_file.as_deref());
-    let settings = load_cli_settings(settings_file.as_deref())?;
+    let mut settings = load_cli_settings(settings_file.as_deref())?;
+    apply_variant(&mut settings, args.variant.as_deref());
     let settings_dir = global.settings_dir(args.settings_dir.as_deref());
     ensure_settings_dir(settings_dir.as_deref())?;
     let patches_dir = global.patches_dir(args.patches_dir.as_deref());
@@ -471,7 +489,8 @@ fn print_rows(rows: &[VersionRow]) -> Result<()> {
 /// unchanged so the composite propagates exit code 3.
 async fn run_pipeline(args: RunArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
     let settings_file = global.settings_file(args.settings_file.as_deref());
-    let settings = load_cli_settings(settings_file.as_deref())?;
+    let mut settings = load_cli_settings(settings_file.as_deref())?;
+    apply_variant(&mut settings, args.variant.as_deref());
     let settings_dir = global.settings_dir(args.settings_dir.as_deref());
     ensure_settings_dir(settings_dir.as_deref())?;
     let patches_dir = global.patches_dir(args.patches_dir.as_deref());
@@ -522,7 +541,8 @@ async fn run_pipeline(args: RunArgs, global: &GlobalArgs) -> Result<BuildOutcome
 /// collector requires a wheel for every planned package.
 async fn run_bootstrap(args: BootstrapArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
     let settings_file = global.settings_file(None);
-    let settings = load_cli_settings(settings_file.as_deref())?;
+    let mut settings = load_cli_settings(settings_file.as_deref())?;
+    apply_variant(&mut settings, args.variant.as_deref());
     let settings_dir = global.settings_dir(None);
     ensure_settings_dir(settings_dir.as_deref())?;
     let patches_dir = global.patches_dir(None);
@@ -612,6 +632,13 @@ fn ensure_patches_dir(dir: Option<&Path>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Apply a stage's `--variant` flag, which overrides the settings file.
+fn apply_variant(settings: &mut Settings, variant: Option<&str>) {
+    if let Some(variant) = variant {
+        settings.variant = variant.to_owned();
+    }
 }
 
 /// Load settings from an explicit file, the default file, or the defaults.
@@ -743,5 +770,43 @@ mod tests {
             global.settings_file(args.settings_file.as_deref()),
             Some(PathBuf::from("stage.yaml"))
         );
+    }
+
+    #[test]
+    fn test_variant_flag_overrides_the_settings_variant() {
+        // Arrange: the settings carry one variant.
+        let mut settings = Settings::default();
+
+        // Act: the CLI flag overrides it, and an absent flag leaves it alone.
+        apply_variant(&mut settings, Some("cuda"));
+        assert_eq!(settings.variant, "cuda");
+        apply_variant(&mut settings, None);
+
+        // Assert
+        assert_eq!(settings.variant, "cuda");
+    }
+
+    #[test]
+    fn test_variant_flag_parses_on_every_settings_stage() {
+        // Arrange and act: plan, prepare, build, run, and bootstrap accept it.
+        for stage in ["plan", "prepare", "build", "run", "bootstrap"] {
+            let mut arguments = vec!["fromager", stage, "--variant", "cuda"];
+            if matches!(stage, "plan" | "run" | "bootstrap") {
+                arguments.push("pkg==1.0");
+            }
+            let parsed = Cli::try_parse_from(arguments);
+            let cli = parsed.unwrap_or_else(|err| panic!("{stage} must accept --variant: {err}"));
+            let variant = match cli.command {
+                Command::Plan(args) => args.variant,
+                Command::Prepare(args) => args.variant,
+                Command::Build(args) => args.variant,
+                Command::Run(args) => args.variant,
+                Command::Bootstrap(args) => args.variant,
+                other => panic!("unexpected command for {stage}: {other:?}"),
+            };
+
+            // Assert
+            assert_eq!(variant.as_deref(), Some("cuda"), "stage {stage}");
+        }
     }
 }

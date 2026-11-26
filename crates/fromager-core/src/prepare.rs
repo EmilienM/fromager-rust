@@ -14,6 +14,7 @@ use crate::config::Settings;
 use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
 use crate::plan::{Plan, PlanPackage, read_plan, resolved_versions, verify_uv};
 use crate::requirements::canonicalize;
+use crate::source::{DownloadedSource, SourceKind};
 use crate::unpack::unpack_archive;
 use crate::uv::{
     UV_CACHE_DIR, filtered_parent_env, index_args_with_cache, installed_versions, uv_env,
@@ -399,6 +400,66 @@ fn apply_patch(patch: &Path, source_dir: &Path, package: &str, version: &Version
     Ok(())
 }
 
+/// Download and stage a planned package's source into `source_dir`.
+///
+/// The download kind comes from the self-contained URL produced by resolution,
+/// so the resolve and download steps can run in separate commands. Archive
+/// kinds reuse the digest-verified unpack path. Git checkouts and prebuilt
+/// wheels are staged by later tasks and currently fail with an actionable
+/// error instead of silently downloading something unusable.
+pub async fn stage_source(
+    work_dir: &Path,
+    package: &PlanPackage,
+    source_dir: &Path,
+) -> Result<DownloadedSource> {
+    let kind = SourceKind::from_url(&package.sdist_url)?;
+    match kind {
+        SourceKind::Sdist | SourceKind::Tarball => {
+            stage_archive(work_dir, package, source_dir, kind).await
+        }
+        SourceKind::GitCheckout => bail!(
+            "git checkout sources are not implemented yet: cannot stage {} {}",
+            package.name,
+            package.version
+        ),
+        SourceKind::PrebuiltWheel => bail!(
+            "prebuilt wheel sources are not implemented yet: cannot stage {} {}",
+            package.name,
+            package.version
+        ),
+    }
+}
+
+/// Download, verify, and unpack an archive source into `source_dir`.
+async fn stage_archive(
+    work_dir: &Path,
+    package: &PlanPackage,
+    source_dir: &Path,
+    kind: SourceKind,
+) -> Result<DownloadedSource> {
+    let id = format!("{}-{}", package.name, package.version);
+    let extension = sdist_extension(&package.sdist_url)?;
+    let archive = work_dir.join(SDISTS_DIR).join(format!("{id}{extension}"));
+    download_with_digest(&package.sdist_url, &package.sdist_sha256, &archive).await?;
+
+    let staging = work_dir.join(format!(".unpack-{id}"));
+    if staging.exists() {
+        fs::remove_dir_all(&staging).with_context(|| format!("removing {}", staging.display()))?;
+    }
+    let unpacked = unpack_archive(&archive, &staging)?;
+    if source_dir.exists() {
+        fs::remove_dir_all(source_dir)
+            .with_context(|| format!("removing {}", source_dir.display()))?;
+    }
+    fs::rename(&unpacked, source_dir)
+        .with_context(|| format!("moving {} to {}", unpacked.display(), source_dir.display()))?;
+    fs::remove_dir(&staging).with_context(|| format!("removing {}", staging.display()))?;
+    Ok(DownloadedSource {
+        path: archive,
+        kind,
+    })
+}
+
 /// Download, unpack, and prepare the build environment of one package.
 ///
 /// When the build system declares requirements, they are installed and recorded
@@ -413,23 +474,8 @@ async fn prepare_package(
     graph: &mut BuildGraph,
 ) -> Result<()> {
     let id = format!("{}-{}", package.name, package.version);
-    let extension = sdist_extension(&package.sdist_url)?;
-    let archive = work_dir.join(SDISTS_DIR).join(format!("{id}{extension}"));
-    download_with_digest(&package.sdist_url, &package.sdist_sha256, &archive).await?;
-
     let source_dir = work_dir.join(SOURCES_DIR).join(&id);
-    let staging = work_dir.join(format!(".unpack-{id}"));
-    if staging.exists() {
-        fs::remove_dir_all(&staging).with_context(|| format!("removing {}", staging.display()))?;
-    }
-    let unpacked = unpack_archive(&archive, &staging)?;
-    if source_dir.exists() {
-        fs::remove_dir_all(&source_dir)
-            .with_context(|| format!("removing {}", source_dir.display()))?;
-    }
-    fs::rename(&unpacked, &source_dir)
-        .with_context(|| format!("moving {} to {}", unpacked.display(), source_dir.display()))?;
-    fs::remove_dir(&staging).with_context(|| format!("removing {}", staging.display()))?;
+    stage_source(work_dir, package, &source_dir).await?;
 
     apply_patches(patches_dir, &source_dir, &package.name, &package.version)?;
 

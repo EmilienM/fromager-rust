@@ -3,8 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use fromager_core::config::{
-    IndexConfig, PackageSettings, Settings, SourceProvider, load_package_settings, load_settings,
+    IndexConfig, PackageSettings, Settings, load_package_settings, load_settings,
 };
+use fromager_core::source::{SourceResolver, effective_source};
 
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config")
@@ -111,7 +112,8 @@ fn test_package_settings_default_when_missing() {
 
     // Assert
     assert_eq!(settings, PackageSettings::default());
-    assert_eq!(settings.source.provider, SourceProvider::PypiSdist);
+    assert!(settings.source.is_none());
+    assert_eq!(effective_source(&settings, "cpu").provider(), "pypi-sdist");
     assert!(settings.env.is_empty());
 }
 
@@ -124,7 +126,10 @@ fn test_package_settings_env_and_source() {
     let settings = load_package_settings(&dir, "demo").expect("package settings must load");
 
     // Assert
-    assert_eq!(settings.source.provider, SourceProvider::PypiSdist);
+    assert!(matches!(
+        settings.source,
+        Some(SourceResolver::PypiSdist { .. })
+    ));
     assert_eq!(
         settings.env,
         BTreeMap::from([("FOO".to_owned(), "bar".to_owned())])
