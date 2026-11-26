@@ -10,13 +10,14 @@ This is a rewrite, not a port: fromager's architecture is not carried over where
 
 ## How it works
 
-One binary, four resumable stages, plus a composite:
+One binary, four resumable stages, a composite, and package inspection commands:
 
 - `fromager plan` resolves the full dependency closure from index metadata (via `uv lock`) into a locked `plan.lock` and build graph. Incompatibilities surface in seconds, not after hours of compilation.
 - `fromager prepare` downloads and digest-verifies sdists, unpacks them safely, applies per-package patches, vendors Rust crates for offline builds, and creates per-package `uv` venvs with build requirements.
 - `fromager build` drives PEP 517 hooks through a small stdlib-only Python shim, embeds fromager-compatible metadata into each wheel, stamps changelog-driven build tags, and can run fully offline against the vendored sources and the local flat index.
 - `fromager finish` collects the artifact directory with the built wheels, sdists, and `build-order.json`.
 - `fromager run` chains all four.
+- `fromager package list-versions --format json NAME` lists every published version of a distribution, the shape `fnd check-updates` consumes. Only the `json` format is implemented: an indented array of `package`, `version`, `upload_time`, `age_days`, and `cooldown` string fields.
 
 `uv` runs as a subprocess inside the build sandbox for resolution, venvs, and installs. Settings indexes are the only package sources; there is no silent pypi.org fallback.
 

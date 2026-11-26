@@ -466,6 +466,7 @@ dependencies = [
  "clap",
  "flate2",
  "fromager-core",
+ "serde_json",
  "sha2",
  "tar",
  "tempfile",

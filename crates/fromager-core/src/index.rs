@@ -1,12 +1,12 @@
 //! Client for the PEP 691 JSON simple index.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use pep440_rs::Version;
 use reqwest::header::ACCEPT;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::IndexConfig;
 use crate::requirements::canonicalize;
@@ -19,6 +19,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const ATTEMPTS: usize = 2;
 /// Archive extensions used by source distributions.
 const SDIST_EXTENSIONS: [&str; 5] = [".tar.gz", ".tar.bz2", ".tar.xz", ".zip", ".tgz"];
+/// Extension of a built distribution.
+const WHEEL_EXTENSION: &str = ".whl";
+/// Number of seconds in one day.
+const SECONDS_PER_DAY: i64 = 86_400;
 
 /// A source distribution selected from an index.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +51,154 @@ struct SimpleFile {
     /// Carried by the PyPI JSON API; PEP 691 servers usually omit it.
     #[serde(default)]
     packagetype: Option<String>,
+    /// ISO 8601 UTC upload timestamp; PEP 691 servers may omit it.
+    #[serde(rename = "upload-time", default)]
+    upload_time: Option<String>,
+}
+
+/// A candidate file from a simple index, reduced to the fields version
+/// listing needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexFile {
+    /// File name as published on the index.
+    pub filename: String,
+    /// Version parsed from the file name.
+    pub version: Version,
+    /// `upload-time` from the index, when present and valid.
+    pub upload_time: Option<UploadTime>,
+}
+
+/// A UTC instant at second precision.
+///
+/// PEP 691 upload times carry sub-second precision, which neither the minute
+/// formatted output nor the day count can observe, so it is discarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UploadTime {
+    epoch_seconds: i64,
+}
+
+impl UploadTime {
+    /// Parse a PEP 691 `upload-time` value.
+    ///
+    /// Accepts ISO 8601 `YYYY-MM-DDTHH:MM:SS`, an optional fractional second,
+    /// and an optional UTC designator (`Z`, `+HH:MM`, or `-HH:MM`). A value
+    /// without a designator is treated as UTC. Returns `None` for any other
+    /// shape, so a malformed server value becomes an unknown upload time.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (date, time) = text.split_once('T')?;
+        let (year, month, day) = parse_date(date)?;
+        let (hour, minute, second, offset_seconds) = parse_time(time)?;
+        let local_seconds = days_from_civil(year, month, day) * SECONDS_PER_DAY
+            + i64::from(hour) * 3_600
+            + i64::from(minute) * 60
+            + i64::from(second);
+        Some(Self {
+            epoch_seconds: local_seconds - i64::from(offset_seconds),
+        })
+    }
+
+    /// The current UTC time at second precision.
+    pub fn now() -> Self {
+        let epoch_seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs() as i64);
+        Self { epoch_seconds }
+    }
+
+    /// Whole days from `earlier` to `self`.
+    ///
+    /// Truncates toward negative infinity, matching Python's
+    /// `datetime.timedelta.days`.
+    pub fn days_since(self, earlier: Self) -> i64 {
+        (self.epoch_seconds - earlier.epoch_seconds).div_euclid(SECONDS_PER_DAY)
+    }
+
+    /// Format as `%Y-%m-%d %H:%M` in UTC.
+    pub fn minute_string(self) -> String {
+        let days = self.epoch_seconds.div_euclid(SECONDS_PER_DAY);
+        let seconds_of_day = self.epoch_seconds.rem_euclid(SECONDS_PER_DAY);
+        let (year, month, day) = civil_from_days(days);
+        let hour = seconds_of_day / 3_600;
+        let minute = (seconds_of_day % 3_600) / 60;
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+    }
+}
+
+/// One row of `package list-versions --format json`.
+///
+/// Every value is a string, matching fromager's output. Field order is the
+/// serialized key order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VersionRow {
+    /// Distribution name, as looked up.
+    pub package: String,
+    /// Version in canonical PEP 440 form.
+    pub version: String,
+    /// Latest file upload time, `%Y-%m-%d %H:%M`, or empty when unknown.
+    pub upload_time: String,
+    /// Whole days from the upload time to now, or empty when unknown.
+    pub age_days: String,
+    /// Cooldown status; always empty in M2, which has no cooldown policy.
+    pub cooldown: String,
+}
+
+/// Parse every sdist and wheel in a PEP 691 response for `canonical_name`.
+///
+/// Files belonging to another project, files that are neither sdist nor
+/// wheel, and files whose version is not valid PEP 440 are skipped. A
+/// malformed `upload-time` leaves that file's time unknown.
+pub fn parse_files(body: &str, canonical_name: &str) -> Result<Vec<IndexFile>> {
+    let index: SimpleIndex = serde_json::from_str(body)
+        .with_context(|| format!("parsing simple index response for {canonical_name}"))?;
+    let mut files = Vec::new();
+    for file in &index.files {
+        let version = if is_sdist(file) {
+            sdist_version(&file.filename, canonical_name)
+        } else {
+            wheel_version(&file.filename, canonical_name)
+        };
+        let Some(version) = version else {
+            continue;
+        };
+        files.push(IndexFile {
+            filename: file.filename.clone(),
+            version,
+            upload_time: file.upload_time.as_deref().and_then(UploadTime::parse),
+        });
+    }
+    Ok(files)
+}
+
+/// Group `files` by version and build ascending rows.
+///
+/// The upload time of a version is the latest across all of its files.
+/// `age_days` counts whole days from that time to `reference`. Both are empty
+/// when the version has no known upload time.
+pub fn version_rows(package: &str, files: &[IndexFile], reference: UploadTime) -> Vec<VersionRow> {
+    let mut by_version: BTreeMap<Version, Option<UploadTime>> = BTreeMap::new();
+    for file in files {
+        let entry = by_version.entry(file.version.clone()).or_default();
+        *entry = match (*entry, file.upload_time) {
+            (Some(current), Some(candidate)) => Some(current.max(candidate)),
+            (current, candidate) => current.or(candidate),
+        };
+    }
+    by_version
+        .into_iter()
+        .map(|(version, upload_time)| VersionRow {
+            package: package.to_owned(),
+            version: version.to_string(),
+            upload_time: upload_time.map_or_else(String::new, UploadTime::minute_string),
+            age_days: upload_time
+                .map_or_else(String::new, |time| reference.days_since(time).to_string()),
+            cooldown: String::new(),
+        })
+        .collect()
+}
+
+/// Render version rows as the indented JSON array `list-versions` prints.
+pub fn rows_to_json(rows: &[VersionRow]) -> Result<String> {
+    serde_json::to_string_pretty(rows).context("serializing version rows")
 }
 
 /// Select the source distribution for `version` from a simple index response.
@@ -120,6 +272,149 @@ fn sdist_version(filename: &str, canonical_name: &str) -> Option<Version> {
     None
 }
 
+/// Parse the version from a wheel file name.
+///
+/// PEP 427 names have the form `name-version(-build)?-python-abi-platform.whl`,
+/// so at least five dash-separated fields are required. The distribution name
+/// is escaped to `_`, which canonicalizes to the project name.
+fn wheel_version(filename: &str, canonical_name: &str) -> Option<Version> {
+    let stem = filename.strip_suffix(WHEEL_EXTENSION)?;
+    let mut parts = stem.split('-');
+    let name = parts.next()?;
+    let version = parts.next()?;
+    if stem.split('-').count() < 5 || canonicalize(name) != canonical_name {
+        return None;
+    }
+    version.parse().ok()
+}
+
+/// Parse `YYYY-MM-DD`.
+fn parse_date(date: &str) -> Option<(i64, u32, u32)> {
+    let mut parts = date.split('-');
+    let year = parts.next()?;
+    let month = parts.next()?;
+    let day = parts.next()?;
+    if parts.next().is_some()
+        || year.len() != 4
+        || month.len() != 2
+        || day.len() != 2
+        || !year.chars().all(|character| character.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: i64 = year.parse().ok()?;
+    let month: u32 = month.parse().ok()?;
+    let day: u32 = day.parse().ok()?;
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    Some((year, month, day))
+}
+
+/// Parse `HH:MM:SS`, an optional fractional second, and an optional UTC
+/// designator, returning the clock time and its offset in seconds.
+fn parse_time(time: &str) -> Option<(u32, u32, u32, i32)> {
+    let (time, offset_seconds) = if let Some(time) = time.strip_suffix('Z') {
+        (time, 0)
+    } else if let Some(position) = time.rfind(['+', '-']) {
+        (&time[..position], parse_offset(&time[position..])?)
+    } else {
+        (time, 0)
+    };
+    let (clock, fraction) = match time.split_once('.') {
+        Some((clock, fraction)) => (clock, Some(fraction)),
+        None => (time, None),
+    };
+    if let Some(fraction) = fraction
+        && (fraction.is_empty() || !fraction.chars().all(|character| character.is_ascii_digit()))
+    {
+        return None;
+    }
+    let mut parts = clock.split(':');
+    let hour = parts.next()?;
+    let minute = parts.next()?;
+    let second = parts.next()?;
+    if parts.next().is_some() || hour.len() != 2 || minute.len() != 2 || second.len() != 2 {
+        return None;
+    }
+    let hour: u32 = hour.parse().ok()?;
+    let minute: u32 = minute.parse().ok()?;
+    let second: u32 = second.parse().ok()?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    Some((hour, minute, second, offset_seconds))
+}
+
+/// Parse `+HH:MM` or `-HH:MM` into an offset in seconds.
+fn parse_offset(offset: &str) -> Option<i32> {
+    let sign = match offset.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let (hours, minutes) = offset[1..].split_once(':')?;
+    if hours.len() != 2 || minutes.len() != 2 {
+        return None;
+    }
+    let hours: i32 = hours.parse().ok()?;
+    let minutes: i32 = minutes.parse().ok()?;
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3_600 + minutes * 60))
+}
+
+/// Number of days in `month` of `year`.
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Whether `year` is a Gregorian leap year.
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// Days from the Unix epoch to `year-month-day`.
+///
+/// Howard Hinnant's `days_from_civil` algorithm, which is exact for the
+/// proleptic Gregorian calendar.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = (i64::from(month) + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// Inverse of [`days_from_civil`].
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let days = days + 719_468;
+    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month as u32, day as u32)
+}
+
 /// Client that looks up source distributions across ordered simple indexes.
 pub struct IndexClient {
     client: reqwest::Client,
@@ -155,6 +450,35 @@ impl IndexClient {
         }
         bail!(
             "no sdist found for {canonical_name} {version} in any configured index ({})",
+            failures.join("; ")
+        )
+    }
+
+    /// Fetch every sdist and wheel for `canonical_name`.
+    ///
+    /// Indexes are consulted in order and the first response with at least one
+    /// file wins. An empty result means the project publishes no versions on
+    /// any index that answered; an error means no index could be read.
+    pub async fn list_files(&self, canonical_name: &str) -> Result<Vec<IndexFile>> {
+        let mut failures = Vec::new();
+        let mut consulted = false;
+        for index in &self.indexes {
+            let url = format!("{}/{canonical_name}/", index.url.trim_end_matches('/'));
+            let result = match self.fetch(&url).await {
+                Ok(body) => parse_files(&body, canonical_name),
+                Err(err) => Err(err),
+            };
+            match result {
+                Ok(files) if !files.is_empty() => return Ok(files),
+                Ok(_) => consulted = true,
+                Err(err) => failures.push(format!("{}: {err:#}", index.name)),
+            }
+        }
+        if consulted {
+            return Ok(Vec::new());
+        }
+        bail!(
+            "no versions found for {canonical_name} in any configured index ({})",
             failures.join("; ")
         )
     }

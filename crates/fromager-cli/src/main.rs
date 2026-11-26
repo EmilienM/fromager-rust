@@ -3,15 +3,16 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Result, ensure};
-use clap::{Args, Parser, Subcommand};
+use anyhow::{Result, bail, ensure};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use fromager_core::build::{BuildOptions, BuildOutcome, PARTIAL_FAILURES_FILE, build_with_options};
 use fromager_core::config::{Settings, load_settings};
 use fromager_core::finish::finish;
 use fromager_core::graph::{BuildGraph, GRAPH_FILE};
+use fromager_core::index::{IndexClient, UploadTime, VersionRow, rows_to_json, version_rows};
 use fromager_core::plan::{Plan, resolve, verify_uv, write_plan};
 use fromager_core::prepare::prepare;
-use fromager_core::requirements::{Constraints, Pin, load_constraints, parse_pin};
+use fromager_core::requirements::{Constraints, Pin, canonicalize, load_constraints, parse_pin};
 
 #[cfg(feature = "e2e")]
 mod e2e;
@@ -44,6 +45,8 @@ enum Command {
     Finish(FinishArgs),
     /// Run plan, prepare, build, and finish in sequence.
     Run(RunArgs),
+    /// Inspect package versions and other package metadata.
+    Package(PackageArgs),
 }
 
 /// Arguments for the plan stage.
@@ -180,6 +183,43 @@ struct RunArgs {
     pins: Vec<String>,
 }
 
+/// Commands for inspecting packages.
+#[derive(Debug, Args)]
+struct PackageArgs {
+    #[command(subcommand)]
+    command: PackageCommand,
+}
+
+/// Package inspection commands.
+#[derive(Debug, Subcommand)]
+enum PackageCommand {
+    /// List every version of a package published on the configured indexes.
+    ListVersions(ListVersionsArgs),
+}
+
+/// Arguments for `package list-versions`.
+#[derive(Debug, Args)]
+struct ListVersionsArgs {
+    /// Warn and exit 0 instead of failing when no versions are found.
+    #[arg(long)]
+    ignore_no_versions: bool,
+    /// Output format.
+    ///
+    /// Only `json` is implemented: an array of rows with `package`, `version`,
+    /// `upload_time`, `age_days`, and `cooldown` string fields.
+    #[arg(long, value_enum, default_value = "json")]
+    format: OutputFormat,
+    /// Distribution name to look up.
+    name: String,
+}
+
+/// Formats accepted by `package list-versions`.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum OutputFormat {
+    /// Indented JSON array with one row per version.
+    Json,
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -189,6 +229,7 @@ async fn main() -> ExitCode {
         Command::Build(args) => run_build(args).await,
         Command::Finish(args) => run_finish(args).await,
         Command::Run(args) => run_pipeline(args).await,
+        Command::Package(args) => run_package(args).await,
     };
     match &outcome {
         Ok(BuildOutcome::PartialFailures(failures)) => eprintln!(
@@ -258,6 +299,47 @@ async fn run_build(args: BuildArgs) -> Result<BuildOutcome> {
 async fn run_finish(args: FinishArgs) -> Result<BuildOutcome> {
     finish(&args.work_dir, &args.artifact_dir).await?;
     Ok(BuildOutcome::Complete)
+}
+
+/// Run a package inspection command.
+async fn run_package(args: PackageArgs) -> Result<BuildOutcome> {
+    match args.command {
+        PackageCommand::ListVersions(args) => run_list_versions(args).await,
+    }
+}
+
+/// List the versions of one distribution published on the configured indexes.
+///
+/// The NAME is canonicalized before the index lookup. An index response with
+/// no candidate files is an error unless `--ignore-no-versions` is set, in
+/// which case a warning is printed to stderr, `[]` to stdout, and the command
+/// succeeds. M2 has no cooldown policy, so every `cooldown` value is empty.
+async fn run_list_versions(args: ListVersionsArgs) -> Result<BuildOutcome> {
+    let name = canonicalize(&args.name);
+    let settings = load_cli_settings(None)?;
+    let client = IndexClient::new(settings.indexes);
+    let files = client.list_files(&name).await?;
+
+    if files.is_empty() {
+        if !args.ignore_no_versions {
+            bail!("no versions found for {name}");
+        }
+        eprintln!("warning: no versions found for {name}");
+        print_rows(&[])?;
+        return Ok(BuildOutcome::Complete);
+    }
+
+    let rows = version_rows(&name, &files, UploadTime::now());
+    match args.format {
+        OutputFormat::Json => print_rows(&rows)?,
+    }
+    Ok(BuildOutcome::Complete)
+}
+
+/// Print version rows as the selected format, followed by a newline.
+fn print_rows(rows: &[VersionRow]) -> Result<()> {
+    println!("{}", rows_to_json(rows)?);
+    Ok(())
 }
 
 /// Run every stage in sequence, printing a one-line summary per stage.

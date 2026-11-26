@@ -1,9 +1,12 @@
-//! Tests for sdist selection from PEP 691 simple index responses.
+//! Tests for sdist selection and version listing from PEP 691 simple index
+//! responses.
 
 use std::fs;
 use std::path::Path;
 
-use fromager_core::index::select_sdist;
+use fromager_core::index::{
+    IndexFile, UploadTime, VersionRow, parse_files, rows_to_json, select_sdist, version_rows,
+};
 use fromager_core::requirements::canonicalize;
 use pep440_rs::Version;
 
@@ -93,5 +96,168 @@ fn test_select_sdist_no_sdist_errors() {
     assert!(
         message.contains("3.9.0"),
         "error must name the version, got: {message}"
+    );
+}
+
+#[test]
+fn test_parse_upload_time_formats_minutes_in_utc() {
+    // Arrange: PEP 691 timestamps plus malformed values.
+    let cases = [
+        ("2026-03-24T10:15:00.000000Z", Some("2026-03-24 10:15")),
+        ("2026-03-24T10:15:59.999999Z", Some("2026-03-24 10:15")),
+        ("2026-03-24T10:15:00", Some("2026-03-24 10:15")),
+        ("2026-03-24T10:15:00+02:00", Some("2026-03-24 08:15")),
+        ("2026-03-24T01:15:00-05:00", Some("2026-03-24 06:15")),
+        ("2024-02-29T00:00:00Z", Some("2024-02-29 00:00")),
+        ("2026-02-30T00:00:00Z", None),
+        ("2023-02-29T00:00:00Z", None),
+        ("2026-13-01T00:00:00Z", None),
+        ("2026-03-24 10:15:00Z", None),
+        ("", None),
+        ("not-a-time", None),
+    ];
+
+    // Act / Assert
+    for (input, expected) in cases {
+        let formatted = UploadTime::parse(input).map(UploadTime::minute_string);
+        assert_eq!(formatted.as_deref(), expected, "input {input:?}");
+    }
+}
+
+#[test]
+fn test_parse_files_reads_sdists_and_wheels_with_upload_times() {
+    // Arrange
+    let body = fixture("flit_core.json");
+    let name = canonicalize("flit_core");
+
+    // Act
+    let files = parse_files(&body, &name).unwrap();
+
+    // Assert: every sdist and wheel in the fixture is a candidate.
+    assert_eq!(files.len(), 9, "every sdist and wheel is a candidate");
+    let wheel = files
+        .iter()
+        .find(|file| file.filename == "flit_core-3.9.0-py3-none-any.whl")
+        .expect("the 3.9.0 wheel is a candidate");
+    assert_eq!(wheel.version, version("3.9.0"));
+    assert_eq!(
+        wheel.upload_time.map(UploadTime::minute_string).as_deref(),
+        Some("2023-05-14 14:48")
+    );
+    let sdist = files
+        .iter()
+        .find(|file| file.filename == "flit_core-3.19.0.tar.gz")
+        .expect("the 3.19.0 sdist is a candidate");
+    assert_eq!(sdist.version, version("3.19.0"));
+}
+
+#[test]
+fn test_parse_files_handles_wheel_build_tags_and_skips_other_files() {
+    // Arrange: a build-tagged wheel, a non-sdist/wheel artifact, and a file
+    // belonging to a different project.
+    let body = r#"{
+      "files": [
+        {
+          "filename": "demo_pkg-1.2.3-4-py3-none-any.whl",
+          "url": "https://pkg.test/demo_pkg-1.2.3-4-py3-none-any.whl",
+          "hashes": {},
+          "upload-time": "2024-01-02T03:04:05Z"
+        },
+        {
+          "filename": "demo_pkg-1.2.3.egg",
+          "url": "https://pkg.test/demo_pkg-1.2.3.egg",
+          "hashes": {},
+          "upload-time": "2024-01-02T03:04:05Z"
+        },
+        {
+          "filename": "other-9.9.9.tar.gz",
+          "url": "https://pkg.test/other-9.9.9.tar.gz",
+          "hashes": {},
+          "upload-time": "2024-01-02T03:04:05Z"
+        }
+      ]
+    }"#;
+    let name = canonicalize("demo_pkg");
+
+    // Act
+    let files = parse_files(body, &name).unwrap();
+
+    // Assert
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].filename, "demo_pkg-1.2.3-4-py3-none-any.whl");
+    assert_eq!(files[0].version, version("1.2.3"));
+}
+
+#[test]
+fn test_version_rows_sort_and_take_max_upload_time() {
+    // Arrange
+    let body = fixture("flit_core.json");
+    let files = parse_files(&body, &canonicalize("flit_core")).unwrap();
+    let reference = UploadTime::parse("2025-04-01T00:00:00Z").unwrap();
+
+    // Act
+    let rows = version_rows("flit-core", &files, reference);
+
+    // Assert: one row per version, ascending by PEP 440.
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.version.as_str())
+            .collect::<Vec<_>>(),
+        ["3.9.0rc1", "3.9.0", "3.10.0", "3.12.0", "3.19.0"]
+    );
+
+    // The 3.9.0 row uses the latest of its wheel, sdist, and zip times.
+    let row = |version: &str| rows.iter().find(|row| row.version == version).unwrap();
+    assert_eq!(row("3.9.0").upload_time, "2023-05-14 14:48");
+    assert_eq!(row("3.9.0").age_days, "687");
+    assert_eq!(row("3.9.0rc1").age_days, "701");
+    assert_eq!(row("3.19.0").age_days, "456");
+    assert_eq!(row("3.10.0").age_days, "151");
+    assert_eq!(row("3.12.0").age_days, "6");
+
+    // M2 has no cooldown policy, so the field is present but empty.
+    assert!(
+        rows.iter()
+            .all(|row| row.package == "flit-core" && row.cooldown.is_empty())
+    );
+}
+
+#[test]
+fn test_version_rows_without_upload_time_use_empty_strings() {
+    // Arrange
+    let files = vec![IndexFile {
+        filename: "demo-1.0.0.tar.gz".to_owned(),
+        version: version("1.0.0"),
+        upload_time: None,
+    }];
+    let reference = UploadTime::parse("2025-04-01T00:00:00Z").unwrap();
+
+    // Act
+    let rows = version_rows("demo", &files, reference);
+
+    // Assert
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].upload_time, "");
+    assert_eq!(rows[0].age_days, "");
+}
+
+#[test]
+fn test_rows_to_json_writes_indented_string_valued_array() {
+    // Arrange
+    let rows = vec![VersionRow {
+        package: "demo".to_owned(),
+        version: "1.0.0".to_owned(),
+        upload_time: "2024-01-02 03:04".to_owned(),
+        age_days: "5".to_owned(),
+        cooldown: String::new(),
+    }];
+
+    // Act
+    let json = rows_to_json(&rows).unwrap();
+
+    // Assert: indent=2 and fromager's key order.
+    assert_eq!(
+        json,
+        "[\n  {\n    \"package\": \"demo\",\n    \"version\": \"1.0.0\",\n    \"upload_time\": \"2024-01-02 03:04\",\n    \"age_days\": \"5\",\n    \"cooldown\": \"\"\n  }\n]"
     );
 }
