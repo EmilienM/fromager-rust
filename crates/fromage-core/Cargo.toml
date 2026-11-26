@@ -5,5 +5,7 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+pep440_rs.workspace = true
+pep508_rs.workspace = true
 serde.workspace = true
 serde_yaml_ng.workspace = true

@@ -1,0 +1,2 @@
+# flit-core must stay below 3.12
+flit-core<3.12
