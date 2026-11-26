@@ -7,6 +7,7 @@ use clap::{Args, Parser, Subcommand};
 use fromage_core::config::{Settings, load_settings};
 use fromage_core::graph::BuildGraph;
 use fromage_core::plan::{resolve, verify_uv, write_plan};
+use fromage_core::prepare::prepare;
 use fromage_core::requirements::{load_constraints, parse_pin};
 
 /// Settings file read when present.
@@ -25,6 +26,8 @@ struct Cli {
 enum Command {
     /// Resolve pins into `plan.lock` and `graph.json`.
     Plan(PlanArgs),
+    /// Download and unpack sources and create their build environments.
+    Prepare(PrepareArgs),
 }
 
 /// Arguments for the plan stage.
@@ -49,11 +52,28 @@ struct PlanArgs {
     pins: Vec<String>,
 }
 
+/// Arguments for the prepare stage.
+#[derive(Debug, Args)]
+struct PrepareArgs {
+    /// Global settings file.
+    ///
+    /// Defaults to `settings.yaml` when it exists, built-in settings otherwise.
+    #[arg(long)]
+    settings_file: Option<PathBuf>,
+    /// Per-package settings directory (accepted for adapter symmetry; unused in M0).
+    #[arg(long)]
+    settings_dir: Option<PathBuf>,
+    /// Work directory shared by all stages.
+    #[arg(long, default_value = "work")]
+    work_dir: PathBuf,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Plan(args) => run_plan(args).await,
+        Command::Prepare(args) => run_prepare(args).await,
     }
 }
 
@@ -83,6 +103,19 @@ async fn run_plan(args: PlanArgs) -> Result<()> {
         println!("{}=={}", package.name, package.version);
     }
     Ok(())
+}
+
+/// Run the prepare stage.
+async fn run_prepare(args: PrepareArgs) -> Result<()> {
+    let settings = load_cli_settings(args.settings_file.as_deref())?;
+    if let Some(dir) = &args.settings_dir {
+        ensure!(
+            dir.is_dir(),
+            "settings directory {} does not exist",
+            dir.display()
+        );
+    }
+    prepare(&args.work_dir, &settings).await
 }
 
 /// Load settings from an explicit file, the default file, or the defaults.

@@ -1,0 +1,315 @@
+//! Prepare stage: download and verify source distributions, unpack them,
+//! read their build system, and create a build virtual environment.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+
+use crate::config::Settings;
+use crate::plan::{PlanPackage, read_plan, verify_uv};
+use crate::unpack::unpack_archive;
+
+/// Name of the plan file read by the stage.
+const PLAN_FILE: &str = "plan.lock";
+/// Directory holding downloaded source archives.
+const SDISTS_DIR: &str = "sdists";
+/// Directory holding unpacked source trees.
+const SOURCES_DIR: &str = "sources";
+/// Directory holding build virtual environments.
+const VENVS_DIR: &str = "venvs";
+/// Directory holding per-package build metadata.
+const BUILD_META_DIR: &str = "build-meta";
+/// Directory holding uv's cache.
+const UV_CACHE_DIR: &str = "uv-cache";
+/// Flat directory of locally built wheels used as `--find-links`.
+const INDEX_DIR: &str = "index";
+/// Archive extensions understood by the unpack stage.
+const SDIST_EXTENSIONS: [&str; 4] = [".tar.gz", ".tgz", ".tar", ".zip"];
+/// Build requirements assumed when a source tree has no PEP 518 table.
+const LEGACY_REQUIRES: &str = "setuptools>=40.8.0";
+/// Build backend assumed when a source tree has no PEP 518 table.
+const LEGACY_BACKEND: &str = "setuptools.build_meta:__legacy__";
+
+/// The PEP 517 build system declared by a source tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildSystem {
+    /// Requirements needed to run the build backend.
+    pub requires: Vec<String>,
+    /// Dotted path of the build backend implementation.
+    pub backend: String,
+}
+
+/// Download `url` to `dest`, verifying its SHA-256 digest.
+///
+/// The digest is computed while streaming. A mismatch removes the partially
+/// written file and fails with both the expected and actual digests.
+pub async fn download_with_digest(
+    url: &str,
+    expected_sha256: &str,
+    dest: &Path,
+) -> Result<PathBuf> {
+    let client = reqwest::Client::new();
+    match download_and_hash(&client, url, dest).await {
+        Ok(actual) if actual.eq_ignore_ascii_case(expected_sha256) => Ok(dest.to_path_buf()),
+        Ok(actual) => {
+            remove_partial(dest).await;
+            bail!("sha256 mismatch for {url}: expected {expected_sha256}, actual {actual}");
+        }
+        Err(err) => {
+            remove_partial(dest).await;
+            Err(err)
+        }
+    }
+}
+
+/// Stream `url` into `dest` and return the hex-encoded digest of its content.
+async fn download_and_hash(client: &reqwest::Client, url: &str, dest: &Path) -> Result<String> {
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("creating directory {}", parent.display()))?;
+    }
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("requesting {url}"))?
+        .error_for_status()
+        .with_context(|| format!("requesting {url}"))?;
+    let mut file = tokio::fs::File::create(dest)
+        .await
+        .with_context(|| format!("creating {}", dest.display()))?;
+    let mut hasher = Sha256::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .with_context(|| format!("downloading {url}"))?
+    {
+        hasher.update(&chunk);
+        file.write_all(&chunk)
+            .await
+            .with_context(|| format!("writing {}", dest.display()))?;
+    }
+    file.flush()
+        .await
+        .with_context(|| format!("writing {}", dest.display()))?;
+    Ok(hex(&hasher.finalize()))
+}
+
+/// Remove a partially downloaded file, ignoring a missing file.
+async fn remove_partial(dest: &Path) {
+    let _ = tokio::fs::remove_file(dest).await;
+}
+
+/// Render bytes as lowercase hexadecimal.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Read the PEP 517 build system from `source_dir`.
+///
+/// A source tree without a `pyproject.toml` or without a `[build-system]`
+/// table falls back to the legacy setuptools assumption.
+pub fn read_build_system(source_dir: &Path) -> Result<BuildSystem> {
+    let pyproject = source_dir.join("pyproject.toml");
+    if !pyproject.exists() {
+        return Ok(legacy_build_system());
+    }
+    let contents = fs::read_to_string(&pyproject)
+        .with_context(|| format!("reading {}", pyproject.display()))?;
+    let project: PyProject =
+        toml::from_str(&contents).with_context(|| format!("parsing {}", pyproject.display()))?;
+    let Some(table) = project.build_system else {
+        return Ok(legacy_build_system());
+    };
+    Ok(BuildSystem {
+        requires: table
+            .requires
+            .unwrap_or_else(|| vec![LEGACY_REQUIRES.to_owned()]),
+        backend: table
+            .build_backend
+            .unwrap_or_else(|| LEGACY_BACKEND.to_owned()),
+    })
+}
+
+/// The legacy setuptools build system assumed for plain source trees.
+fn legacy_build_system() -> BuildSystem {
+    BuildSystem {
+        requires: vec![LEGACY_REQUIRES.to_owned()],
+        backend: LEGACY_BACKEND.to_owned(),
+    }
+}
+
+/// The `[build-system]` table of a `pyproject.toml`.
+#[derive(Debug, Deserialize)]
+struct PyProject {
+    #[serde(default, rename = "build-system")]
+    build_system: Option<BuildSystemTable>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BuildSystemTable {
+    #[serde(default)]
+    requires: Option<Vec<String>>,
+    #[serde(default, rename = "build-backend")]
+    build_backend: Option<String>,
+}
+
+/// Prepare every package of `work_dir/plan.lock`, in plan order.
+pub async fn prepare(work_dir: &Path, settings: &Settings) -> Result<()> {
+    verify_uv().await?;
+    let plan = read_plan(&work_dir.join(PLAN_FILE))?;
+    for directory in [
+        SDISTS_DIR,
+        SOURCES_DIR,
+        VENVS_DIR,
+        BUILD_META_DIR,
+        UV_CACHE_DIR,
+        INDEX_DIR,
+    ] {
+        let directory = work_dir.join(directory);
+        fs::create_dir_all(&directory)
+            .with_context(|| format!("creating {}", directory.display()))?;
+    }
+    for package in &plan.packages {
+        prepare_package(work_dir, package, settings)
+            .await
+            .with_context(|| format!("preparing {} {}", package.name, package.version))?;
+    }
+    Ok(())
+}
+
+/// Download, unpack, and prepare the build environment of one package.
+async fn prepare_package(
+    work_dir: &Path,
+    package: &PlanPackage,
+    settings: &Settings,
+) -> Result<()> {
+    let id = format!("{}-{}", package.name, package.version);
+    let extension = sdist_extension(&package.sdist_url)?;
+    let archive = work_dir.join(SDISTS_DIR).join(format!("{id}{extension}"));
+    download_with_digest(&package.sdist_url, &package.sdist_sha256, &archive).await?;
+
+    let source_dir = work_dir.join(SOURCES_DIR).join(&id);
+    let staging = work_dir.join(format!(".unpack-{id}"));
+    if staging.exists() {
+        fs::remove_dir_all(&staging).with_context(|| format!("removing {}", staging.display()))?;
+    }
+    let unpacked = unpack_archive(&archive, &staging)?;
+    if source_dir.exists() {
+        fs::remove_dir_all(&source_dir)
+            .with_context(|| format!("removing {}", source_dir.display()))?;
+    }
+    fs::rename(&unpacked, &source_dir)
+        .with_context(|| format!("moving {} to {}", unpacked.display(), source_dir.display()))?;
+    fs::remove_dir(&staging).with_context(|| format!("removing {}", staging.display()))?;
+
+    let build_system = read_build_system(&source_dir)?;
+
+    let venv = work_dir.join(VENVS_DIR).join(&id);
+    create_venv(&venv, work_dir, settings).await?;
+    if !build_system.requires.is_empty() {
+        install_build_requires(&venv, &build_system.requires, work_dir, settings).await?;
+    }
+
+    let metadata = BuildMetadata {
+        name: &package.name,
+        version: package.version.to_string(),
+        sdist_url: &package.sdist_url,
+        sdist_sha256: &package.sdist_sha256,
+        build_system: &build_system,
+    };
+    let path = work_dir.join(BUILD_META_DIR).join(format!("{id}.json"));
+    let contents = serde_json::to_string_pretty(&metadata).context("serializing build metadata")?;
+    fs::write(&path, contents).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Build metadata persisted for later stages.
+#[derive(Debug, Serialize)]
+struct BuildMetadata<'a> {
+    name: &'a str,
+    version: String,
+    sdist_url: &'a str,
+    sdist_sha256: &'a str,
+    build_system: &'a BuildSystem,
+}
+
+/// Determine the archive extension from an sdist URL.
+fn sdist_extension(url: &str) -> Result<&'static str> {
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    SDIST_EXTENSIONS
+        .iter()
+        .find(|extension| path.ends_with(**extension))
+        .copied()
+        .with_context(|| format!("cannot determine the archive format of {url}"))
+}
+
+/// Create the build virtual environment for `venv`.
+async fn create_venv(venv: &Path, work_dir: &Path, settings: &Settings) -> Result<()> {
+    let output = tokio::process::Command::new("uv")
+        .arg("venv")
+        .arg("--clear")
+        .arg("--python")
+        .arg(&settings.python)
+        .arg(venv)
+        .current_dir(work_dir)
+        .env("UV_CACHE_DIR", work_dir.join(UV_CACHE_DIR))
+        .env("UV_PYTHON", &settings.python)
+        .env_remove("VIRTUAL_ENV")
+        .output()
+        .await
+        .context("running `uv venv`; uv must be installed and on PATH")?;
+    ensure!(
+        output.status.success(),
+        "`uv venv` for {} failed: {}",
+        venv.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+/// Install the build-system requirements into `venv`.
+async fn install_build_requires(
+    venv: &Path,
+    requires: &[String],
+    work_dir: &Path,
+    settings: &Settings,
+) -> Result<()> {
+    let python = venv.join("bin/python");
+    let mut command = tokio::process::Command::new("uv");
+    command
+        .arg("pip")
+        .arg("install")
+        .arg("--python")
+        .arg(&python);
+    for index in &settings.indexes {
+        command.arg("--index").arg(&index.url);
+    }
+    command
+        .arg("--find-links")
+        .arg(work_dir.join(INDEX_DIR))
+        .args(requires);
+    let output = command
+        .current_dir(work_dir)
+        .env("UV_CACHE_DIR", work_dir.join(UV_CACHE_DIR))
+        .env("UV_PYTHON", &settings.python)
+        .env_remove("VIRTUAL_ENV")
+        .output()
+        .await
+        .context("running `uv pip install`; uv must be installed and on PATH")?;
+    ensure!(
+        output.status.success(),
+        "installing the build requirements of {} failed: {}",
+        venv.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
