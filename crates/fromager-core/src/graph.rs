@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail, ensure};
 use pep508_rs::{Requirement, VerbatimUrl};
 use serde::{Deserialize, Serialize};
 
-use crate::plan::{Plan, marker_environment};
+use crate::plan::{Plan, marker_environment, planned_versions, requirement_target_version};
 use crate::requirements::{Pin, canonicalize};
 
 /// Python version assumed when re-evaluating markers on a plan that was not
@@ -223,13 +223,14 @@ impl BuildGraph {
     fn from_plan_inner(plan: &Plan, pins: Option<&[Pin]>) -> Result<BuildGraph> {
         let environment = marker_environment(DEFAULT_TARGET_PYTHON)?;
         let mut graph = BuildGraph::new();
-        let mut versions: BTreeMap<String, String> = BTreeMap::new();
+        let mut keys: BTreeSet<String> = BTreeSet::new();
         for package in &plan.packages {
             let name = canonicalize(&package.name);
             let version = package.version.to_string();
+            let key = format!("{name}=={version}");
             ensure!(
-                versions.insert(name.clone(), version.clone()).is_none(),
-                "package {name} appears more than once in the plan"
+                keys.insert(key.clone()),
+                "package {key} appears more than once in the plan"
             );
             graph.add_node(GraphNode {
                 download_url: package.sdist_url.clone(),
@@ -241,7 +242,8 @@ impl BuildGraph {
             });
         }
 
-        let mut required = BTreeSet::new();
+        let planned = planned_versions(&plan.packages);
+        let mut required: BTreeSet<String> = BTreeSet::new();
         for package in &plan.packages {
             let parent_name = canonicalize(&package.name);
             let parent_key = format!("{parent_name}=={}", package.version);
@@ -253,14 +255,21 @@ impl BuildGraph {
                     continue;
                 }
                 let child_name = canonicalize(requirement.name.as_ref());
-                let child_version = versions.get(&child_name).with_context(|| {
-                    format!("package {parent_name} requires {child_name}, which is missing from the plan")
-                })?;
-                required.insert(child_name.clone());
+                let child_version =
+                    requirement_target_version(spec, &requirement, &child_name, &planned)
+                        .with_context(|| {
+                            format!("resolving requirement `{spec}` of package {parent_name}")
+                        })?;
+                let child_key = format!("{child_name}=={child_version}");
+                ensure!(
+                    graph.nodes.contains_key(&child_key),
+                    "package {parent_name} requires {child_name} {child_version}, which is missing from the plan"
+                );
+                required.insert(child_key.clone());
                 graph.add_edge(
                     &parent_key,
                     GraphEdge {
-                        key: format!("{child_name}=={child_version}"),
+                        key: child_key,
                         req_type: ReqType::Install,
                         req: spec.clone(),
                     },
@@ -277,8 +286,8 @@ impl BuildGraph {
                 .packages
                 .iter()
                 .map(|package| (canonicalize(&package.name), package))
-                .filter(|(name, _)| !required.contains(name))
                 .map(|(name, package)| format!("{name}=={}", package.version))
+                .filter(|key| !required.contains(key))
                 .collect(),
         };
         for key in top_level {
@@ -352,6 +361,22 @@ impl BuildGraph {
     /// dependencies are not built by this stage. Fails when the graph contains
     /// a cycle, naming the cycle's packages.
     pub fn build_order(&self) -> Result<Vec<String>> {
+        self.build_order_keys().map(|keys| {
+            keys.into_iter()
+                .map(|key| {
+                    self.nodes
+                        .get(&key)
+                        .map_or_else(|| key.clone(), |node| node.canonicalized_name.clone())
+                })
+                .collect()
+        })
+    }
+
+    /// Return node keys ordered so every dependency precedes its dependents.
+    ///
+    /// This is the version-preserving form of [`BuildGraph::build_order`]: two
+    /// versions of one distribution stay separate entries.
+    pub fn build_order_keys(&self) -> Result<Vec<String>> {
         let planned: BTreeSet<&String> = if self.planned.is_empty() {
             self.nodes
                 .keys()
@@ -423,36 +448,22 @@ impl BuildGraph {
             let cycle = find_cycle(&string_map).unwrap_or_default();
             bail!("dependency cycle detected: {cycle}");
         }
-        Ok(order
-            .into_iter()
-            .map(|key| {
-                self.nodes
-                    .get(key)
-                    .map_or_else(|| key.to_owned(), |node| node.canonicalized_name.clone())
-            })
-            .collect())
+        Ok(order.into_iter().map(ToOwned::to_owned).collect())
     }
 
-    /// Return the canonical names of the packages that install-depend on
-    /// `name`.
+    /// Return the canonical names of the packages that install-depend on the
+    /// node keyed `key`.
     ///
-    /// Names are sorted and deduplicated. An empty result means the package has
-    /// no install dependents in the plan, i.e. it is a top-level package.
-    pub fn parents_of(&self, name: &str) -> Vec<String> {
+    /// Names are sorted and deduplicated. An empty result means the node has no
+    /// install dependents in the plan, i.e. it is a top-level package.
+    pub fn parents_of(&self, key: &str) -> Vec<String> {
         let mut parents = Vec::new();
         for node in self.nodes.values() {
             if node.canonicalized_name.is_empty() {
                 continue;
             }
             for edge in &node.edges {
-                if edge.req_type != ReqType::Install {
-                    continue;
-                }
-                let child_is_name = self
-                    .nodes
-                    .get(&edge.key)
-                    .is_some_and(|child| child.canonicalized_name == name);
-                if child_is_name {
+                if edge.req_type == ReqType::Install && edge.key == key {
                     parents.push(node.canonicalized_name.clone());
                 }
             }

@@ -1,6 +1,7 @@
 //! Finish stage: collect the built wheels, source distributions, and build
 //! order of a completed build into the artifact directory.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -10,7 +11,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::constraints::{CONSTRAINTS_FILE, write_constraints_file};
 use crate::graph::{BuildGraph, GRAPH_FILE, read_graph};
-use crate::plan::{PlanPackage, read_plan};
+use crate::plan::{Plan, PlanPackage, read_plan};
 use crate::requirements::canonicalize;
 
 /// Name of the plan file read by the stage.
@@ -26,6 +27,34 @@ const SDIST_EXTENSIONS: [&str; 4] = [".tar.gz", ".tgz", ".tar", ".zip"];
 /// Incremental record of every built package.
 const BUILD_ORDER_FILE: &str = "build-order.json";
 
+/// Why constraints generation is skipped for `plan`, or `None` when it runs.
+///
+/// fromager disables constraints generation in multiple-versions mode because a
+/// pip constraints file cannot hold two versions of one distribution. The
+/// message is the line `finish` logs and names every affected package.
+pub fn constraints_skip_reason(plan: &Plan) -> Option<String> {
+    let mut versions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for package in &plan.packages {
+        versions
+            .entry(canonicalize(&package.name))
+            .or_default()
+            .insert(package.version.to_string());
+    }
+    let multiple: Vec<String> = versions
+        .into_iter()
+        .filter(|(_, versions)| versions.len() > 1)
+        .map(|(name, _)| name)
+        .collect();
+    if multiple.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "skipping {CONSTRAINTS_FILE} generation: multiple versions planned for {}",
+            multiple.join(", ")
+        ))
+    }
+}
+
 /// Collect the artifacts of a completed build into `artifact_dir`.
 ///
 /// For every planned package, the wheels in `work_dir/index/` and the source
@@ -35,7 +64,10 @@ const BUILD_ORDER_FILE: &str = "build-order.json";
 ///
 /// The install dependencies are first written to `work_dir/constraints.txt`.
 /// When no single version can satisfy every consumer, the resolvable subset is
-/// written and the stage fails so the caller exits non-zero.
+/// written and the stage fails so the caller exits non-zero. A plan holding
+/// several versions of one distribution skips the file, because a pip
+/// constraints file cannot pin two versions; [`constraints_skip_reason`] names
+/// the packages in the log line.
 pub async fn finish(work_dir: &Path, artifact_dir: &Path) -> Result<()> {
     let work_dir = std::path::absolute(work_dir)
         .with_context(|| format!("resolving work directory {}", work_dir.display()))?;
@@ -43,20 +75,24 @@ pub async fn finish(work_dir: &Path, artifact_dir: &Path) -> Result<()> {
         .with_context(|| format!("resolving artifact directory {}", artifact_dir.display()))?;
     let plan = read_plan(&work_dir.join(PLAN_FILE))?;
 
-    // The build stage records install and build edges in the graph; a plan-only
-    // work dir still yields the install dependencies.
-    let graph_path = work_dir.join(GRAPH_FILE);
-    let graph = if graph_path.exists() {
-        read_graph(&graph_path)?
+    if let Some(reason) = constraints_skip_reason(&plan) {
+        eprintln!("{reason}");
     } else {
-        BuildGraph::from_plan(&plan)?
-    };
-    let constraints = work_dir.join(CONSTRAINTS_FILE);
-    if !write_constraints_file(&graph, &constraints)? {
-        bail!(
-            "could not produce a pip compatible constraints file; review {}",
-            constraints.display()
-        );
+        // The build stage records install and build edges in the graph; a
+        // plan-only work dir still yields the install dependencies.
+        let graph_path = work_dir.join(GRAPH_FILE);
+        let graph = if graph_path.exists() {
+            read_graph(&graph_path)?
+        } else {
+            BuildGraph::from_plan(&plan)?
+        };
+        let constraints = work_dir.join(CONSTRAINTS_FILE);
+        if !write_constraints_file(&graph, &constraints)? {
+            bail!(
+                "could not produce a pip compatible constraints file; review {}",
+                constraints.display()
+            );
+        }
     }
 
     fs::create_dir_all(&artifact_dir)

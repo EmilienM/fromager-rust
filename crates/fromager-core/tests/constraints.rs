@@ -40,12 +40,32 @@ fn pin(graph: &mut BuildGraph, name: &str, version: &str) {
 
 /// Record an install requirement of `parent` on the node keyed `target`.
 fn install(graph: &mut BuildGraph, parent: &str, target: &str, req: &str) {
+    install_at(graph, parent, "1.0.0", target, req);
+}
+
+/// Record an install requirement of `parent` at `parent_version` on the node
+/// keyed `target`.
+fn install_at(graph: &mut BuildGraph, parent: &str, parent_version: &str, target: &str, req: &str) {
+    graph
+        .add_edge(
+            &format!("{parent}=={parent_version}"),
+            GraphEdge {
+                key: target.to_owned(),
+                req_type: ReqType::Install,
+                req: req.to_owned(),
+            },
+        )
+        .unwrap();
+}
+
+/// Record a build-system requirement of `parent` on the node keyed `target`.
+fn build_requirement(graph: &mut BuildGraph, parent: &str, target: &str, req: &str) {
     graph
         .add_edge(
             &format!("{parent}==1.0.0"),
             GraphEdge {
                 key: target.to_owned(),
-                req_type: ReqType::Install,
+                req_type: ReqType::BuildSystem,
                 req: req.to_owned(),
             },
         )
@@ -148,6 +168,117 @@ fn test_constraints_conflict_returns_false_and_writes_subset() {
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
         "stub-a==1.0.0\nstub-b==1.0.0\n"
+    );
+}
+
+#[test]
+fn test_toplevel_pins_do_not_constrain_selection() {
+    // Arrange: stub-pkg 1.0.0 and 2.0.0 are both top-level pins, and a pinned
+    // consumer requires stub-pkg>=2. A top-level pin identifies a candidate; it
+    // is not a consumer requirement, so it must not make 2.0.0 unsatisfiable.
+    let mut graph = BuildGraph::new();
+    for version in ["1.0.0", "2.0.0"] {
+        graph.add_node(node("stub-pkg", version));
+        pin(&mut graph, "stub-pkg", version);
+    }
+    graph.add_node(node("stub-a", "1.0.0"));
+    pin(&mut graph, "stub-a", "1.0.0");
+    install(&mut graph, "stub-a", "stub-pkg==2.0.0", "stub-pkg>=2");
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("constraints.txt");
+
+    // Act
+    let resolved = write_constraints_file(&graph, &path).unwrap();
+
+    // Assert: the highest version satisfying the real consumer wins.
+    assert!(resolved);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "stub-a==1.0.0\n\
+         # NOTE: fromager selected stub-pkg==2.0.0 from: ['1.0.0', '2.0.0']\n\
+         stub-pkg==2.0.0\n"
+    );
+}
+
+#[test]
+fn test_consumer_edges_evaluated_per_parent_version() {
+    // Arrange: aaa-parent has two planned versions. The stale 1.0.0 node
+    // requires zzz-dep<2 while the 2.0.0 node the consumer selects requires
+    // zzz-dep>=2. Once aaa-parent resolves to 2.0.0, the edge from its stale
+    // 1.0.0 node must not constrain zzz-dep.
+    let mut graph = BuildGraph::new();
+    for version in ["1.0.0", "2.0.0"] {
+        graph.add_node(node("aaa-parent", version));
+        graph.add_node(node("zzz-dep", version));
+    }
+    // The 1.0.0 node is pinned to put it in the install closure; the consumer
+    // then selects the 2.0.0 node.
+    pin(&mut graph, "aaa-parent", "1.0.0");
+    graph.add_node(node("consumer", "1.0.0"));
+    pin(&mut graph, "consumer", "1.0.0");
+    install(&mut graph, "consumer", "aaa-parent==2.0.0", "aaa-parent>=2");
+    install(&mut graph, "aaa-parent", "zzz-dep==1.0.0", "zzz-dep<2");
+    install_at(
+        &mut graph,
+        "aaa-parent",
+        "2.0.0",
+        "zzz-dep==2.0.0",
+        "zzz-dep>=2",
+    );
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("constraints.txt");
+
+    // Act
+    let resolved = write_constraints_file(&graph, &path).unwrap();
+
+    // Assert: both multi-version packages resolve; the stale parent edge is
+    // ignored.
+    assert!(resolved);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "# NOTE: fromager selected aaa-parent==2.0.0 from: ['1.0.0', '2.0.0']\n\
+         aaa-parent==2.0.0\n\
+         consumer==1.0.0\n\
+         # NOTE: fromager selected zzz-dep==2.0.0 from: ['1.0.0', '2.0.0']\n\
+         zzz-dep==2.0.0\n"
+    );
+}
+
+#[test]
+fn test_constraints_closure_excludes_build_dependencies() {
+    // Arrange: build-tool is only a build dependency of root-pkg, and its own
+    // install dependency is not part of the root-reachable install closure.
+    let mut graph = BuildGraph::new();
+    graph.add_node(node("root-pkg", "1.0.0"));
+    pin(&mut graph, "root-pkg", "1.0.0");
+    graph.add_node(node("runtime-dep", "1.0.0"));
+    install(
+        &mut graph,
+        "root-pkg",
+        "runtime-dep==1.0.0",
+        "runtime-dep>=1",
+    );
+    graph.add_node(node("build-tool", "2.0.0"));
+    build_requirement(&mut graph, "root-pkg", "build-tool==2.0.0", "build-tool>=2");
+    graph.add_node(node("tool-runtime", "3.0.0"));
+    install_at(
+        &mut graph,
+        "build-tool",
+        "2.0.0",
+        "tool-runtime==3.0.0",
+        "tool-runtime>=3",
+    );
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("constraints.txt");
+
+    // Act
+    let resolved = write_constraints_file(&graph, &path).unwrap();
+
+    // Assert: only the install closure appears.
+    assert!(resolved);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "root-pkg==1.0.0\nruntime-dep==1.0.0\n"
     );
 }
 

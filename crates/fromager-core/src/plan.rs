@@ -6,9 +6,9 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use pep440_rs::Version;
+use pep440_rs::{Operator, Version, VersionSpecifiers};
 use pep508_rs::{
-    MarkerEnvironment, MarkerEnvironmentBuilder, MarkerTree, Requirement, VerbatimUrl,
+    MarkerEnvironment, MarkerEnvironmentBuilder, MarkerTree, Requirement, VerbatimUrl, VersionOrUrl,
 };
 use serde::{Deserialize, Serialize};
 
@@ -85,10 +85,16 @@ pub fn read_plan(path: &Path) -> Result<Plan> {
     toml::from_str(&contents).with_context(|| format!("parsing plan {}", path.display()))
 }
 
-/// Resolve `pins` into a plan by running `uv lock` in `work_dir`.
+/// Resolve `pins` into a plan by running one `uv lock` per pin in `work_dir`.
 ///
 /// Pins are checked against `constraints` before uv is invoked. The solver
 /// sees the same constraints through `[tool.uv] constraint-dependencies`.
+///
+/// A single `uv.lock` cannot hold two versions of one distribution, so each
+/// pin gets its own ephemeral solver project and lock. The sub-plans are then
+/// merged: packages are keyed by canonical name and version, so a shared
+/// closure package appears once while two pinned versions of one distribution
+/// both survive.
 pub async fn resolve(
     pins: &[Pin],
     constraints: &Constraints,
@@ -107,14 +113,47 @@ pub async fn resolve(
     }
     verify_uv().await?;
 
-    let uv_src = work_dir.join(UV_SRC_DIR);
     let cache_dir = work_dir.join(UV_CACHE_DIR);
-    fs::create_dir_all(&uv_src)
-        .with_context(|| format!("creating solver directory {}", uv_src.display()))?;
     fs::create_dir_all(&cache_dir)
         .with_context(|| format!("creating uv cache directory {}", cache_dir.display()))?;
-    write_solver_project(&uv_src.join("pyproject.toml"), pins, constraints, settings)?;
-    run_uv_lock(&uv_src, &work_dir, settings).await?;
+    let mut sub_plans = Vec::with_capacity(pins.len());
+    for (index, pin) in pins.iter().enumerate() {
+        let sub_plan = resolve_pin(pin, index, constraints, settings, &work_dir)
+            .await
+            .with_context(|| format!("resolving pin {}=={}", pin.name, pin.version))?;
+        sub_plans.push(sub_plan);
+    }
+
+    Ok(Plan {
+        variant: settings.variant.clone(),
+        mode: PlanMode::PerPackage,
+        packages: merge_packages(sub_plans),
+    })
+}
+
+/// Resolve one pin into its own closure.
+///
+/// `index` keeps each pin's ephemeral project and lock distinct, even when the
+/// same pin is passed twice.
+async fn resolve_pin(
+    pin: &Pin,
+    index: usize,
+    constraints: &Constraints,
+    settings: &Settings,
+    work_dir: &Path,
+) -> Result<Vec<PlanPackage>> {
+    let uv_src = work_dir
+        .join(UV_SRC_DIR)
+        .join(format!("{index}-{}-{}", pin.name, pin.version));
+    fs::create_dir_all(&uv_src)
+        .with_context(|| format!("creating solver directory {}", uv_src.display()))?;
+    write_solver_project(
+        &uv_src.join("pyproject.toml"),
+        std::slice::from_ref(pin),
+        constraints,
+        settings,
+    )?;
+    run_uv_lock(&uv_src, work_dir, settings).await?;
 
     let lock_path = uv_src.join("uv.lock");
     let lock_text = fs::read_to_string(&lock_path)
@@ -131,13 +170,117 @@ pub async fn resolve(
         }
         package.requires = requires;
     }
-    let packages = retain_reachable(packages, pins)?;
+    retain_reachable(packages, std::slice::from_ref(pin))
+}
 
-    Ok(Plan {
-        variant: settings.variant.clone(),
-        mode: PlanMode::PerPackage,
-        packages,
-    })
+/// Merge per-pin sub-plans into one plan.
+///
+/// The first occurrence of a package keeps its position in plan order; a later
+/// duplicate contributes any requirement the first sub-plan did not request,
+/// because a second pin may ask for a different extra of the same package.
+/// Each sub-plan's requirements are made exact first, so a bare requirement
+/// cannot become ambiguous once the merged plan holds a second version of its
+/// target.
+fn merge_packages(sub_plans: Vec<Vec<PlanPackage>>) -> Vec<PlanPackage> {
+    let mut merged: Vec<PlanPackage> = Vec::new();
+    let mut positions: BTreeMap<(String, Version), usize> = BTreeMap::new();
+    for mut sub_plan in sub_plans {
+        pin_requirements(&mut sub_plan);
+        for package in sub_plan {
+            let key = (canonicalize(&package.name), package.version.clone());
+            if let Some(&position) = positions.get(&key) {
+                let existing = &mut merged[position];
+                for requirement in package.requires {
+                    if !existing.requires.contains(&requirement) {
+                        existing.requires.push(requirement);
+                    }
+                }
+            } else {
+                positions.insert(key, merged.len());
+                merged.push(package);
+            }
+        }
+    }
+    merged
+}
+
+/// Map every canonical package name to the planned versions of that name.
+///
+/// Requirements that do not pin an exact version resolve against this map; a
+/// name with several planned versions is then ambiguous.
+pub(crate) fn planned_versions(packages: &[PlanPackage]) -> BTreeMap<String, BTreeSet<Version>> {
+    let mut planned: BTreeMap<String, BTreeSet<Version>> = BTreeMap::new();
+    for package in packages {
+        planned
+            .entry(canonicalize(&package.name))
+            .or_default()
+            .insert(package.version.clone());
+    }
+    planned
+}
+
+/// Make bare requirements exact using the versions present in `packages`.
+///
+/// A `uv.lock` dependency entry omits its version when the target has a single
+/// candidate; [`serialize_dependency`] then writes a bare name, which is fine
+/// inside one sub-plan but ambiguous after merging. Each sub-plan resolves at
+/// most one version per name, so that version is authoritative there. A name
+/// with several versions in `packages` is left untouched; callers then report
+/// the ambiguity instead of guessing.
+fn pin_requirements(packages: &mut [PlanPackage]) {
+    let planned = planned_versions(packages);
+    for package in packages.iter_mut() {
+        for spec in &mut package.requires {
+            let Ok(mut requirement) = spec.parse::<Requirement<VerbatimUrl>>() else {
+                continue;
+            };
+            if requirement.version_or_url.is_some() {
+                continue;
+            }
+            let name = canonicalize(requirement.name.as_ref());
+            let Some(versions) = planned.get(&name) else {
+                continue;
+            };
+            if versions.len() != 1 {
+                continue;
+            }
+            let version = versions.iter().next().expect("one planned version");
+            let Ok(specifier) = format!("=={version}").parse::<VersionSpecifiers>() else {
+                continue;
+            };
+            requirement.version_or_url = Some(VersionOrUrl::VersionSpecifier(specifier));
+            *spec = requirement.to_string();
+        }
+    }
+}
+
+/// Resolve the exact version `requirement` targets among `planned`.
+///
+/// [`pin_requirements`] normally makes every requirement exact, and that pin is
+/// used first. A requirement still without one (a range, a direct URL, or a
+/// name with several versions in one sub-plan) is only unambiguous when
+/// `planned` holds a single version of the name.
+pub(crate) fn requirement_target_version(
+    spec: &str,
+    requirement: &Requirement<VerbatimUrl>,
+    name: &str,
+    planned: &BTreeMap<String, BTreeSet<Version>>,
+) -> Result<Version> {
+    if let Some(VersionOrUrl::VersionSpecifier(specifiers)) = &requirement.version_or_url
+        && specifiers.len() == 1
+        && *specifiers[0].operator() == Operator::Equal
+    {
+        return Ok(specifiers[0].version().clone());
+    }
+    let versions = planned.get(name).with_context(|| {
+        format!("requirement `{spec}` targets {name}, which is missing from the plan")
+    })?;
+    match versions.len() {
+        1 => Ok(versions.iter().next().expect("one planned version").clone()),
+        _ => bail!(
+            "requirement `{spec}` targets {name}, which has multiple planned versions; it must pin one with `==`"
+        ),
+    }
 }
 
 /// Keep only packages reachable from `pins` through their requirements.
@@ -146,29 +289,42 @@ pub async fn resolve(
 /// platforms (for example, a Windows-only dependency). Such packages must not
 /// enter a plan for this target.
 fn retain_reachable(packages: Vec<PlanPackage>, pins: &[Pin]) -> Result<Vec<PlanPackage>> {
-    let by_name: BTreeMap<&str, &PlanPackage> = packages
+    let planned = planned_versions(&packages);
+    let by_key: BTreeMap<(String, Version), &PlanPackage> = packages
         .iter()
-        .map(|package| (package.name.as_str(), package))
+        .map(|package| {
+            (
+                (canonicalize(&package.name), package.version.clone()),
+                package,
+            )
+        })
         .collect();
-    let mut reachable = BTreeSet::new();
-    let mut pending: Vec<String> = pins.iter().map(|pin| pin.name.clone()).collect();
-    while let Some(name) = pending.pop() {
-        if !reachable.insert(name.clone()) {
+    let mut reachable: BTreeSet<(String, Version)> = BTreeSet::new();
+    let mut pending: Vec<(String, Version)> = pins
+        .iter()
+        .map(|pin| (pin.name.clone(), pin.version.clone()))
+        .collect();
+    while let Some(key) = pending.pop() {
+        if !reachable.insert(key.clone()) {
             continue;
         }
-        let Some(package) = by_name.get(name.as_str()) else {
-            bail!("package {name} is missing from uv.lock");
+        let Some(package) = by_key.get(&key) else {
+            bail!("package {}=={} is missing from uv.lock", key.0, key.1);
         };
         for spec in &package.requires {
             let requirement: Requirement<VerbatimUrl> = spec
                 .parse()
-                .with_context(|| format!("parsing requirement `{spec}` of package {name}"))?;
-            pending.push(canonicalize(requirement.name.as_ref()));
+                .with_context(|| format!("parsing requirement `{spec}` of package {}", key.0))?;
+            let name = canonicalize(requirement.name.as_ref());
+            let version = requirement_target_version(spec, &requirement, &name, &planned)?;
+            pending.push((name, version));
         }
     }
     Ok(packages
         .into_iter()
-        .filter(|package| reachable.contains(&package.name))
+        .filter(|package| {
+            reachable.contains(&(canonicalize(&package.name), package.version.clone()))
+        })
         .collect())
 }
 
@@ -320,7 +476,9 @@ async fn run_uv_lock(uv_src: &Path, work_dir: &Path, settings: &Settings) -> Res
 /// clear error instead of being mis-parsed. Virtual and editable project
 /// packages are skipped; any other package without a source distribution is
 /// an error. Dependencies are re-serialized as PEP 508 strings with their
-/// markers intact; [`resolve`] evaluates those markers for the target.
+/// markers intact; [`resolve`] evaluates those markers for the target. A
+/// dependency whose lock entry omits its version is pinned to the version of
+/// the matching package via [`pin_requirements`].
 pub fn parse_uv_lock(text: &str) -> Result<Vec<PlanPackage>> {
     let lock: UvLock = toml::from_str(text).context("parsing uv.lock")?;
     ensure!(
@@ -363,6 +521,7 @@ pub fn parse_uv_lock(text: &str) -> Result<Vec<PlanPackage>> {
             requires,
         });
     }
+    pin_requirements(&mut packages);
     Ok(packages)
 }
 
@@ -498,13 +657,119 @@ mod tests {
     use crate::config::IndexConfig;
 
     fn package(name: &str, requires: &[&str]) -> PlanPackage {
+        package_at(name, "1.0", requires)
+    }
+
+    fn package_at(name: &str, package_version: &str, requires: &[&str]) -> PlanPackage {
         PlanPackage {
             name: name.to_owned(),
-            version: "1.0".parse().unwrap(),
-            sdist_url: format!("https://files.test/{name}-1.0.tar.gz"),
+            version: package_version.parse().unwrap(),
+            sdist_url: format!("https://files.test/{name}-{package_version}.tar.gz"),
             sdist_sha256: "0".repeat(64),
             requires: requires.iter().map(|spec| (*spec).to_owned()).collect(),
         }
+    }
+
+    #[test]
+    fn test_merge_sub_plans_dedupes_shared_packages() {
+        // Arrange: two per-pin sub-plans that share a closure package and
+        // resolve different versions of the same distribution.
+        let sub_plans = vec![
+            vec![
+                package_at("stub-pkg", "1.0.0", &[]),
+                package_at("stub-dep", "1.0.0", &[]),
+            ],
+            vec![
+                package_at("stub-pkg", "1.1.0", &[]),
+                package_at("stub-dep", "1.0.0", &[]),
+            ],
+        ];
+
+        // Act
+        let merged = merge_packages(sub_plans);
+
+        // Assert: first-seen order is kept, the shared package appears once,
+        // and both versions of the distribution survive.
+        let keys: Vec<(&str, String)> = merged
+            .iter()
+            .map(|package| (package.name.as_str(), package.version.to_string()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("stub-pkg", "1.0.0".to_owned()),
+                ("stub-dep", "1.0.0".to_owned()),
+                ("stub-pkg", "1.1.0".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_merge_sub_plans_unions_shared_requirements() {
+        // Arrange: the same package resolved by two sub-plans with different
+        // extras, so their requirement sets differ.
+        let sub_plans = vec![
+            vec![package_at("shared", "1.0.0", &["alpha"])],
+            vec![package_at("shared", "1.0.0", &["beta", "alpha"])],
+        ];
+
+        // Act
+        let merged = merge_packages(sub_plans);
+
+        // Assert: the merged node carries every requirement, without
+        // duplicating the shared one.
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].requires, vec!["alpha", "beta"]);
+    }
+
+    #[test]
+    fn test_merge_pins_bare_requirements_per_sub_plan() {
+        // Arrange: each sub-plan resolved "bar" to a different version but
+        // recorded the requirement bare, the shape a uv.lock dependency entry
+        // uses when its target has a single candidate.
+        let sub_plans = vec![
+            vec![
+                package_at("foo", "1.0.0", &["bar"]),
+                package_at("bar", "1.0.0", &[]),
+            ],
+            vec![
+                package_at("foo", "2.0.0", &["bar"]),
+                package_at("bar", "2.0.0", &[]),
+            ],
+        ];
+        let plan = Plan {
+            variant: "cpu".to_owned(),
+            mode: PlanMode::PerPackage,
+            packages: merge_packages(sub_plans),
+        };
+        let pins = vec![
+            Pin {
+                name: "foo".to_owned(),
+                version: "1.0.0".parse().unwrap(),
+            },
+            Pin {
+                name: "foo".to_owned(),
+                version: "2.0.0".parse().unwrap(),
+            },
+        ];
+
+        // Act: graph construction must not see an ambiguous bare "bar".
+        let graph = crate::graph::BuildGraph::from_plan_with_pins(&plan, &pins).unwrap();
+
+        // Assert: each parent edge targets the version its own sub-plan used.
+        let install_target = |key: &str| {
+            graph
+                .node(key)
+                .unwrap()
+                .edges
+                .iter()
+                .find(|edge| edge.req_type == crate::graph::ReqType::Install)
+                .unwrap()
+                .key
+                .clone()
+        };
+        assert_eq!(install_target("foo==1.0.0"), "bar==1.0.0");
+        assert_eq!(install_target("foo==2.0.0"), "bar==2.0.0");
     }
 
     #[test]

@@ -6,6 +6,21 @@
 //! `get_install_dependency_versions()` semantics; build requirements never
 //! appear.
 //!
+//! The candidate set is the *root-reachable install closure*: the nodes a walk
+//! from the root through top-level and install edges reaches. A package that is
+//! only a build dependency, and anything reachable from it, is not in the
+//! closure and never appears. This matches fromager, whose install-dependency
+//! walk starts at the root node.
+//!
+//! Version selection follows fromager's multi-version algorithm:
+//!
+//! - A top-level node is a candidate but not a consumer. Its pin identifies a
+//!   version; it does not constrain which version serves other packages.
+//! - A consumer edge is attached to the exact node it targets. Once its parent
+//!   resolves to a different version, the edge is stale and is ignored.
+//! - A version is selected only when every applicable consumer accepts it,
+//!   using the consumer requirements of the nodes that actually depend on it.
+//!
 //! Two deliberate divergences from fromager are worth recording:
 //!
 //! - Top-level edges carry a normalized `name==version` requirement string,
@@ -16,9 +31,9 @@
 //!   candidate versions in a `# NOTE:` line are sorted by version, as fromager
 //!   does.
 //!
-//! Multi-version mode will skip generation entirely; that wiring lands later.
+//! Multi-version plans skip generation entirely; `finish` owns that decision.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -26,49 +41,77 @@ use anyhow::{Context, Result};
 use pep440_rs::{Version, VersionSpecifiers};
 use pep508_rs::{Requirement, VerbatimUrl, VersionOrUrl};
 
-use crate::graph::BuildGraph;
+use crate::graph::{BuildGraph, ReqType};
 
 /// Name of the constraints file inside the work directory.
 pub const CONSTRAINTS_FILE: &str = "constraints.txt";
 
-/// A consumer requirement of a package: the requirement as written and its
-/// parsed specifier.
-type Consumer<'a> = (&'a str, VersionSpecifiers);
+/// One incoming install requirement of a candidate node.
+struct Consumer {
+    /// Canonical name of the package that declared the requirement.
+    parent_name: String,
+    /// Version the parent node resolved to.
+    parent_version: Version,
+    /// The requirement as written, for diagnostics.
+    req: String,
+    /// The parsed specifier; empty when the requirement accepts any version.
+    specifier: VersionSpecifiers,
+}
 
 /// Write a pip-compatible constraints file for the install dependencies of
 /// `graph` to `path`.
 ///
-/// A package with a single version in the graph is pinned directly. A package
-/// with several versions is pinned to the highest version satisfying every
-/// consumer requirement, preceded by a `# NOTE:` line naming the candidates.
-/// A package that no single version can satisfy is left out and reported on
-/// stderr; the resolvable subset is still written, and the function returns
-/// `false` so the caller can exit non-zero.
+/// A package with a single version in the install closure is pinned directly.
+/// A package with several versions is pinned to the highest version satisfying
+/// every applicable consumer requirement, preceded by a `# NOTE:` line naming
+/// the candidates. A package that no single version can satisfy is left out and
+/// reported on stderr; the resolvable subset is still written, and the function
+/// returns `false` so the caller can exit non-zero.
 pub fn write_constraints_file(graph: &BuildGraph, path: &Path) -> Result<bool> {
-    // Candidate versions per package, sorted by version, and every consumer
-    // requirement that targets one of those versions.
-    let mut candidates: BTreeMap<&str, BTreeMap<Version, &str>> = BTreeMap::new();
-    let mut consumers: BTreeMap<&str, Vec<Consumer<'_>>> = BTreeMap::new();
+    // Candidate versions per package, from the root-reachable install closure.
+    let mut candidates: BTreeMap<String, BTreeSet<Version>> = BTreeMap::new();
+    for key in install_closure(graph) {
+        if key.is_empty() {
+            continue;
+        }
+        let node = graph
+            .node(&key)
+            .with_context(|| format!("install closure node {key} is missing from the graph"))?;
+        let version: Version = node.version.parse().with_context(|| {
+            format!(
+                "parsing the version of {} from the graph",
+                node.canonicalized_name
+            )
+        })?;
+        candidates
+            .entry(node.canonicalized_name.clone())
+            .or_default()
+            .insert(version);
+    }
+
+    // Incoming install edges, keyed by the exact node they target. The root
+    // carries only top-level edges, which are deliberately excluded: a
+    // top-level pin is not a consumer requirement.
+    let mut consumers: BTreeMap<String, Vec<Consumer>> = BTreeMap::new();
     for node in graph.all_nodes() {
+        if node.canonicalized_name.is_empty() {
+            continue;
+        }
+        let parent_version: Version = node.version.parse().with_context(|| {
+            format!(
+                "parsing the version of {} from the graph",
+                node.canonicalized_name
+            )
+        })?;
         for edge in &node.edges {
-            if !edge.req_type.is_install() {
+            if edge.req_type != ReqType::Install {
                 continue;
             }
-            let target = graph
-                .node(&edge.key)
-                .with_context(|| format!("edge {} targets a missing node", edge.key))?;
-            let version: Version = target.version.parse().with_context(|| {
-                format!(
-                    "parsing the version of {} from the graph",
-                    target.canonicalized_name
-                )
-            })?;
-            candidates
-                .entry(target.canonicalized_name.as_str())
-                .or_default()
-                .insert(version, target.version.as_str());
             let requirement: Requirement<VerbatimUrl> = edge.req.parse().with_context(|| {
-                format!("parsing the requirement `{}` of {}", edge.req, edge.key)
+                format!(
+                    "parsing the requirement `{}` of {}",
+                    edge.req, node.canonicalized_name
+                )
             })?;
             let specifier = match requirement.version_or_url {
                 Some(VersionOrUrl::VersionSpecifier(specifier)) => specifier,
@@ -76,60 +119,128 @@ pub fn write_constraints_file(graph: &BuildGraph, path: &Path) -> Result<bool> {
                 _ => VersionSpecifiers::empty(),
             };
             consumers
-                .entry(target.canonicalized_name.as_str())
+                .entry(edge.key.clone())
                 .or_default()
-                .push((edge.req.as_str(), specifier));
+                .push(Consumer {
+                    parent_name: node.canonicalized_name.clone(),
+                    parent_version: parent_version.clone(),
+                    req: edge.req.clone(),
+                    specifier,
+                });
         }
     }
 
-    // Resolve each package to one version, or record it as a conflict.
-    let mut resolved: BTreeMap<&str, &Version> = BTreeMap::new();
-    let mut conflicts: Vec<&str> = Vec::new();
+    // Resolve single-version packages first. fromager uses them to prune stale
+    // consumer edges while working on the multi-version packages.
+    let mut resolved: BTreeMap<String, Version> = BTreeMap::new();
+    let mut multiple: BTreeMap<String, BTreeSet<Version>> = BTreeMap::new();
     for (name, versions) in &candidates {
         if versions.len() == 1 {
-            // A single candidate needs no consumer check, as in fromager.
-            let version = versions.keys().next().expect("one candidate version");
-            resolved.insert(name, version);
-            continue;
+            resolved.insert(
+                name.clone(),
+                versions
+                    .iter()
+                    .next()
+                    .expect("one candidate version")
+                    .clone(),
+            );
+        } else {
+            multiple.insert(name.clone(), versions.clone());
         }
-        let requirements = consumers.get(name).map(Vec::as_slice).unwrap_or(&[]);
-        let selected = versions.keys().rev().find(|candidate| {
-            requirements
-                .iter()
-                .all(|(_, specifier)| specifier.contains(candidate))
-        });
-        match selected {
-            Some(version) => {
-                resolved.insert(name, version);
+    }
+
+    // Resolve the multi-version packages until a full pass makes no progress.
+    // A pass can unlock the next one by resolving a parent whose stale edges
+    // were skipped.
+    let mut unresolved: BTreeSet<String> = multiple.keys().cloned().collect();
+    let mut conflicts: BTreeSet<String> = BTreeSet::new();
+    let mut resolved_something = true;
+    while !unresolved.is_empty() && resolved_something {
+        resolved_something = false;
+        for name in unresolved.clone() {
+            if conflicts.contains(&name) {
+                continue;
             }
-            None => conflicts.push(name),
+            let dep_versions: Vec<Version> = candidates[&name].iter().cloned().collect();
+            let mut usable: BTreeMap<Version, Vec<Version>> = BTreeMap::new();
+            let mut user_counter = 0usize;
+            for version in &dep_versions {
+                match consumers.get(&format!("{name}=={version}")) {
+                    None => {
+                        // A top-level node has no install consumers, so it only
+                        // vouches for its own version. It is not counted as a
+                        // user, which keeps its pin from constraining
+                        // selection.
+                        usable
+                            .entry(version.clone())
+                            .or_default()
+                            .push(version.clone());
+                    }
+                    Some(edges) => {
+                        for consumer in edges {
+                            if let Some(parent_version) = resolved.get(&consumer.parent_name)
+                                && *parent_version != consumer.parent_version
+                            {
+                                // The parent resolved to another version, so
+                                // this edge does not describe the plan.
+                                continue;
+                            }
+                            for candidate in &dep_versions {
+                                if consumer.specifier.contains(candidate) {
+                                    usable
+                                        .entry(candidate.clone())
+                                        .or_default()
+                                        .push(consumer.parent_version.clone());
+                                }
+                            }
+                            user_counter += 1;
+                        }
+                    }
+                }
+            }
+            let selected = usable
+                .iter()
+                .rev()
+                .find(|(_, users)| users.len() == user_counter)
+                .map(|(version, _)| version.clone());
+            match selected {
+                Some(version) => {
+                    resolved.insert(name.clone(), version);
+                    unresolved.remove(&name);
+                    resolved_something = true;
+                }
+                None => {
+                    conflicts.insert(name);
+                }
+            }
         }
     }
 
     let mut contents = String::new();
-    for (name, versions) in &candidates {
-        let Some(selected) = resolved.get(name) else {
-            continue;
-        };
-        if versions.len() > 1 {
+    for (name, version) in &resolved {
+        if let Some(versions) = multiple.get(name) {
             let listed = versions
-                .keys()
+                .iter()
                 .map(|version| format!("'{version}'"))
                 .collect::<Vec<_>>()
                 .join(", ");
             contents.push_str(&format!(
-                "# NOTE: fromager selected {name}=={selected} from: [{listed}]\n"
+                "# NOTE: fromager selected {name}=={version} from: [{listed}]\n"
             ));
         }
-        contents.push_str(&format!("{name}=={selected}\n"));
+        contents.push_str(&format!("{name}=={version}\n"));
     }
     fs::write(path, contents).with_context(|| format!("writing {}", path.display()))?;
 
     for name in &conflicts {
-        let mut requirements: Vec<&str> = consumers
-            .get(name)
-            .map(|entries| entries.iter().map(|(req, _)| *req).collect())
-            .unwrap_or_default();
+        let mut requirements: Vec<&str> = Vec::new();
+        if let Some(versions) = candidates.get(name) {
+            for version in versions {
+                if let Some(edges) = consumers.get(&format!("{name}=={version}")) {
+                    requirements.extend(edges.iter().map(|consumer| consumer.req.as_str()));
+                }
+            }
+        }
         requirements.sort_unstable();
         requirements.dedup();
         eprintln!(
@@ -138,4 +249,28 @@ pub fn write_constraints_file(graph: &BuildGraph, path: &Path) -> Result<bool> {
         );
     }
     Ok(conflicts.is_empty())
+}
+
+/// The node keys reachable from the root through top-level and install edges.
+///
+/// A top-level edge identifies a pinned node; an install edge continues the
+/// closure through that node's runtime requirements. Build edges are skipped,
+/// so build-only nodes and their dependencies never enter the closure.
+fn install_closure(graph: &BuildGraph) -> BTreeSet<String> {
+    let mut visited = BTreeSet::new();
+    let mut pending = vec![String::new()];
+    while let Some(key) = pending.pop() {
+        if !visited.insert(key.clone()) {
+            continue;
+        }
+        let Some(node) = graph.node(&key) else {
+            continue;
+        };
+        for edge in &node.edges {
+            if edge.req_type.is_install() {
+                pending.push(edge.key.clone());
+            }
+        }
+    }
+    visited
 }

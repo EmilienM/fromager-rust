@@ -58,16 +58,16 @@ fn hermetic_settings() -> Settings {
 }
 
 fn plan_package(spec: &PackageSpec<'_>) -> PlanPackage {
+    plan_package_at(spec.name, "1.0.0", spec.requires)
+}
+
+fn plan_package_at(name: &str, package_version: &str, requires: &[&str]) -> PlanPackage {
     PlanPackage {
-        name: spec.name.to_owned(),
-        version: version("1.0.0"),
-        sdist_url: format!("https://files.test/{}-1.0.0.tar.gz", spec.name),
+        name: name.to_owned(),
+        version: version(package_version),
+        sdist_url: format!("https://files.test/{name}-{package_version}.tar.gz"),
         sdist_sha256: "0".repeat(64),
-        requires: spec
-            .requires
-            .iter()
-            .map(|spec| (*spec).to_owned())
-            .collect(),
+        requires: requires.iter().map(|spec| (*spec).to_owned()).collect(),
     }
 }
 
@@ -91,20 +91,54 @@ fn setup(specs: &[PackageSpec<'_>]) -> Fixture {
     Fixture { _root: root, work }
 }
 
+/// Stage `work/` for packages that may share a name at different versions.
+///
+/// Each tuple is `(canonical name, version, install requirements)`. This mirrors
+/// [`setup`] but keys every staged file by `name-version`, so a plan can hold
+/// two versions of one distribution.
+fn setup_versioned(specs: &[(&str, &str, &[&str])]) -> Fixture {
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let plan = Plan {
+        variant: "cpu".to_owned(),
+        mode: PlanMode::PerPackage,
+        packages: specs
+            .iter()
+            .map(|(name, package_version, requires)| {
+                plan_package_at(name, package_version, requires)
+            })
+            .collect(),
+    };
+    write_plan(&plan, &work.join("plan.lock")).unwrap();
+    for (name, package_version, _) in specs {
+        write_source_at(&work, name, name, package_version);
+        create_venv_at(&work, name, package_version);
+        write_build_meta_at(&work, name, package_version);
+    }
+    write_stub_dep_wheel(&work.join("index"));
+    Fixture { _root: root, work }
+}
+
 /// Record the build metadata `prepare` would have written for `name`, so the
 /// build stage can read its build-system requirements.
 fn write_build_meta(work: &Path, name: &str) {
+    write_build_meta_at(work, name, "1.0.0");
+}
+
+/// Record the build metadata for `name` at `package_version`.
+fn write_build_meta_at(work: &Path, name: &str, package_version: &str) {
     let directory = work.join("build-meta");
     fs::create_dir_all(&directory).unwrap();
     let metadata = serde_json::json!({
         "name": name,
-        "version": "1.0.0",
-        "sdist_url": format!("https://files.test/{name}-1.0.0.tar.gz"),
+        "version": package_version,
+        "sdist_url": format!("https://files.test/{name}-{package_version}.tar.gz"),
         "sdist_sha256": "0".repeat(64),
         "build_system": {"requires": [], "backend": "stub_backend"},
     });
     fs::write(
-        directory.join(format!("{name}-1.0.0.json")),
+        directory.join(format!("{name}-{package_version}.json")),
         serde_json::to_string_pretty(&metadata).unwrap(),
     )
     .unwrap();
@@ -112,12 +146,19 @@ fn write_build_meta(work: &Path, name: &str) {
 
 /// Write an unpacked source tree whose test backend lives in `sources/backend`.
 fn write_source(work: &Path, name: &str, project_name: &str) {
-    let source = work.join("sources").join(format!("{name}-1.0.0"));
+    write_source_at(work, name, project_name, "1.0.0");
+}
+
+/// Write an unpacked source tree for `name` at `package_version`.
+fn write_source_at(work: &Path, name: &str, project_name: &str, package_version: &str) {
+    let source = work
+        .join("sources")
+        .join(format!("{name}-{package_version}"));
     fs::create_dir_all(source.join("src/stub_pkg")).unwrap();
     fs::write(
         source.join("pyproject.toml"),
         format!(
-            "[project]\nname = \"{project_name}\"\nversion = \"1.0.0\"\n\n\
+            "[project]\nname = \"{project_name}\"\nversion = \"{package_version}\"\n\n\
              [build-system]\nrequires = []\nbuild-backend = \"stub_backend\"\n\
              backend-path = [\"../backend\"]\n"
         ),
@@ -136,7 +177,12 @@ fn write_source(work: &Path, name: &str, project_name: &str) {
 
 /// Create the build virtual environment for `name`.
 fn create_venv(work: &Path, name: &str) {
-    let venv = work.join("venvs").join(format!("{name}-1.0.0"));
+    create_venv_at(work, name, "1.0.0");
+}
+
+/// Create the build virtual environment for `name` at `package_version`.
+fn create_venv_at(work: &Path, name: &str, package_version: &str) {
+    let venv = work.join("venvs").join(format!("{name}-{package_version}"));
     fs::create_dir_all(venv.parent().unwrap()).unwrap();
     let output = Command::new("uv")
         .arg("venv")
@@ -618,6 +664,76 @@ async fn test_build_order_dependency_first() {
     assert_eq!(entries[1]["why"], "top-level");
     assert!(work.join("index/stub_a-1.0.0-0-py3-none-any.whl").is_file());
     assert!(work.join("index/stub_b-1.0.0-0-py3-none-any.whl").is_file());
+}
+
+#[tokio::test]
+async fn test_two_versions_of_one_package() {
+    // Arrange: two versions of stub-pkg share one dependency, all staged by
+    // hand as prepare would have left them. A multi-pin plan holds both
+    // versions of the distribution.
+    let fixture = setup_versioned(&[
+        ("stub-pkg", "1.0.0", &["stub-dep==1.0.0"]),
+        ("stub-pkg", "1.1.0", &["stub-dep==1.0.0"]),
+        ("stub-dep", "1.0.0", &[]),
+    ]);
+    let work = fixture.work();
+
+    // Act
+    build_with_options(work, &hermetic_settings(), None, false, &options(1))
+        .await
+        .unwrap();
+
+    // Assert: both versions were built into the shared flat index.
+    assert!(
+        work.join("index/stub_pkg-1.0.0-0-py3-none-any.whl")
+            .is_file(),
+        "version 1.0.0 must be built"
+    );
+    assert!(
+        work.join("index/stub_pkg-1.1.0-0-py3-none-any.whl")
+            .is_file(),
+        "version 1.1.0 must be built"
+    );
+
+    // Assert: the shared dependency was planned once and built once.
+    assert!(
+        work.join("index/stub_dep-1.0.0-0-py3-none-any.whl")
+            .is_file()
+    );
+    let entries = read_build_order(work);
+    assert_eq!(entries.len(), 3, "got build order: {entries:#?}");
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry["req"] == "stub-dep==1.0.0")
+            .count(),
+        1,
+        "the shared dependency must be built once, got: {entries:#?}"
+    );
+
+    // Assert: the graph keys each version separately and both depend on the
+    // shared dependency; the root pins both versions.
+    let graph = read_graph(&work.join("graph.json")).unwrap();
+    for key in ["stub-pkg==1.0.0", "stub-pkg==1.1.0"] {
+        let node = graph.node(key).unwrap_or_else(|| panic!("{key} missing"));
+        assert!(
+            node.edges
+                .iter()
+                .any(|edge| { edge.req_type == ReqType::Install && edge.key == "stub-dep==1.0.0" }),
+            "{key} must install-depend on stub-dep==1.0.0, got {:?}",
+            node.edges
+        );
+    }
+    let mut toplevel: Vec<&str> = graph
+        .node("")
+        .unwrap()
+        .edges
+        .iter()
+        .filter(|edge| edge.req_type == ReqType::Toplevel)
+        .map(|edge| edge.key.as_str())
+        .collect();
+    toplevel.sort_unstable();
+    assert_eq!(toplevel, vec!["stub-pkg==1.0.0", "stub-pkg==1.1.0"]);
 }
 
 #[tokio::test]

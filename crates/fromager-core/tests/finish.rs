@@ -3,8 +3,8 @@
 use std::fs;
 use std::path::Path;
 
-use fromager_core::finish::finish;
-use fromager_core::plan::{Plan, PlanMode, PlanPackage, write_plan};
+use fromager_core::finish::{constraints_skip_reason, finish};
+use fromager_core::plan::{Plan, PlanMode, PlanPackage, read_plan, write_plan};
 use pep440_rs::Version;
 use tempfile::TempDir;
 
@@ -175,6 +175,45 @@ async fn test_finish_writes_constraints_file() {
         fs::read_to_string(work.join("constraints.txt")).unwrap(),
         "stub-a==1.0.0\nstub-b==2.0.0\n"
     );
+}
+
+#[tokio::test]
+async fn test_constraints_skipped_multi_version() {
+    // Arrange: two versions of one distribution, both built.
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    let artifact = root.path().join("artifact");
+    fs::create_dir_all(work.join("index")).unwrap();
+    stage_plan(
+        &work,
+        vec![package("stub-pkg", "1.0.0"), package("stub-pkg", "1.1.0")],
+    );
+    fs::write(work.join("index/stub_pkg-1.0.0-py3-none-any.whl"), b"wheel").unwrap();
+    fs::write(work.join("index/stub_pkg-1.1.0-py3-none-any.whl"), b"wheel").unwrap();
+    fs::write(work.join("build-order.json"), b"[]").unwrap();
+    let plan = read_plan(&work.join("plan.lock")).unwrap();
+
+    // Act
+    let reason =
+        constraints_skip_reason(&plan).expect("a multi-version plan must skip constraints");
+    finish(&work, &artifact).await.unwrap();
+
+    // Assert: the reason explains the skip, no constraints file is written,
+    // and both versions are still collected.
+    assert!(
+        reason.contains("skipping constraints.txt generation"),
+        "reason must say what is skipped, got: {reason}"
+    );
+    assert!(
+        reason.contains("stub-pkg"),
+        "reason must name the multi-version package, got: {reason}"
+    );
+    assert!(
+        !work.join("constraints.txt").exists(),
+        "constraints.txt must not be written for a multi-version plan"
+    );
+    assert!(artifact.join("stub_pkg-1.0.0-py3-none-any.whl").is_file());
+    assert!(artifact.join("stub_pkg-1.1.0-py3-none-any.whl").is_file());
 }
 
 #[tokio::test]

@@ -66,11 +66,12 @@ fn is_build_requirement(req_type: ReqType) -> bool {
     )
 }
 
-/// Canonical names of the planned packages configured as heavy builds.
+/// Node keys of the planned packages configured as heavy builds.
 ///
-/// The flag lives in each package's settings file and defaults to off. It is
-/// read before dispatch because the scheduler must know whether a package needs
-/// the heavy lane before it takes a worker slot for it.
+/// The flag lives in each distribution's settings file and defaults to off, so
+/// every planned version of a heavy distribution is heavy. Keys are read before
+/// dispatch because the scheduler must know whether a package needs the heavy
+/// lane before it takes a worker slot for it.
 fn heavy_packages(plan: &Plan, settings_dir: Option<&Path>) -> Result<BTreeSet<String>> {
     let Some(dir) = settings_dir else {
         return Ok(BTreeSet::new());
@@ -79,7 +80,7 @@ fn heavy_packages(plan: &Plan, settings_dir: Option<&Path>) -> Result<BTreeSet<S
     for package in &plan.packages {
         let canonical = canonicalize(&package.name);
         if load_package_settings(dir, &canonical)?.build_options.heavy {
-            heavy.insert(canonical);
+            heavy.insert(format!("{canonical}=={}", package.version));
         }
     }
     Ok(heavy)
@@ -139,31 +140,27 @@ struct Topology {
 ///
 /// A build edge whose target is not a planned package is ignored: this stage
 /// does not build it, and it is already present in the flat index for the
-/// install to find. Multi-version plans are not supported yet (Task 7), so a
-/// package is identified by its canonical name.
+/// install to find. Packages are identified by their `name==version` node key,
+/// so two versions of one distribution stay separate.
 fn build_topology(graph: &BuildGraph, plan: &Plan) -> Topology {
     let planned: BTreeSet<String> = plan
         .packages
         .iter()
-        .map(|package| canonicalize(&package.name))
+        .map(|package| format!("{}=={}", canonicalize(&package.name), package.version))
         .collect();
     let mut build_dependencies: BTreeMap<String, BTreeSet<String>> = planned
         .iter()
-        .map(|name| (name.clone(), BTreeSet::new()))
+        .map(|key| (key.clone(), BTreeSet::new()))
         .collect();
     let mut dependents: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
     for package in &plan.packages {
-        let parent = canonicalize(&package.name);
-        let parent_key = format!("{parent}=={}", package.version);
+        let parent_key = format!("{}=={}", canonicalize(&package.name), package.version);
         let Some(node) = graph.node(&parent_key) else {
             continue;
         };
         for edge in &node.edges {
-            let Some(dependency) = graph.node(&edge.key) else {
-                continue;
-            };
-            let target = &dependency.canonicalized_name;
-            if !planned.contains(target) {
+            let target = edge.key.clone();
+            if !planned.contains(&target) {
                 continue;
             }
             let build = is_build_requirement(edge.req_type);
@@ -174,14 +171,14 @@ fn build_topology(graph: &BuildGraph, plan: &Plan) -> Topology {
             }
             if build {
                 build_dependencies
-                    .entry(parent.clone())
+                    .entry(parent_key.clone())
                     .or_default()
                     .insert(target.clone());
             }
             let existing = dependents
-                .entry(target.clone())
+                .entry(target)
                 .or_default()
-                .entry(parent.clone())
+                .entry(parent_key.clone())
                 .or_insert(false);
             *existing |= build;
         }
@@ -309,7 +306,12 @@ pub(crate) async fn run(
     let packages: BTreeMap<String, PlanPackage> = plan
         .packages
         .iter()
-        .map(|package| (canonicalize(&package.name), package.clone()))
+        .map(|package| {
+            (
+                format!("{}=={}", canonicalize(&package.name), package.version),
+                package.clone(),
+            )
+        })
         .collect();
     let total = packages.len();
     // A report left by an earlier run must never describe this one.
@@ -325,7 +327,7 @@ pub(crate) async fn run(
     let (order, topology) = {
         let graph = state.lock().unwrap_or_else(PoisonError::into_inner);
         (
-            graph.graph.build_order()?,
+            graph.graph.build_order_keys()?,
             build_topology(&graph.graph, plan),
         )
     };

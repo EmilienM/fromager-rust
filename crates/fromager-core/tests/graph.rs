@@ -11,10 +11,14 @@ fn version(text: &str) -> Version {
 }
 
 fn package(name: &str, requires: &[&str]) -> PlanPackage {
+    package_at(name, "1.0", requires)
+}
+
+fn package_at(name: &str, package_version: &str, requires: &[&str]) -> PlanPackage {
     PlanPackage {
         name: name.to_owned(),
-        version: version("1.0"),
-        sdist_url: format!("https://files.test/{name}-1.0.tar.gz"),
+        version: version(package_version),
+        sdist_url: format!("https://files.test/{name}-{package_version}.tar.gz"),
         sdist_sha256: "0".repeat(64),
         requires: requires.iter().map(|spec| (*spec).to_owned()).collect(),
     }
@@ -43,6 +47,45 @@ fn test_build_order_topological() {
 
     // Assert: dependencies come first.
     assert_eq!(order, vec!["c", "b", "a"]);
+}
+
+#[test]
+fn test_from_plan_multiple_versions_of_one_package() {
+    // Arrange: two versions of one distribution share a dependency. Both are
+    // top-level nodes because no other planned package requires either version.
+    let graph = BuildGraph::from_plan(&plan(vec![
+        package_at("stub-pkg", "1.0.0", &["stub-dep==1.0.0"]),
+        package_at("stub-pkg", "1.1.0", &["stub-dep==1.0.0"]),
+        package_at("stub-dep", "1.0.0", &[]),
+    ]))
+    .unwrap();
+
+    // Assert: each version is its own node.
+    assert!(graph.node("stub-pkg==1.0.0").is_some());
+    assert!(graph.node("stub-pkg==1.1.0").is_some());
+    assert!(graph.node("stub-dep==1.0.0").is_some());
+
+    // Assert: both install edges point at the shared dependency key.
+    for parent in ["stub-pkg==1.0.0", "stub-pkg==1.1.0"] {
+        let node = graph.node(parent).unwrap();
+        assert_eq!(node.edges.len(), 1, "{parent} edges: {:?}", node.edges);
+        assert_eq!(node.edges[0].key, "stub-dep==1.0.0");
+        assert_eq!(
+            node.edges[0].req_type,
+            fromager_core::graph::ReqType::Install
+        );
+    }
+
+    // Assert: both versions are inferred as top-level, the shared dependency
+    // is not.
+    let toplevel: Vec<&str> = graph
+        .node("")
+        .unwrap()
+        .edges
+        .iter()
+        .map(|edge| edge.key.as_str())
+        .collect();
+    assert_eq!(toplevel, vec!["stub-pkg==1.0.0", "stub-pkg==1.1.0"]);
 }
 
 #[test]

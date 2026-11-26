@@ -64,6 +64,9 @@ struct PlanArgs {
     #[arg(long, default_value = "work")]
     work_dir: PathBuf,
     /// Strict `name==version` pins.
+    ///
+    /// May include several versions of one distribution; each pin is resolved
+    /// separately and the closures are merged into one plan and graph.
     #[arg(required = true)]
     pins: Vec<String>,
 }
@@ -170,6 +173,9 @@ struct RunArgs {
     #[arg(long)]
     best_effort: bool,
     /// Strict `name==version` pins.
+    ///
+    /// May include several versions of one distribution; each pin is resolved
+    /// separately and the closures are merged into one plan and graph.
     #[arg(required = true)]
     pins: Vec<String>,
 }

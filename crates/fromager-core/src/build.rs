@@ -729,7 +729,7 @@ fn build_order_entry(package: &PlanPackage, graph: &BuildGraph, reused: bool) ->
         source_url: package.sdist_url.clone(),
         source_url_type: SourceUrlType::Sdist,
         source_provider: None,
-        why: why(graph, &canonical),
+        why: why(graph, &canonical, &package.version),
         reused,
     }
 }
@@ -891,9 +891,10 @@ fn remove_stale_wheels(index: &Path, canonical: &str, version: &Version) -> Resu
     Ok(())
 }
 
-/// Explain why `name` is in the build order, using the graph's edges.
-fn why(graph: &BuildGraph, name: &str) -> String {
-    let parents = graph.parents_of(name);
+/// Explain why `name` at `version` is in the build order, using the graph's
+/// edges to that exact node.
+fn why(graph: &BuildGraph, name: &str, version: &Version) -> String {
+    let parents = graph.parents_of(&format!("{name}=={version}"));
     if parents.is_empty() {
         "top-level".to_owned()
     } else {

@@ -127,6 +127,41 @@ dependencies = [
 }
 
 #[test]
+fn test_parse_uv_lock_pins_bare_dependencies() {
+    // Arrange: uv omitted the version of a dependency whose target has a
+    // single candidate, as a `uv.lock` dependency entry may do.
+    let text = r#"
+version = 1
+
+[[package]]
+name = "bar"
+version = "2.0.0"
+source = { registry = "https://pypi.test/simple" }
+sdist = { url = "https://files.test/bar-2.0.0.tar.gz", hash = "sha256:aa" }
+
+[[package]]
+name = "foo"
+version = "1.0.0"
+source = { registry = "https://pypi.test/simple" }
+sdist = { url = "https://files.test/foo-1.0.0.tar.gz", hash = "sha256:bb" }
+dependencies = [
+    { name = "bar" },
+]
+"#;
+
+    // Act
+    let packages = parse_uv_lock(text).unwrap();
+
+    // Assert: the bare dependency is pinned to the lock's own version, so it
+    // cannot become ambiguous after a multi-pin merge.
+    let foo = packages
+        .iter()
+        .find(|package| package.name == "foo")
+        .expect("foo must be in the plan");
+    assert_eq!(foo.requires, vec!["bar==2.0.0".to_owned()]);
+}
+
+#[test]
 fn test_parse_uv_lock_missing_sdist_errors() {
     // Arrange: a registry package that only publishes wheels.
     let text = r#"
