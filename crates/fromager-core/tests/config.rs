@@ -68,6 +68,24 @@ fn test_settings_full() {
 }
 
 #[test]
+fn test_settings_fondue_global_file() {
+    // Arrange: fondue's global settings file carries an `sbom` section, an
+    // `external_commands` section, and a global changelog keyed by variant
+    // with a flat entry list.
+    let fondue = fixture("settings_fondue.yaml");
+
+    // Act
+    let settings = load_settings(&fondue).expect("fondue's global settings must load");
+
+    // Assert: the accepted-but-unconsumed sections parse, the variant keeps
+    // its default, and the variant entries are a flat list.
+    assert!(settings.sbom.is_some());
+    assert!(settings.external_commands.is_some());
+    assert_eq!(settings.variant, "cpu");
+    assert_eq!(settings.changelog["cpu-ubi9"].len(), 1);
+}
+
+#[test]
 fn test_settings_unknown_field_rejected() {
     // Arrange
     let unknown = fixture("settings_unknown_field.yaml");

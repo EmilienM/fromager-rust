@@ -28,7 +28,7 @@ pub struct WheelSettings {
 }
 
 /// Global build settings.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     /// Build variant, such as `cpu` or `cuda`.
@@ -41,12 +41,21 @@ pub struct Settings {
     pub cache_indexes: Vec<IndexConfig>,
     /// Wheel build settings.
     pub wheels: WheelSettings,
-    /// Changelog entries keyed by build variant, then by public version.
+    /// Changelog entries keyed by build variant.
     ///
-    /// The entries of the active `variant` count toward every package's build
-    /// tag, in addition to that package's own changelog. Keys ignore a local
-    /// version suffix, so `1.0.0` covers `1.0.0+local.1`.
-    pub changelog: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    /// Each entry counts toward every package's build tag for that variant,
+    /// regardless of the package version, in addition to that package's own
+    /// per-version changelog. This matches fromager's global changelog format.
+    pub changelog: BTreeMap<String, Vec<String>>,
+    /// SBOM settings accepted for fondue compatibility; consumed in M3.
+    ///
+    /// Fondue's global settings file carries an `sbom` section. Fromager-rust
+    /// does not generate SBOMs yet, so the value is parsed as YAML and kept
+    /// unread.
+    pub sbom: Option<serde_yaml_ng::Value>,
+    /// Subprocess environment filtering accepted for fondue compatibility;
+    /// consumed in M3.
+    pub external_commands: Option<serde_yaml_ng::Value>,
 }
 
 impl Default for Settings {
@@ -61,6 +70,8 @@ impl Default for Settings {
             cache_indexes: Vec::new(),
             wheels: WheelSettings::default(),
             changelog: BTreeMap::new(),
+            sbom: None,
+            external_commands: None,
         }
     }
 }
@@ -125,10 +136,12 @@ pub struct PackageSettings {
 
 /// Compute the build tag for `version`.
 ///
-/// The numeric part is the number of changelog entries recorded for the public
-/// version in the active variant's global changelog plus the package changelog,
-/// so a version without entries gets `0`. A local version suffix is ignored:
-/// `1.0.0+local.1` counts the entries for `1.0.0`.
+/// The numeric part is the number of entry strings in the active variant's
+/// global changelog, which count for every package version, plus the number of
+/// package changelog entries recorded for the public version. A version with no
+/// entries in either place gets `0`, and a configured variant without a global
+/// changelog entry gets `0`. A local version suffix is ignored: `1.0.0+local.1`
+/// counts the package entries for `1.0.0`.
 ///
 /// Each configured suffix segment must match `^[a-zA-Z0-9.]+$`; the validated
 /// segments are joined with `_` and appended to the number, yielding a tag such
@@ -142,7 +155,6 @@ pub fn build_tag(
     let variant_changes = settings
         .changelog
         .get(&settings.variant)
-        .and_then(|versions| versions.get(&public))
         .map_or(0, Vec::len);
     let package_changes = package_settings.changelog.get(&public).map_or(0, Vec::len);
     let mut tag = (variant_changes + package_changes).to_string();

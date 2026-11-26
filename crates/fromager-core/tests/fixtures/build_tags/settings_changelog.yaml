@@ -1,8 +1,6 @@
 changelog:
   cpu:
-    "1.0.0":
-      - "cpu change"
+    - "cpu change"
   cuda:
-    "1.0.0":
-      - "cuda change one"
-      - "cuda change two"
+    - "cuda change one"
+    - "cuda change two"

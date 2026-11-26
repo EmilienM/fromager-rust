@@ -271,6 +271,37 @@ fn test_build_tag_ignores_variant_changelog_of_other_variants() {
 }
 
 #[test]
+fn test_build_tag_variant_mismatch_counts_nothing() {
+    // Arrange: fondue's global settings key their changelog by `cpu-ubi9`,
+    // while the configured variant keeps the `cpu` default.
+    let settings = load_settings(&fixtures().join("config/settings_fondue.yaml")).unwrap();
+    assert_eq!(settings.variant, "cpu");
+
+    // Act
+    let tag = build_tag(&settings, &PackageSettings::default(), &version(VERSION)).unwrap();
+
+    // Assert: the configured variant has no entries, so nothing counts.
+    assert_eq!(tag, "0");
+}
+
+#[test]
+fn test_build_tag_counts_fondue_variant_entry_when_active() {
+    // Arrange: fondue's global settings file, with the active variant set to
+    // one of its keys. cpu-ubi9 carries exactly one entry.
+    let settings = load_settings(&fixtures().join("config/settings_fondue.yaml")).unwrap();
+    let settings = Settings {
+        variant: "cpu-ubi9".to_owned(),
+        ..settings
+    };
+
+    // Act
+    let tag = build_tag(&settings, &PackageSettings::default(), &version(VERSION)).unwrap();
+
+    // Assert: the entry counts for any package version, yielding tag 1.
+    assert_eq!(tag, "1");
+}
+
+#[test]
 fn test_build_tag_adds_variant_and_package_changelog() {
     // Arrange: one cpu-variant entry and one package entry for the version.
     let settings = load_settings(&build_tags_fixtures().join("settings_changelog.yaml")).unwrap();
@@ -285,20 +316,25 @@ fn test_build_tag_adds_variant_and_package_changelog() {
 }
 
 #[test]
-fn test_build_tag_variant_changelog_ignores_local_version_suffix() {
-    // Arrange
+fn test_build_tag_variant_changelog_counts_for_any_version() {
+    // Arrange: the cpu variant's global changelog entry is not keyed by version.
     let settings = load_settings(&build_tags_fixtures().join("settings_changelog.yaml")).unwrap();
 
-    // Act: the local suffix is ignored, so the 1.0.0 variant entry is counted.
-    let tag = build_tag(
+    // Act: the entry counts for the version, a local-suffix variant, and a
+    // version the package never mentions.
+    let plain = build_tag(&settings, &PackageSettings::default(), &version(VERSION)).unwrap();
+    let local = build_tag(
         &settings,
         &PackageSettings::default(),
         &version("1.0.0+local.1"),
     )
     .unwrap();
+    let other = build_tag(&settings, &PackageSettings::default(), &version("2.0.0")).unwrap();
 
-    // Assert
-    assert_eq!(tag, "1");
+    // Assert: every version gets tag 1.
+    assert_eq!(plain, "1");
+    assert_eq!(local, "1");
+    assert_eq!(other, "1");
 }
 
 #[test]

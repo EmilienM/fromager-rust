@@ -1,0 +1,16 @@
+# Mirrors fondue/overrides/settings.yaml: an `sbom` section plus a global
+# changelog keyed by variant, where each variant carries a flat entry list.
+sbom:
+  supplier: "Organization: Red Hat"
+  namespace: "https://www.redhat.com"
+  creators:
+    - "Organization: Red Hat"
+  repository_url: "https://packages.redhat.com"
+external_commands:
+  keep_env:
+    - "FOO"
+changelog:
+  cpu-ubi9:
+    - "2026-08-10: downstream rebuild"
+  cuda-ubi9:
+    - "2026-08-10: downstream rebuild"
