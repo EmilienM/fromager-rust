@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 import re
+import time
 import tomllib
 import zipfile
 
@@ -12,6 +13,11 @@ RETURN_ENV = "STUB_BACKEND_RETURN"
 REQUIRED_ENV_FILE = "require_env.txt"
 CONFIG_SETTINGS_FILE = "config_settings.json"
 PRESERVE_CASE_FILE = "preserve_case.txt"
+# Seconds to sleep at the start of build_wheel, for scheduler timing tests.
+SLEEP_FILE = "sleep.txt"
+# Absolute path of a wheel that must already exist, proving a build dependency
+# finished before this package started.
+REQUIRE_INDEX_FILE = "require_index.txt"
 
 # Distinct requirement sets so tests can tell which hook supplied which set.
 WHEEL_REQUIREMENTS = ["stub-dep>=1"]
@@ -27,6 +33,28 @@ def _maybe_fail():
             key, _, value = fh.read().strip().partition("=")
         if os.environ.get(key) != value:
             raise RuntimeError(f"build environment is missing {key}={value}")
+
+
+def _maybe_require_index():
+    """Fail unless the artifact named in require_index.txt already exists."""
+    try:
+        with open(REQUIRE_INDEX_FILE, encoding="utf-8") as fh:
+            path = fh.read().strip()
+    except FileNotFoundError:
+        return
+    if path and not os.path.isfile(path):
+        raise RuntimeError(f"required artifact is not in the index yet: {path}")
+
+
+def _maybe_sleep():
+    """Sleep for the seconds named in sleep.txt, if present."""
+    try:
+        with open(SLEEP_FILE, encoding="utf-8") as fh:
+            seconds = float(fh.read().strip())
+    except (FileNotFoundError, ValueError):
+        return
+    if seconds > 0:
+        time.sleep(seconds)
 
 
 def _import_requirements(requirements):
@@ -67,17 +95,21 @@ def _record_config_settings(directory, hook, config_settings):
 
 
 def get_requires_for_build_wheel(config_settings=None):
+    _maybe_require_index()
     return list(WHEEL_REQUIREMENTS)
 
 
 def get_requires_for_build_sdist(config_settings=None):
+    _maybe_require_index()
     return list(SDIST_REQUIREMENTS)
 
 
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     _record_config_settings(wheel_directory, "build-wheel", config_settings)
     print("stub backend: building wheel")
+    _maybe_require_index()
     _maybe_fail()
+    _maybe_sleep()
     name, version = _project_metadata()
     dist = _dist_name(name)
     filename = os.environ.get(RETURN_ENV) or f"{dist}-{version}-py3-none-any.whl"
@@ -102,6 +134,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
 
 def build_sdist(sdist_directory, config_settings=None):
     _record_config_settings(sdist_directory, "build-sdist", config_settings)
+    _maybe_require_index()
     _maybe_fail()
     # The build stage must install the sdist hook's requirements before this
     # hook runs, so importing them here fails the build if that order is wrong.

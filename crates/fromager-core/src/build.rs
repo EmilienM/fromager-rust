@@ -1,11 +1,19 @@
-//! Build stage: drive PEP 517 hooks through the shim for every planned
-//! package, in dependency order, and publish the wheels to the flat index.
+//! Build stage: drive PEP 517 hooks through the shim for every planned package
+//! and publish the wheels to the flat index.
+//!
+//! Packages are dispatched by [`crate::scheduler`] as soon as every planned
+//! package they need at build time is complete. Each package's own hooks run
+//! sequentially; only different packages overlap.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use pep440_rs::Version;
@@ -18,8 +26,16 @@ use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
 use crate::plan::{PlanPackage, read_plan, resolved_versions, verify_uv};
 use crate::prepare::read_build_metadata;
 use crate::requirements::canonicalize;
-use crate::uv::{UV_CACHE_DIR, index_args, installed_versions, subprocess_env, uv_env};
+use crate::uv::{
+    DEFAULT_UV_TIMEOUT, UV_CACHE_DIR, index_args, installed_versions, subprocess_env, uv_env,
+};
 use crate::wheel::{add_dist_info_file, parse_wheel_filename, repack_wheel, unpack_wheel};
+
+/// Default timeout of one PEP 517 hook subprocess: 30 minutes.
+///
+/// A hook that hangs would otherwise pin a worker forever. Tests shrink it
+/// through [`BuildOptions::shim_timeout`].
+pub const DEFAULT_SHIM_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Name of the plan file read by the stage.
 const PLAN_FILE: &str = "plan.lock";
@@ -94,12 +110,13 @@ pub enum ShimOutput {
 /// Run one PEP 517 hook through the shim.
 ///
 /// The subprocess inherits only the filtered parent environment; [`build`] adds
-/// the per-package environment on top through its internal helper.
+/// the per-package environment on top through its internal helper. The hook is
+/// bounded by [`DEFAULT_SHIM_TIMEOUT`].
 ///
 /// `config_settings` entries are forwarded as `--config-setting KEY=VALUE`
 /// flags on the build hooks. The get-requires hooks never receive them, and an
 /// empty or absent map adds no flags.
-pub fn run_shim(
+pub async fn run_shim(
     venv_python: &Path,
     source_dir: &Path,
     hook: ShimHook,
@@ -113,17 +130,23 @@ pub fn run_shim(
         outdir,
         &BTreeMap::new(),
         config_settings,
+        DEFAULT_SHIM_TIMEOUT,
     )
+    .await
 }
 
 /// Run one PEP 517 hook with `extra_env` layered over the filtered environment.
-fn run_shim_with_env(
+///
+/// The hook process is killed if it outlives `timeout`, and the error names the
+/// hook, the source tree, the timeout, and the command.
+async fn run_shim_with_env(
     venv_python: &Path,
     source_dir: &Path,
     hook: ShimHook,
     outdir: Option<&Path>,
     extra_env: &BTreeMap<String, String>,
     config_settings: Option<&BTreeMap<String, String>>,
+    timeout: Duration,
 ) -> Result<ShimOutput> {
     let shim = shim_path()?;
     ensure!(
@@ -144,7 +167,7 @@ fn run_shim_with_env(
         );
     }
 
-    let mut command = Command::new(venv_python);
+    let mut command = tokio::process::Command::new(venv_python);
     command.arg(&shim).arg(hook.command()).arg(source_dir);
     if let Some(outdir) = outdir {
         command.arg(outdir);
@@ -157,11 +180,33 @@ fn run_shim_with_env(
         }
     }
     let env = subprocess_env(extra_env);
-    command.env_clear();
-    command.envs(&env);
-    let output = command
-        .output()
+    command
+        .env_clear()
+        .envs(&env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let command_line = format!(
+        "{} {} {} {}",
+        venv_python.display(),
+        shim.display(),
+        hook.command(),
+        source_dir.display()
+    );
+    let child = command
+        .spawn()
         .with_context(|| format!("running the PEP 517 shim for {}", source_dir.display()))?;
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "the {} hook for {} timed out after {timeout:?} (command: {command_line})",
+                hook.command(),
+                source_dir.display()
+            )
+        })?
+        .with_context(|| format!("waiting for the PEP 517 shim for {}", source_dir.display()))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -237,17 +282,129 @@ fn shim_path() -> Result<PathBuf> {
     bail!("cannot locate shim/pep517_shim.py; set {SHIM_PATH_ENV} to its path")
 }
 
-/// Build every package of `work_dir/plan.lock`, dependencies first.
+/// Options controlling how the build stage runs.
+#[derive(Debug, Clone)]
+pub struct BuildOptions {
+    /// Maximum number of packages built concurrently.
+    ///
+    /// Must be at least one. [`BuildOptions::default`] uses the number of
+    /// available CPUs.
+    pub max_workers: usize,
+    /// Timeout applied to each PEP 517 hook subprocess.
+    ///
+    /// Defaults to [`DEFAULT_SHIM_TIMEOUT`]. Tests shrink it to exercise the
+    /// timeout path without waiting.
+    pub shim_timeout: Duration,
+}
+
+impl Default for BuildOptions {
+    fn default() -> Self {
+        Self {
+            max_workers: default_max_workers(),
+            shim_timeout: DEFAULT_SHIM_TIMEOUT,
+        }
+    }
+}
+
+/// The number of available CPUs, or one when the count is unknown.
+fn default_max_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(1)
+}
+
+/// Immutable inputs shared by every package build of one run.
+pub(crate) struct BuildContext {
+    /// Absolute work directory shared by all stages.
+    pub(crate) work_dir: PathBuf,
+    /// Global settings.
+    pub(crate) settings: Settings,
+    /// Per-package settings directory, if configured.
+    pub(crate) settings_dir: Option<PathBuf>,
+    /// Planned versions by canonical package name.
+    pub(crate) plan_versions: BTreeMap<String, String>,
+    /// Scheduler and subprocess options.
+    pub(crate) options: BuildOptions,
+    /// Whether uv may use only the warmed cache and the flat index.
+    pub(crate) offline: bool,
+}
+
+/// State shared by the concurrent package tasks.
 ///
-/// The loop is sequential in M0; a scheduler comes in M2. One failure stops the
-/// run. Wheels are published to `work/index/` and each package is appended to
-/// `work/build-order.json` as soon as it is built.
+/// The graph, the completion-ordered build order, and their files live behind
+/// one mutex. A package finalizes under that mutex, so concurrent completions
+/// serialize their index publish and state-file writes and a reader never sees
+/// a half-written file.
+pub(crate) struct SharedState {
+    /// Graph updated with the build edges discovered while building.
+    pub(crate) graph: BuildGraph,
+    /// Build-order entries in completion order.
+    build_order: Vec<BuildOrderEntry>,
+    /// Path of `graph.json`.
+    graph_path: PathBuf,
+    /// Path of `build-order.json`.
+    build_order_path: PathBuf,
+    /// Flat index receiving the built wheels.
+    index_dir: PathBuf,
+}
+
+impl SharedState {
+    /// Write the graph then the build order, each atomically.
+    fn persist(&self) -> Result<()> {
+        self.graph.write_graph(&self.graph_path)?;
+        write_build_order(&self.build_order_path, &self.build_order)
+    }
+}
+
+/// Run `action` with the shared state locked.
+///
+/// `action` must not await: the lock is a `std::sync::Mutex` and every state
+/// update is short, synchronous file or in-memory work.
+fn with_state<T>(
+    state: &Mutex<SharedState>,
+    action: impl FnOnce(&mut SharedState) -> Result<T>,
+) -> Result<T> {
+    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+    action(&mut guard)
+}
+
+/// Build every package of `work_dir/plan.lock` with the default options.
+///
+/// Uses one worker per available CPU; see [`build_with_options`].
 pub async fn build(
     work_dir: &Path,
     settings: &Settings,
     settings_dir: Option<&Path>,
     offline: bool,
 ) -> Result<()> {
+    build_with_options(
+        work_dir,
+        settings,
+        settings_dir,
+        offline,
+        &BuildOptions::default(),
+    )
+    .await
+}
+
+/// Build every package of `work_dir/plan.lock`.
+///
+/// [`crate::scheduler`] dispatches a package as soon as every planned package
+/// it needs at build time is complete, up to `options.max_workers` at once.
+/// Wheels are published to `work/index/`, each package is appended to
+/// `work/build-order.json` in completion order, and `graph.json` is rewritten
+/// with the build edges discovered while building.
+pub async fn build_with_options(
+    work_dir: &Path,
+    settings: &Settings,
+    settings_dir: Option<&Path>,
+    offline: bool,
+    options: &BuildOptions,
+) -> Result<()> {
+    ensure!(
+        options.max_workers >= 1,
+        "the number of build workers must be at least 1"
+    );
     let work_dir = std::path::absolute(work_dir)
         .with_context(|| format!("resolving work directory {}", work_dir.display()))?;
     verify_uv().await?;
@@ -261,7 +418,6 @@ pub async fn build(
     // Only the planned packages are built; the graph may also carry the
     // unplanned build dependencies recorded by prepare.
     graph.set_planned_from_plan(&plan);
-    let order = graph.build_order()?;
     for directory in [BUILT_SDISTS_DIR, INDEX_DIR, WHEELS_BUILD_DIR, UV_CACHE_DIR] {
         let directory = work_dir.join(directory);
         fs::create_dir_all(&directory)
@@ -271,57 +427,42 @@ pub async fn build(
     let build_order_path = work_dir.join(BUILD_ORDER_FILE);
     write_build_order(&build_order_path, &[])?;
 
-    let packages: BTreeMap<String, &PlanPackage> = plan
-        .packages
-        .iter()
-        .map(|package| (canonicalize(&package.name), package))
-        .collect();
-    let plan_versions = resolved_versions(&plan);
-    for name in order {
-        let package = packages
-            .get(&name)
-            .with_context(|| format!("package {name} is missing from the plan"))?;
-        build_package(
-            &work_dir,
-            package,
-            settings,
-            settings_dir,
-            &mut graph,
-            &plan_versions,
-            &build_order_path,
-            offline,
-        )
-        .await
-        .with_context(|| format!("building {} {}", package.name, package.version))?;
-        // Persist after every package: a failure later in the run must not
-        // discard the edges of the packages already built, because a re-run
-        // reuses their wheels and would never re-record them.
-        graph.write_graph(&graph_path)?;
-    }
-    Ok(())
+    let context = Arc::new(BuildContext {
+        work_dir: work_dir.clone(),
+        settings: settings.clone(),
+        settings_dir: settings_dir.map(Path::to_path_buf),
+        plan_versions: resolved_versions(&plan),
+        options: options.clone(),
+        offline,
+    });
+    let state = Arc::new(Mutex::new(SharedState {
+        graph,
+        build_order: Vec::new(),
+        graph_path,
+        build_order_path,
+        index_dir: work_dir.join(INDEX_DIR),
+    }));
+    crate::scheduler::run(state, &plan, context).await
 }
 
 /// Build one package: discover requirements, install them, build the sdist and
 /// wheel, publish the wheel, and record the package in the build order.
 ///
 /// The build-backend and build-sdist hook requirements are recorded as edges of
-/// `graph`, with their versions read back from the build venv.
-#[allow(clippy::too_many_arguments)]
-async fn build_package(
-    work_dir: &Path,
+/// the shared graph, with their versions read back from the build venv. The
+/// final publish and state-file writes run under the shared lock.
+pub(crate) async fn build_package(
     package: &PlanPackage,
-    settings: &Settings,
-    settings_dir: Option<&Path>,
-    graph: &mut BuildGraph,
-    plan_versions: &BTreeMap<String, String>,
-    build_order_path: &Path,
-    offline: bool,
+    context: &BuildContext,
+    state: &Mutex<SharedState>,
 ) -> Result<()> {
+    let work_dir = &context.work_dir;
+    let settings = &context.settings;
     let canonical = canonicalize(&package.name);
     let id = format!("{}-{}", package.name, package.version);
     let source_dir = work_dir.join(SOURCES_DIR).join(&id);
     let venv_python = work_dir.join(VENVS_DIR).join(&id).join("bin/python");
-    let package_settings = match settings_dir {
+    let package_settings = match context.settings_dir.as_deref() {
         Some(dir) => load_package_settings(dir, &canonical)?,
         None => PackageSettings::default(),
     };
@@ -336,10 +477,16 @@ async fn build_package(
             "found existing wheel for {} {} with build tag {}",
             canonical, package.version, expected_tag
         );
-        return append_build_order(build_order_path, build_order_entry(package, graph, true));
+        with_state(state, |state| {
+            state
+                .build_order
+                .push(build_order_entry(package, &state.graph, true));
+            state.persist()
+        })?;
+        return Ok(());
     }
 
-    let env = package_env(work_dir, settings, &package_settings, offline);
+    let env = package_env(work_dir, settings, &package_settings, context.offline);
 
     let build_metadata = read_build_metadata(work_dir, &id)
         .with_context(|| format!("reading the build metadata of {canonical}"))?;
@@ -351,7 +498,10 @@ async fn build_package(
         None,
         &env,
         None,
-    )? {
+        context.options.shim_timeout,
+    )
+    .await?
+    {
         ShimOutput::Requires(requires) => requires,
         ShimOutput::Artifact(_) => bail!("the get-requires hook returned an artifact"),
     };
@@ -367,31 +517,29 @@ async fn build_package(
         None,
         &env,
         None,
-    )? {
+        context.options.shim_timeout,
+    )
+    .await?
+    {
         ShimOutput::Requires(requires) => requires,
         ShimOutput::Artifact(_) => bail!("the get-requires hook returned an artifact"),
     };
     if !sdist_requires.is_empty() {
         install_requires(&venv_python, &sdist_requires, work_dir, settings, &env).await?;
     }
-    if !backend_requires.is_empty() || !sdist_requires.is_empty() {
+    let resolved = if backend_requires.is_empty() && sdist_requires.is_empty() {
+        None
+    } else {
         // The versions the install resolved are the real targets of these
         // edges; planned packages are a fallback for anything not listed.
         let mut resolved = installed_versions(&venv_python, work_dir, settings).await?;
-        for (name, version) in plan_versions {
+        for (name, version) in &context.plan_versions {
             resolved
                 .entry(name.clone())
                 .or_insert_with(|| version.clone());
         }
-        let parent_key = format!("{canonical}=={}", package.version);
-        graph.record_requirements(
-            &parent_key,
-            ReqType::BuildBackend,
-            &backend_requires,
-            &resolved,
-        )?;
-        graph.record_requirements(&parent_key, ReqType::BuildSdist, &sdist_requires, &resolved)?;
-    }
+        Some(resolved)
+    };
 
     let sdist_dir = work_dir.join(BUILT_SDISTS_DIR);
     run_shim_with_env(
@@ -401,7 +549,9 @@ async fn build_package(
         Some(&sdist_dir),
         &env,
         Some(&package_settings.config_settings),
+        context.options.shim_timeout,
     )
+    .await
     .context("building the source distribution")?;
 
     let staging = work_dir.join(WHEELS_BUILD_DIR);
@@ -412,7 +562,9 @@ async fn build_package(
         Some(&staging),
         &env,
         Some(&package_settings.config_settings),
+        context.options.shim_timeout,
     )
+    .await
     .context("building the wheel")?
     {
         ShimOutput::Artifact(path) => path,
@@ -431,7 +583,7 @@ async fn build_package(
     embed_metadata(
         &root,
         &canonical,
-        settings_dir,
+        context.settings_dir.as_deref(),
         &build_metadata.build_system.requires,
         &backend_requires,
         &sdist_requires,
@@ -443,9 +595,29 @@ async fn build_package(
         .with_context(|| format!("removing {}", unpack_dir.display()))?;
     fs::remove_file(&artifact)
         .with_context(|| format!("removing the untagged wheel {}", artifact.display()))?;
-    publish_wheel(&tagged, &canonical, &package.version, &index)?;
 
-    append_build_order(build_order_path, build_order_entry(package, graph, false))
+    with_state(state, |state| {
+        if let Some(resolved) = &resolved {
+            let parent_key = format!("{canonical}=={}", package.version);
+            state.graph.record_requirements(
+                &parent_key,
+                ReqType::BuildBackend,
+                &backend_requires,
+                resolved,
+            )?;
+            state.graph.record_requirements(
+                &parent_key,
+                ReqType::BuildSdist,
+                &sdist_requires,
+                resolved,
+            )?;
+        }
+        publish_wheel(&tagged, &canonical, &package.version, &state.index_dir)?;
+        state
+            .build_order
+            .push(build_order_entry(package, &state.graph, false));
+        state.persist()
+    })
 }
 
 /// Write the fromager-compatible metadata files into the unpacked wheel's
@@ -588,6 +760,9 @@ fn package_env(
 
 /// Install `requires` into the build venv, from the flat index first and then
 /// the configured indexes.
+///
+/// The install is bounded by [`DEFAULT_UV_TIMEOUT`]; a hung uv process would
+/// otherwise stall a worker forever.
 async fn install_requires(
     venv_python: &Path,
     requires: &[String],
@@ -607,11 +782,23 @@ async fn install_requires(
         .args(requires)
         .current_dir(work_dir)
         .env_clear()
-        .envs(env);
-    let output = command
-        .output()
-        .await
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let command_line = format!(
+        "uv pip install --python {} {}",
+        venv_python.display(),
+        requires.join(" ")
+    );
+    let child = command
+        .spawn()
         .context("running `uv pip install`; uv must be installed and on PATH")?;
+    let output = tokio::time::timeout(DEFAULT_UV_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| anyhow::anyhow!("`{command_line}` timed out after {DEFAULT_UV_TIMEOUT:?}"))?
+        .context("waiting for `uv pip install`")?;
     ensure!(
         output.status.success(),
         "installing the build requirements failed: {}",
@@ -710,22 +897,39 @@ struct BuildOrderEntry {
 }
 
 /// Replace the build order file with `entries`.
+///
+/// The file is written to a temporary sibling and renamed into place, so a
+/// concurrent reader never sees a partial document.
 fn write_build_order(path: &Path, entries: &[BuildOrderEntry]) -> Result<()> {
     let contents = serde_json::to_string_pretty(entries).context("serializing the build order")?;
-    fs::write(path, contents).with_context(|| format!("writing {}", path.display()))
+    write_atomic(path, contents.as_bytes())
 }
 
-/// Append one entry to the build order file, keeping earlier entries.
-fn append_build_order(path: &Path, entry: BuildOrderEntry) -> Result<()> {
-    let mut entries: Vec<BuildOrderEntry> = if path.exists() {
-        let contents =
-            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        serde_json::from_str(&contents).with_context(|| format!("parsing {}", path.display()))?
-    } else {
-        Vec::new()
-    };
-    entries.push(entry);
-    write_build_order(path, &entries)
+/// Write `contents` to `path` through a temporary sibling and a rename.
+fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(BUILD_ORDER_FILE);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(
+        ".{file_name}.{}.{nanos}.{unique}.tmp",
+        std::process::id()
+    ));
+    fs::write(&temp, contents).with_context(|| format!("writing {}", temp.display()))?;
+    if let Err(err) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(err).with_context(|| format!("replacing {}", path.display()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

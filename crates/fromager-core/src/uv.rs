@@ -10,6 +10,8 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -19,6 +21,13 @@ use crate::requirements::canonicalize;
 
 /// Directory under the work dir holding uv's cache.
 pub(crate) const UV_CACHE_DIR: &str = "uv-cache";
+
+/// Default timeout of a uv invocation run by the build and prepare stages.
+///
+/// A hung uv process would otherwise stall a worker forever. Ten minutes is
+/// far above the time a local-wheel install or an installed-package listing
+/// needs, while still bounding an unexpected hang.
+pub(crate) const DEFAULT_UV_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Reduce `vars` to the parent variables the build needs.
 ///
@@ -132,7 +141,8 @@ pub(crate) async fn installed_versions(
     work_dir: &Path,
     settings: &Settings,
 ) -> Result<BTreeMap<String, String>> {
-    let output = tokio::process::Command::new("uv")
+    let mut command = tokio::process::Command::new("uv");
+    command
         .arg("pip")
         .arg("list")
         .arg("--python")
@@ -142,9 +152,22 @@ pub(crate) async fn installed_versions(
         .current_dir(work_dir)
         .env_clear()
         .envs(uv_env(work_dir, settings, false))
-        .output()
-        .await
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = command
+        .spawn()
         .context("running `uv pip list`; uv must be installed and on PATH")?;
+    let output = tokio::time::timeout(DEFAULT_UV_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "`uv pip list --python {}` timed out after {DEFAULT_UV_TIMEOUT:?}",
+                venv_python.display()
+            )
+        })?
+        .context("waiting for `uv pip list`")?;
     ensure!(
         output.status.success(),
         "`uv pip list` for {} failed: {}",

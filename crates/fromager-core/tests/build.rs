@@ -5,11 +5,17 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use fromager_core::build::{ShimHook, ShimOutput, build, run_shim};
+use fromager_core::build::{
+    BuildOptions, ShimHook, ShimOutput, build, build_with_options, run_shim,
+};
 use fromager_core::config::Settings;
 use fromager_core::finish::finish;
-use fromager_core::plan::{Plan, PlanMode, PlanPackage, write_plan};
+use fromager_core::graph::{BuildGraph, ReqType, read_graph};
+use fromager_core::plan::{Plan, PlanMode, PlanPackage, read_plan, resolved_versions, write_plan};
 use pep440_rs::Version;
 use tempfile::TempDir;
 
@@ -188,6 +194,76 @@ fn read_config_settings(directory: &Path) -> serde_json::Value {
     serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap()
 }
 
+/// Build options with a fixed worker count and the default shim timeout.
+fn options(max_workers: usize) -> BuildOptions {
+    BuildOptions {
+        max_workers,
+        ..BuildOptions::default()
+    }
+}
+
+/// Make the stub backend sleep `seconds` while building `name`'s wheel.
+fn write_sleep(work: &Path, name: &str, seconds: f64) {
+    let path = work
+        .join("sources")
+        .join(format!("{name}-1.0.0"))
+        .join("sleep.txt");
+    fs::write(path, seconds.to_string()).unwrap();
+}
+
+/// Make `name`'s backend fail unless `artifact` already exists.
+fn write_require_index(work: &Path, name: &str, artifact: &Path) {
+    let path = work
+        .join("sources")
+        .join(format!("{name}-1.0.0"))
+        .join("require_index.txt");
+    fs::write(path, artifact.display().to_string()).unwrap();
+}
+
+/// Write a `graph.json` that records each `(parent, dependency)` pair as a
+/// `build-system` edge, so the scheduler treats `dependency` as a build-time
+/// requirement of `parent`.
+fn write_graph_with_build_edges(work: &Path, edges: &[(&str, &str)]) {
+    let plan = read_plan(&work.join("plan.lock")).unwrap();
+    let mut graph = BuildGraph::from_plan(&plan).unwrap();
+    let resolved = resolved_versions(&plan);
+    for (parent, dependency) in edges {
+        graph
+            .record_requirements(
+                &format!("{parent}==1.0.0"),
+                ReqType::BuildSystem,
+                &[format!("{dependency}==1.0.0")],
+                &resolved,
+            )
+            .unwrap();
+    }
+    graph.write_graph(&work.join("graph.json")).unwrap();
+}
+
+/// Poll `graph.json` and `build-order.json`, returning the first read or parse
+/// failure observed. A missing file is fine: it has not been written yet.
+fn watch_state_files(work: &Path, stop: &AtomicBool) -> Option<String> {
+    while !stop.load(Ordering::Relaxed) {
+        for name in ["graph.json", "build-order.json"] {
+            let path = work.join(name);
+            let contents = match fs::read_to_string(&path) {
+                Ok(contents) => contents,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Some(format!("reading {}: {err}", path.display())),
+            };
+            if let Err(err) = serde_json::from_str::<serde_json::Value>(&contents) {
+                return Some(format!(
+                    "{} held invalid JSON: {err}: {}",
+                    path.display(),
+                    &contents[..contents.len().min(200)]
+                ));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    None
+}
+
 #[tokio::test]
 async fn test_config_settings_reach_backend() {
     // Arrange: settings carry a maturin build argument and a value containing
@@ -312,6 +388,7 @@ async fn test_build_stub_package_hermetic() {
         Some(outdir.path()),
         None,
     )
+    .await
     .unwrap();
     let ShimOutput::Artifact(path) = result else {
         panic!("build-sdist must return an artifact");
@@ -441,8 +518,9 @@ async fn test_build_order_dependency_first() {
     ]);
     let work = fixture.work();
 
-    // Act
-    build(work, &hermetic_settings(), None, false)
+    // Act: build sequentially, which is the max-workers=1 case and keeps the
+    // install-order output deterministic.
+    build_with_options(work, &hermetic_settings(), None, false, &options(1))
         .await
         .unwrap();
 
@@ -535,4 +613,254 @@ async fn test_build_case_preserved_wheel() {
             .is_file()
     );
     assert!(artifact.join("Stub_Case-1.0.0.tar.gz").is_file());
+}
+
+#[tokio::test]
+async fn test_concurrent_builds_overlap() {
+    // Arrange: two independent packages whose wheel hook sleeps. Built one at a
+    // time they take more than twice the sleep; built concurrently they do not.
+    let fixture = setup(&[
+        PackageSpec {
+            name: "slow-a",
+            project_name: "slow-a",
+            requires: &[],
+        },
+        PackageSpec {
+            name: "slow-b",
+            project_name: "slow-b",
+            requires: &[],
+        },
+    ]);
+    let work = fixture.work();
+    write_sleep(work, "slow-a", 2.0);
+    write_sleep(work, "slow-b", 2.0);
+
+    // Act
+    let started = std::time::Instant::now();
+    build_with_options(work, &hermetic_settings(), None, false, &options(2))
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    // Assert: both wheels exist and the two sleeps overlapped.
+    assert!(work.join("index/slow_a-1.0.0-0-py3-none-any.whl").is_file());
+    assert!(work.join("index/slow_b-1.0.0-0-py3-none-any.whl").is_file());
+    assert!(
+        elapsed < Duration::from_millis(3500),
+        "two 2s builds must overlap rather than add up, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_dependency_order_preserved() {
+    // Arrange: stub-a build-depends on stub-b through a build-system edge, and
+    // stub-a's backend fails unless stub-b's wheel is already in the index.
+    let fixture = setup(&[
+        PackageSpec {
+            name: "stub-a",
+            project_name: "stub-a",
+            requires: &[],
+        },
+        PackageSpec {
+            name: "stub-b",
+            project_name: "stub-b",
+            requires: &[],
+        },
+    ]);
+    let work = fixture.work();
+    write_graph_with_build_edges(work, &[("stub-a", "stub-b")]);
+    write_require_index(
+        work,
+        "stub-a",
+        &work.join("index/stub_b-1.0.0-0-py3-none-any.whl"),
+    );
+
+    // Act
+    build_with_options(work, &hermetic_settings(), None, false, &options(2))
+        .await
+        .unwrap();
+
+    // Assert: stub-b completed before stub-a was dispatched.
+    assert!(work.join("index/stub_a-1.0.0-0-py3-none-any.whl").is_file());
+    assert!(work.join("index/stub_b-1.0.0-0-py3-none-any.whl").is_file());
+    let entries = read_build_order(work);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries[0]["req"], "stub-b==1.0.0",
+        "the build dependency must complete first"
+    );
+}
+
+#[tokio::test]
+async fn test_build_dependency_cycle_fails_without_hanging() {
+    // Arrange: a build-dependency cycle the install-order sort cannot see.
+    let fixture = setup(&[
+        PackageSpec {
+            name: "stub-a",
+            project_name: "stub-a",
+            requires: &[],
+        },
+        PackageSpec {
+            name: "stub-b",
+            project_name: "stub-b",
+            requires: &[],
+        },
+    ]);
+    let work = fixture.work();
+    write_graph_with_build_edges(work, &[("stub-a", "stub-b"), ("stub-b", "stub-a")]);
+
+    // Act: building must fail rather than deadlock.
+    let err = build_with_options(work, &hermetic_settings(), None, false, &options(2))
+        .await
+        .unwrap_err();
+
+    // Assert: the error names the cycle and nothing was built.
+    assert!(
+        format!("{err:#}").contains("cycle"),
+        "the error must explain the unschedulable cycle: {err:#}"
+    );
+    assert!(!work.join("index/stub_a-1.0.0-0-py3-none-any.whl").exists());
+}
+
+#[tokio::test]
+async fn test_state_files_never_corrupt() {
+    // Arrange: several packages finishing at once while a watcher polls the
+    // state files for a partial document.
+    let fixture = setup(&[
+        PackageSpec {
+            name: "stress-0",
+            project_name: "stress-0",
+            requires: &[],
+        },
+        PackageSpec {
+            name: "stress-1",
+            project_name: "stress-1",
+            requires: &[],
+        },
+        PackageSpec {
+            name: "stress-2",
+            project_name: "stress-2",
+            requires: &[],
+        },
+        PackageSpec {
+            name: "stress-3",
+            project_name: "stress-3",
+            requires: &[],
+        },
+        PackageSpec {
+            name: "stress-4",
+            project_name: "stress-4",
+            requires: &[],
+        },
+        PackageSpec {
+            name: "stress-5",
+            project_name: "stress-5",
+            requires: &[],
+        },
+    ]);
+    let work = fixture.work();
+    let stop = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let stop = Arc::clone(&stop);
+        let work = work.to_path_buf();
+        std::thread::spawn(move || watch_state_files(&work, &stop))
+    };
+
+    // Act
+    let result = build_with_options(work, &hermetic_settings(), None, false, &options(6)).await;
+    stop.store(true, Ordering::Relaxed);
+    let observed = watcher.join().expect("the state-file watcher panicked");
+    result.unwrap();
+
+    // Assert: the watcher never saw invalid JSON and both files are complete.
+    if let Some(observed) = observed {
+        panic!("a state file was corrupted under concurrency: {observed}");
+    }
+    assert_eq!(read_build_order(work).len(), 6);
+    let graph = read_graph(&work.join("graph.json")).unwrap();
+    assert!(graph.nodes().count() >= 6);
+}
+
+#[tokio::test]
+async fn test_subprocess_timeout_fails_package() {
+    // Arrange: a backend whose wheel hook sleeps far past a tiny timeout.
+    let fixture = setup(&[PackageSpec {
+        name: "slow-pkg",
+        project_name: "slow-pkg",
+        requires: &[],
+    }]);
+    let work = fixture.work();
+    write_sleep(work, "slow-pkg", 5.0);
+    let opts = BuildOptions {
+        max_workers: 1,
+        shim_timeout: Duration::from_millis(300),
+    };
+
+    // Act
+    let err = build_with_options(work, &hermetic_settings(), None, false, &opts)
+        .await
+        .unwrap_err();
+
+    // Assert: the error names the timeout and the hook that exceeded it.
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("timed out"),
+        "the error must say the hook timed out: {message}"
+    );
+    assert!(
+        message.contains("300ms"),
+        "the error must name the configured timeout: {message}"
+    );
+    assert!(
+        message.contains("build-wheel"),
+        "the error must name the timed-out command: {message}"
+    );
+}
+
+#[tokio::test]
+async fn test_failure_drains_in_flight_builds() {
+    // Arrange: two independent packages; one fails fast while the other is
+    // still building. The failed run must let the in-flight build finish.
+    let fixture = setup(&[
+        PackageSpec {
+            name: "fail-a",
+            project_name: "fail-a",
+            requires: &[],
+        },
+        PackageSpec {
+            name: "slow-b",
+            project_name: "slow-b",
+            requires: &[],
+        },
+    ]);
+    let work = fixture.work();
+    write_sleep(work, "slow-b", 1.5);
+    let settings_dir = TempDir::new().unwrap();
+    fs::write(
+        settings_dir.path().join("fail-a.yaml"),
+        "env:\n  STUB_BACKEND_FAIL: \"boom\"\n",
+    )
+    .unwrap();
+
+    // Act: the first failure stops new dispatch but must not abort slow-b.
+    let err = build_with_options(
+        work,
+        &hermetic_settings(),
+        Some(settings_dir.path()),
+        false,
+        &options(2),
+    )
+    .await
+    .unwrap_err();
+
+    // Assert: the error names the failed package, and the in-flight build's
+    // wheel and build-order entry survived the drain.
+    assert!(format!("{err:#}").contains("fail-a"), "{err:#}");
+    assert!(
+        work.join("index/slow_b-1.0.0-0-py3-none-any.whl").is_file(),
+        "the in-flight build must complete during the drain, not be aborted"
+    );
+    let entries = read_build_order(work);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["req"], "slow-b==1.0.0");
 }

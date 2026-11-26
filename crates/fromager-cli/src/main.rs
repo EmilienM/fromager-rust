@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use fromager_core::build::build;
+use fromager_core::build::{BuildOptions, build_with_options};
 use fromager_core::config::{Settings, load_settings};
 use fromager_core::finish::finish;
 use fromager_core::graph::{BuildGraph, GRAPH_FILE};
@@ -103,6 +103,11 @@ struct BuildArgs {
     /// Use only the warmed uv cache and the flat index.
     #[arg(long)]
     offline: bool,
+    /// Maximum number of packages to build concurrently.
+    ///
+    /// Defaults to the number of available CPUs.
+    #[arg(long)]
+    max_workers: Option<usize>,
 }
 
 /// Arguments for the finish stage.
@@ -142,6 +147,11 @@ struct RunArgs {
     /// Build from the warmed uv cache only.
     #[arg(long)]
     offline: bool,
+    /// Maximum number of packages to build concurrently.
+    ///
+    /// Defaults to the number of available CPUs.
+    #[arg(long)]
+    max_workers: Option<usize>,
     /// Strict `name==version` pins.
     #[arg(required = true)]
     pins: Vec<String>,
@@ -186,11 +196,13 @@ async fn run_build(args: BuildArgs) -> Result<()> {
     let settings = load_cli_settings(args.settings_file.as_deref())?;
     ensure_settings_dir(args.settings_dir.as_deref())?;
     ensure_patches_dir(args.patches_dir.as_deref())?;
-    build(
+    let options = build_options(args.max_workers)?;
+    build_with_options(
         &args.work_dir,
         &settings,
         args.settings_dir.as_deref(),
         args.offline,
+        &options,
     )
     .await
 }
@@ -214,11 +226,13 @@ async fn run_pipeline(args: RunArgs) -> Result<()> {
     prepare(&args.work_dir, &settings, args.patches_dir.as_deref()).await?;
     println!("prepare: {} packages", plan.packages.len());
 
-    build(
+    let options = build_options(args.max_workers)?;
+    build_with_options(
         &args.work_dir,
         &settings,
         args.settings_dir.as_deref(),
         args.offline,
+        &options,
     )
     .await?;
     println!("build: {} packages", plan.packages.len());
@@ -280,4 +294,14 @@ fn load_cli_settings(explicit: Option<&Path>) -> Result<Settings> {
         }
         None => Ok(Settings::default()),
     }
+}
+
+/// Build options from the `--max-workers` flag, defaulting to the CPU count.
+fn build_options(max_workers: Option<usize>) -> Result<BuildOptions> {
+    let mut options = BuildOptions::default();
+    if let Some(workers) = max_workers {
+        ensure!(workers >= 1, "--max-workers must be at least 1");
+        options.max_workers = workers;
+    }
+    Ok(options)
 }
