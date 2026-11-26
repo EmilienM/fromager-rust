@@ -1,14 +1,38 @@
-"""Minimal PEP 517 backend used by the PEP 517 shim integration tests."""
+"""Minimal PEP 517 backend used by the PEP 517 shim and build tests."""
 
 import os
+import re
+import tomllib
 
 FAIL_ENV = "STUB_BACKEND_FAIL"
+RETURN_ENV = "STUB_BACKEND_RETURN"
+REQUIRED_ENV_FILE = "require_env.txt"
 
 
 def _maybe_fail():
     message = os.environ.get(FAIL_ENV)
     if message is not None:
         raise RuntimeError(f"stub backend failure: {message}")
+    if os.path.isfile(REQUIRED_ENV_FILE):
+        with open(REQUIRED_ENV_FILE, encoding="utf-8") as fh:
+            key, _, value = fh.read().strip().partition("=")
+        if os.environ.get(key) != value:
+            raise RuntimeError(f"build environment is missing {key}={value}")
+
+
+def _project_metadata():
+    """Return the project name and version declared in the source tree."""
+    try:
+        with open("pyproject.toml", "rb") as fh:
+            project = tomllib.load(fh).get("project", {})
+    except FileNotFoundError:
+        project = {}
+    return project.get("name", "stub_pkg"), project.get("version", "1.0.0")
+
+
+def _dist_name(name):
+    """Wheel-normalize a project name per PEP 427."""
+    return re.sub(r"[-_.]+", "_", name).lower()
 
 
 def get_requires_for_build_wheel(config_settings=None):
@@ -22,15 +46,18 @@ def get_requires_for_build_sdist(config_settings=None):
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     print("stub backend: building wheel")
     _maybe_fail()
-    filename = "stub_pkg-1.0.0-py3-none-any.whl"
-    with open(os.path.join(wheel_directory, filename), "w", encoding="utf-8") as fh:
-        fh.write("stub wheel\n")
+    name, version = _project_metadata()
+    filename = os.environ.get(RETURN_ENV) or f"{_dist_name(name)}-{version}-py3-none-any.whl"
+    if RETURN_ENV not in os.environ:
+        with open(os.path.join(wheel_directory, filename), "w", encoding="utf-8") as fh:
+            fh.write("stub wheel\n")
     return filename
 
 
 def build_sdist(sdist_directory, config_settings=None):
     _maybe_fail()
-    filename = "stub_pkg-1.0.0.tar.gz"
+    name, version = _project_metadata()
+    filename = f"{_dist_name(name)}-{version}.tar.gz"
     with open(os.path.join(sdist_directory, filename), "w", encoding="utf-8") as fh:
         fh.write("stub sdist\n")
     return filename

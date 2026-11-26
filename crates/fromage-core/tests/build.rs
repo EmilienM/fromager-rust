@@ -1,0 +1,302 @@
+//! Tests for the build stage: shim invocation, package environments, offline
+//! mode, and the incremental `build-order.json` output.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use fromage_core::build::{ShimHook, ShimOutput, build, run_shim};
+use fromage_core::config::Settings;
+use fromage_core::plan::{Plan, PlanMode, PlanPackage, write_plan};
+use pep440_rs::Version;
+use tempfile::TempDir;
+
+/// A package to stage by hand, as `prepare` would have left it on disk.
+struct PackageSpec<'a> {
+    /// Canonical name used in the plan and the work dir layout.
+    name: &'a str,
+    /// Project name written to the source tree's `pyproject.toml`.
+    project_name: &'a str,
+    /// Plan requirements of the package.
+    requires: &'a [&'a str],
+}
+
+/// A work dir staged with prepare-equivalent outputs for every package.
+struct Fixture {
+    _root: TempDir,
+    work: PathBuf,
+}
+
+impl Fixture {
+    fn work(&self) -> &Path {
+        &self.work
+    }
+}
+
+fn version(text: &str) -> Version {
+    text.parse().unwrap()
+}
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+/// Settings with no indexes, so only the flat index can serve requirements.
+fn hermetic_settings() -> Settings {
+    Settings {
+        indexes: Vec::new(),
+        ..Settings::default()
+    }
+}
+
+fn plan_package(spec: &PackageSpec<'_>) -> PlanPackage {
+    PlanPackage {
+        name: spec.name.to_owned(),
+        version: version("1.0.0"),
+        sdist_url: format!("https://files.test/{}-1.0.0.tar.gz", spec.name),
+        sdist_sha256: "0".repeat(64),
+        requires: spec
+            .requires
+            .iter()
+            .map(|spec| (*spec).to_owned())
+            .collect(),
+    }
+}
+
+/// Stage `work/` as `prepare` would have, without downloading anything.
+fn setup(specs: &[PackageSpec<'_>]) -> Fixture {
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let plan = Plan {
+        variant: "cpu".to_owned(),
+        mode: PlanMode::PerPackage,
+        packages: specs.iter().map(plan_package).collect(),
+    };
+    write_plan(&plan, &work.join("plan.lock")).unwrap();
+    for spec in specs {
+        write_source(&work, spec.name, spec.project_name);
+        create_venv(&work, spec.name);
+    }
+    write_stub_dep_wheel(&work.join("index"));
+    Fixture { _root: root, work }
+}
+
+/// Write an unpacked source tree whose test backend lives in `sources/backend`.
+fn write_source(work: &Path, name: &str, project_name: &str) {
+    let source = work.join("sources").join(format!("{name}-1.0.0"));
+    fs::create_dir_all(source.join("src/stub_pkg")).unwrap();
+    fs::write(
+        source.join("pyproject.toml"),
+        format!(
+            "[project]\nname = \"{project_name}\"\nversion = \"1.0.0\"\n\n\
+             [build-system]\nrequires = []\nbuild-backend = \"stub_backend\"\n\
+             backend-path = [\"../backend\"]\n"
+        ),
+    )
+    .unwrap();
+    fs::write(source.join("src/stub_pkg/__init__.py"), "").unwrap();
+
+    let backend = work.join("sources/backend");
+    fs::create_dir_all(&backend).unwrap();
+    fs::copy(
+        fixtures().join("backend/stub_backend.py"),
+        backend.join("stub_backend.py"),
+    )
+    .unwrap();
+}
+
+/// Create the build virtual environment for `name`.
+fn create_venv(work: &Path, name: &str) {
+    let venv = work.join("venvs").join(format!("{name}-1.0.0"));
+    fs::create_dir_all(venv.parent().unwrap()).unwrap();
+    let output = Command::new("uv")
+        .arg("venv")
+        .arg(&venv)
+        .env("UV_PYTHON_DOWNLOADS", "never")
+        .output()
+        .expect("uv must be on PATH");
+    assert!(
+        output.status.success(),
+        "uv venv failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(venv.join("bin/python").exists());
+}
+
+/// Add the wheel satisfying the stub backend's build requirement to the flat
+/// index, so the build requirement install stays hermetic.
+fn write_stub_dep_wheel(index: &Path) {
+    fs::create_dir_all(index).unwrap();
+    let file = fs::File::create(index.join("stub_dep-1.0.0-py3-none-any.whl")).unwrap();
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default();
+    let mut add = |name: &str, contents: &str| {
+        writer.start_file(name, options).unwrap();
+        writer.write_all(contents.as_bytes()).unwrap();
+    };
+    add("stub_dep/__init__.py", "");
+    add(
+        "stub_dep-1.0.0.dist-info/METADATA",
+        "Metadata-Version: 2.1\nName: stub-dep\nVersion: 1.0.0\n",
+    );
+    add(
+        "stub_dep-1.0.0.dist-info/WHEEL",
+        "Wheel-Version: 1.0\nGenerator: stub\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    );
+    add("stub_dep-1.0.0.dist-info/RECORD", "");
+    writer.finish().unwrap();
+}
+
+fn read_build_order(work: &Path) -> Vec<serde_json::Value> {
+    let path = work.join("build-order.json");
+    serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn test_build_stub_package_hermetic() {
+    // Arrange: one package whose project name differs in case and separators
+    // from its canonical name.
+    let fixture = setup(&[PackageSpec {
+        name: "stub-pkg",
+        project_name: "Stub_Pkg",
+        requires: &[],
+    }]);
+    let work = fixture.work();
+
+    // Act
+    build(work, &hermetic_settings(), None, false)
+        .await
+        .unwrap();
+
+    // Assert: the canonical wheel landed in the flat index and the sdist was
+    // built into work/sdists/.
+    assert!(
+        work.join("index/stub_pkg-1.0.0-py3-none-any.whl").is_file(),
+        "the built wheel must land in the flat index under its canonical name"
+    );
+    assert!(
+        work.join("sdists/stub_pkg-1.0.0.tar.gz").is_file(),
+        "build-sdist must write into work/sdists/"
+    );
+    let entries = read_build_order(work);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["req"], "stub-pkg==1.0.0");
+    assert_eq!(entries[0]["source_provider"], "pypi-sdist");
+    assert_eq!(
+        entries[0]["source_url"],
+        "https://files.test/stub-pkg-1.0.0.tar.gz"
+    );
+    assert_eq!(entries[0]["why"], "top-level");
+
+    // Assert: the discovered build requirement was installed into the venv.
+    let output = Command::new(work.join("venvs/stub-pkg-1.0.0/bin/python"))
+        .args(["-c", "import stub_dep"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "the build requirement stub-dep must be installed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Assert: the sdist hook also works through `run_shim` directly.
+    let outdir = TempDir::new().unwrap();
+    let result = run_shim(
+        &work.join("venvs/stub-pkg-1.0.0/bin/python"),
+        &work.join("sources/stub-pkg-1.0.0"),
+        ShimHook::BuildSdist,
+        Some(outdir.path()),
+    )
+    .unwrap();
+    let ShimOutput::Artifact(path) = result else {
+        panic!("build-sdist must return an artifact");
+    };
+    assert_eq!(path.file_name().unwrap(), "stub_pkg-1.0.0.tar.gz");
+    assert!(path.is_file());
+}
+
+#[tokio::test]
+async fn test_build_offline_uses_cache() {
+    // Arrange: warm the uv cache and the build venv with an online build.
+    let fixture = setup(&[PackageSpec {
+        name: "stub-pkg",
+        project_name: "stub-pkg",
+        requires: &[],
+    }]);
+    let work = fixture.work();
+    let settings = hermetic_settings();
+    build(work, &settings, None, false).await.unwrap();
+
+    // Act: build again with offline mode enabled.
+    build(work, &settings, None, true).await.unwrap();
+
+    // Assert: the offline run still produced the wheel and one order entry.
+    assert!(work.join("index/stub_pkg-1.0.0-py3-none-any.whl").is_file());
+    assert_eq!(read_build_order(work).len(), 1);
+}
+
+#[tokio::test]
+async fn test_build_env_applied() {
+    // Arrange: the source tree requires STUB_MARKER=1 in the build
+    // environment, supplied only through per-package settings.
+    let fixture = setup(&[PackageSpec {
+        name: "stub-pkg",
+        project_name: "stub-pkg",
+        requires: &[],
+    }]);
+    let work = fixture.work();
+    fs::write(
+        work.join("sources/stub-pkg-1.0.0/require_env.txt"),
+        "STUB_MARKER=1\n",
+    )
+    .unwrap();
+    let settings_dir = TempDir::new().unwrap();
+    fs::write(
+        settings_dir.path().join("stub-pkg.yaml"),
+        "env:\n  STUB_MARKER: \"1\"\n",
+    )
+    .unwrap();
+
+    // Act
+    build(work, &hermetic_settings(), Some(settings_dir.path()), false)
+        .await
+        .unwrap();
+
+    // Assert
+    assert!(work.join("index/stub_pkg-1.0.0-py3-none-any.whl").is_file());
+}
+
+#[tokio::test]
+async fn test_build_order_dependency_first() {
+    // Arrange: stub-a depends on stub-b, declared in that order.
+    let fixture = setup(&[
+        PackageSpec {
+            name: "stub-a",
+            project_name: "stub-a",
+            requires: &["stub-b==1.0.0"],
+        },
+        PackageSpec {
+            name: "stub-b",
+            project_name: "stub-b",
+            requires: &[],
+        },
+    ]);
+    let work = fixture.work();
+
+    // Act
+    build(work, &hermetic_settings(), None, false)
+        .await
+        .unwrap();
+
+    // Assert: the dependency is built first and explained as such.
+    let entries = read_build_order(work);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["req"], "stub-b==1.0.0");
+    assert_eq!(entries[0]["why"], "dependency of stub-a");
+    assert_eq!(entries[1]["req"], "stub-a==1.0.0");
+    assert_eq!(entries[1]["why"], "top-level");
+    assert!(work.join("index/stub_a-1.0.0-py3-none-any.whl").is_file());
+    assert!(work.join("index/stub_b-1.0.0-py3-none-any.whl").is_file());
+}

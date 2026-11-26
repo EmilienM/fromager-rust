@@ -1,6 +1,7 @@
 //! Tests for the PEP 517 shim CLI and JSON contract.
 
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -165,6 +166,75 @@ fn test_shim_backend_error() {
     assert!(
         !error.contains("Traceback"),
         "error must not contain a traceback: {error}"
+    );
+}
+
+#[test]
+fn test_shim_rejects_missing_artifact() {
+    // Arrange: the backend reports an artifact it never wrote.
+    let venv = venv();
+    let source = pkg_stub();
+    let outdir = TempDir::new().unwrap();
+
+    // Act
+    let output = run_shim(
+        &venv.python,
+        vec![
+            "build-wheel".into(),
+            source.into_os_string(),
+            outdir.path().as_os_str().to_os_string(),
+        ],
+        &[("STUB_BACKEND_RETURN", "missing-1.0.0-py3-none-any.whl")],
+    );
+
+    // Assert: the missing artifact becomes a backend error, not success.
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "expected exit 2, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let error = json["error"].as_str().expect("error must be a string");
+    assert!(
+        error.contains("missing-1.0.0-py3-none-any.whl"),
+        "error must name the missing artifact: {error}"
+    );
+}
+
+#[test]
+fn test_shim_rejects_artifact_outside_outdir() {
+    // Arrange: the backend reports an existing file above the output dir.
+    let venv = venv();
+    let source = pkg_stub();
+    let root = TempDir::new().unwrap();
+    let outdir = root.path().join("out");
+    fs::create_dir_all(&outdir).unwrap();
+    fs::write(root.path().join("escape.whl"), "escaped").unwrap();
+
+    // Act
+    let output = run_shim(
+        &venv.python,
+        vec![
+            "build-wheel".into(),
+            source.into_os_string(),
+            outdir.as_os_str().to_os_string(),
+        ],
+        &[("STUB_BACKEND_RETURN", "../escape.whl")],
+    );
+
+    // Assert: the escaping artifact is refused.
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "expected exit 2, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let error = json["error"].as_str().expect("error must be a string");
+    assert!(
+        error.contains("outside"),
+        "error must report the escaping artifact: {error}"
     );
 }
 

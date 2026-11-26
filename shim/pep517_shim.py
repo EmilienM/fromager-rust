@@ -54,6 +54,17 @@ def load_backend(source_dir: str) -> Any:
     return backend
 
 
+def checked_artifact(outdir: str, filename: str) -> str:
+    """Resolve a backend artifact, rejecting missing or escaping paths."""
+    root = os.path.realpath(outdir)
+    path = os.path.realpath(os.path.join(outdir, filename))
+    if os.path.commonpath([path, root]) != root:
+        raise RuntimeError(f"backend returned {filename!r}, which is outside {outdir}")
+    if not os.path.isfile(path):
+        raise RuntimeError(f"backend returned {filename!r}, which does not exist in {outdir}")
+    return path
+
+
 def run(command: str, source_dir: str, outdir: str | None) -> dict[str, Any]:
     """Load the backend and dispatch ``command``, returning the JSON payload."""
     os.chdir(source_dir)
@@ -70,7 +81,7 @@ def run(command: str, source_dir: str, outdir: str | None) -> dict[str, Any]:
         filename = backend.build_sdist(outdir, None)
     else:
         filename = backend.build_wheel(outdir, None)
-    return {"path": os.path.abspath(os.path.join(outdir, filename))}
+    return {"path": checked_artifact(outdir, filename)}
 
 
 def main(argv: Sequence[str]) -> int:

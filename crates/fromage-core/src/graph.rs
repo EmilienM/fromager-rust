@@ -122,6 +122,22 @@ impl BuildGraph {
         Ok(order)
     }
 
+    /// Return the canonical names of the packages that depend on `name`.
+    ///
+    /// Names are sorted and deduplicated. An empty result means the package has
+    /// no dependents in the plan, i.e. it is a top-level package.
+    pub fn parents_of(&self, name: &str) -> Vec<String> {
+        let mut parents: Vec<String> = self
+            .edges
+            .iter()
+            .filter(|(_, child, _)| child == name)
+            .map(|(parent, _, _)| parent.clone())
+            .collect();
+        parents.sort();
+        parents.dedup();
+        parents
+    }
+
     /// Write the graph to `path` as the M0 internal JSON shape.
     pub fn write_json(&self, path: &Path) -> Result<()> {
         let nodes: Vec<serde_json::Value> = self

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
+use fromage_core::build::build;
 use fromage_core::config::{Settings, load_settings};
 use fromage_core::graph::BuildGraph;
 use fromage_core::plan::{resolve, verify_uv, write_plan};
@@ -28,6 +29,8 @@ enum Command {
     Plan(PlanArgs),
     /// Download and unpack sources and create their build environments.
     Prepare(PrepareArgs),
+    /// Build every planned package in dependency order.
+    Build(BuildArgs),
 }
 
 /// Arguments for the plan stage.
@@ -68,12 +71,32 @@ struct PrepareArgs {
     work_dir: PathBuf,
 }
 
+/// Arguments for the build stage.
+#[derive(Debug, Args)]
+struct BuildArgs {
+    /// Global settings file.
+    ///
+    /// Defaults to `settings.yaml` when it exists, built-in settings otherwise.
+    #[arg(long)]
+    settings_file: Option<PathBuf>,
+    /// Per-package settings directory.
+    #[arg(long)]
+    settings_dir: Option<PathBuf>,
+    /// Work directory shared by all stages.
+    #[arg(long, default_value = "work")]
+    work_dir: PathBuf,
+    /// Use only the warmed uv cache and the flat index.
+    #[arg(long)]
+    offline: bool,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Plan(args) => run_plan(args).await,
         Command::Prepare(args) => run_prepare(args).await,
+        Command::Build(args) => run_build(args).await,
     }
 }
 
@@ -116,6 +139,25 @@ async fn run_prepare(args: PrepareArgs) -> Result<()> {
         );
     }
     prepare(&args.work_dir, &settings).await
+}
+
+/// Run the build stage.
+async fn run_build(args: BuildArgs) -> Result<()> {
+    let settings = load_cli_settings(args.settings_file.as_deref())?;
+    if let Some(dir) = &args.settings_dir {
+        ensure!(
+            dir.is_dir(),
+            "settings directory {} does not exist",
+            dir.display()
+        );
+    }
+    build(
+        &args.work_dir,
+        &settings,
+        args.settings_dir.as_deref(),
+        args.offline,
+    )
+    .await
 }
 
 /// Load settings from an explicit file, the default file, or the defaults.
