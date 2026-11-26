@@ -141,6 +141,43 @@ where it does not fit.
    settings, build requirements, elfdeps, SBOM); write `graph.json`,
    `build-order.json`, constraints; collect the artifact directory.
 
+### Multi-pin, multi-version, and bulk modes
+
+One invocation accepts N pins, including multiple versions of the same
+distribution: per-pin sub-plans over a shared graph and shared flat index
+(mirroring how `fnd build` bootstraps each pin into a shared work-dir
+today). The catalog's `bulk` build mode (one resolve of the whole set
+against a shared constraints spine, for torch-scale sets) is a later
+milestone; the plan format carries a mode field from M0 so adding it is
+not a rewrite.
+
+### Multi-interpreter targets
+
+The Python interpreter/ABI tag is a first-class axis of the plan (a target
+set), not a variant afterthought. One invocation may target multiple
+interpreters (cp312 now, cp314 later): compiled packages build once per
+target, pure wheels build once, and per-target wheels land in the same
+artifact directory. Config selects the target set; the default is the
+single current interpreter.
+
+### Process model and offline re-planning
+
+plan/prepare/build/finish are subcommands of one process with on-disk
+stage state, each resumable. The current all-or-nothing Konflux build task
+runs them in sequence in one pod; the resumable boundaries keep a later
+split into separate Tekton tasks open without redesign. The build phase is
+offline: re-planning uses only index metadata cached during plan and
+prepare; a disagreement that needs fresh network fails the run and it
+restarts from the plan stage.
+
+### Output parity
+
+`graph.json` and `build-order.json` keep today's field-level shapes.
+Wheel-embedded metadata keeps today's filenames, including
+`fromager.spdx.json` (SPDX 2.3, shipped unmodified per Fondue ADR-0025,
+until that ADR is revisited). elfdeps is reimplemented in Rust with
+semantically equivalent output, not bit-identical.
+
 ### Scheduling
 
 Tokio. Continuous dispatch (queue a package the moment its build deps are
@@ -212,6 +249,29 @@ test that proves it.
   versionmap); declarative patching; cooldown; digest lineage.
 - **M4**: cp314 multi-target builds; Konflux integration; settings-corpus
   migration tooling.
+
+## Open questions (Emilien)
+
+1. Cutover bar and parallel-run period: does the whole legacy corpus
+   (~321 settings, ~205 plugins) need to build under fromage-rust before
+   Python fromager retires, or universal first and compiled/torch later?
+   During migration, do unconverted packages keep building with Python
+   fromager into the same stage index? Sets M4 sizing and how lossless the
+   settings converter must be for the long tail.
+2. Builder image ownership: M1 (uv against system OpenSSL) needs a
+   Rust-capable builder image (Rust toolchain, openssl-devel, pinned uv,
+   Python 3.12, an elfdeps equivalent) that does not exist; Fondue owns
+   Containerfiles today. Does fromage-rust carry its own builder
+   Containerfiles, or is image work handed to Fondue?
+3. Version enumeration after fromager retires: `fnd check-updates` shells
+   out to `fromager package list-versions --format json` and depends on
+   its output shape. Proposed: fromage-rust provides the equivalent
+   command (provider profiles and cooldown data already live there);
+   needs a yes/no since it widens the command surface beyond "builder".
+4. Output consumers beyond `fnd` and the GitLab fondue pipelines (base
+   images? release engineering?): any reader of `graph.json`,
+   `build-order.json`, or wheel-embedded metadata we cannot see from
+   these repos?
 
 ## Left to the builder
 
