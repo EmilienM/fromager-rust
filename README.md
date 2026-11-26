@@ -1,26 +1,59 @@
+<p align="center">
+  <img src="docs/images/logo.svg" alt="fromager-rust logo: a cheese wheel with gear teeth" width="560">
+</p>
+
 # fromager-rust
 
-A fast, simple, reliable Rust tool that builds Python wheels from source, replacing fromager's builder role and optimized for Konflux/Lightwell as the primary build environment and the Fondue catalog model as its driver.
+A fast, simple, reliable Rust tool that builds Python wheels from source. It replaces [fromager](https://github.com/python-wheel-build/fromager)'s builder role, is optimized for Konflux/Lightwell as the primary build environment, and is driven by the Fondue catalog model.
 
-## Status
+This is a rewrite, not a port: fromager's architecture is not carried over where it does not fit. The resolver plans with a real solver before anything compiles, all customization is config-driven rather than plugin code, and supply-chain security (digest verification, index authority, release cooldown, environment filtering) is built into the core.
 
-M0 is complete: the `plan`, `prepare`, `build`, and `finish` stages and the `run` composite work end to end, and the `flit_core` e2e build passes. See [ROADMAP.md](ROADMAP.md).
+## How it works
 
-## Build
+One binary, four resumable stages, plus a composite:
 
-Requires Rust 1.85+ (edition 2024) and `uv` on `PATH`.
+- `fromager plan` resolves the full dependency closure from index metadata (via `uv lock`) into a locked `plan.lock` and build graph. Incompatibilities surface in seconds, not after hours of compilation.
+- `fromager prepare` downloads and digest-verifies sdists, unpacks them safely, applies per-package patches, vendors Rust crates for offline builds, and creates per-package `uv` venvs with build requirements.
+- `fromager build` drives PEP 517 hooks through a small stdlib-only Python shim, embeds fromager-compatible metadata into each wheel, stamps changelog-driven build tags, and can run fully offline against the vendored sources and the local flat index.
+- `fromager finish` collects the artifact directory with the built wheels, sdists, and `build-order.json`.
+- `fromager run` chains all four.
+
+`uv` runs as a subprocess inside the build sandbox for resolution, venvs, and installs. Settings indexes are the only package sources; there is no silent pypi.org fallback.
+
+## Quickstart
+
+Requires Rust (edition 2024, stable), `uv` and `patch` on `PATH`, Python 3.12.
 
 ```bash
 cargo build --workspace
-cargo run -p fromager-cli -- --version
+
+# a pure-Python wheel, end to end from PyPI
+cargo run -p fromager-cli -- run flit_core==4.2.0
+
+# a compiled Rust wheel: vendored crates, offline build phase, build tag
+cargo run -p fromager-cli -- run --settings-dir overrides/settings maturin==1.16.0
 ```
+
+Both flows are exercised by the e2e suite (`cargo test -p fromager-cli --features e2e`), online and with an offline build phase.
+
+## What is proven so far
+
+- M0 (complete): pure-Python wheels end to end, solver-planned resolution, safe unpacking, digest verification, offline builds.
+- M1 (this branch): compiled Rust wheels end to end, cargo vendoring for hermetic builds, fromager-compatible wheel metadata (`fromager-build-settings`, the three `fromager-*-requirements.txt` files), changelog-driven build tags with flat-index cache gating, per-package patches, PEP 517 config-settings passthrough, and a Rust builder Containerfile.
+
+The uv system-OpenSSL build was deferred pending upstream movement; see [ADR 0005](docs/adr/0005-defer-uv-system-openssl.md).
+
+## Configuration
+
+Global `settings.yaml` selects the variant, Python version, and package indexes. Per-package `<name>.yaml` files carry `env`, `config_settings` (e.g. `maturin.build-args`), and the `changelog` whose entry count becomes the wheel's build tag. Unified-diff patches live in `patches/<name>/` and `patches/<name>-<version>/`. See the [design](docs/superpowers/specs/2026-11-25-fromager-rust-design.md) for the full model.
 
 ## Documentation
 
 - Design: [docs/superpowers/specs/2026-11-25-fromager-rust-design.md](docs/superpowers/specs/2026-11-25-fromager-rust-design.md)
 - Roadmap: [ROADMAP.md](ROADMAP.md)
 - Decisions: [docs/adr/](docs/adr/)
+- Implementation plans: [docs/superpowers/plans/](docs/superpowers/plans/)
 
 ## Contributing
 
-Commits follow Conventional Commits, are DCO signed off (`git commit -s`), and carry no AI attribution.
+Commits follow Conventional Commits, are DCO signed off (`git commit -s`), and carry no AI attribution. Run `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` before committing; keep unit tests hermetic (network only behind the `e2e` cargo feature).
