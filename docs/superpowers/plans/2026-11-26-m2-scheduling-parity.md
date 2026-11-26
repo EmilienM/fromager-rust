@@ -79,7 +79,7 @@ Build-dep edges: prepare records `build-system` edges (from `[build-system] requ
 ### Task 3: Variant changelog in build tags
 
 **Files:** Modify `config.rs` (Settings.changelog: map variant → map version → entries; deny_unknown_fields), `build.rs` tag computation. Test: extend `tests/build_tags.rs`.
-- Settings gains `changelog: BTreeMap<String /*variant*/, BTreeMap<String /*version*/, Vec<String>>>` (default empty); `build_tag` counts entries for the active `settings.variant` plus the package changelog. Tests: variant-seeded entry bumps the tag for the matching variant only; wrong-variant entries don't count.
+- Settings gains `changelog: BTreeMap<String /*variant*/, Vec<String>>` (default empty); `build_tag` counts the active variant's entries for every package plus the package changelog. Tests: variant-seeded entry bumps the tag for the matching variant only; wrong-variant entries don't count. (Corrected 2026-11-26 after the Task 10 smoke: fromager's real global changelog is variant -> entry list counting for every package; the version-keyed nested shape in this plan's original text was wrong.)
 - Commit: `feat: count variant changelog entries toward build tags`
 
 ### Task 4: Parallel scheduler (continuous dispatch)
