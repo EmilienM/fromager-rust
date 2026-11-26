@@ -16,6 +16,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use pep440_rs::Version;
+use reqwest::StatusCode;
 
 use crate::finish::finish_into;
 use crate::index::{CachedWheel, IndexClient, select_cached_wheel};
@@ -64,7 +65,9 @@ impl WheelCache {
     /// Find a wheel matching `canonical_name`, exactly `version`, and
     /// `build_tag`.
     ///
-    /// Returns `None` on a miss, a 404, or an unreadable cache response.
+    /// Returns `None` on a miss, a 404, or an unreadable cache response. Every
+    /// failure is logged and treated as a miss so a cache problem only costs
+    /// build time.
     pub async fn find(
         &self,
         canonical_name: &str,
@@ -79,16 +82,41 @@ impl WheelCache {
             Ok(Some(body)) => body,
             Ok(None) => return Ok(None),
             Err(err) => {
-                eprintln!("warning: cannot query the wheel cache for {canonical_name}: {err:#}");
+                if is_auth_failure(&err) {
+                    eprintln!(
+                        "warning: the remote wheel cache for {canonical_name} requires authentication, which fromager-rust does not support in M2 (NETRC reaches uv installs only); the cache is disabled for {canonical_name} and the package will be rebuilt"
+                    );
+                } else {
+                    eprintln!(
+                        "warning: cannot query the wheel cache for {canonical_name}: {err:#}; the package will be rebuilt"
+                    );
+                }
                 return Ok(None);
             }
         };
         match select_cached_wheel(&body, canonical_name, version, build_tag) {
             Ok(hit) => Ok(hit),
             Err(err) => {
-                eprintln!("warning: cannot read the wheel cache for {canonical_name}: {err:#}");
+                eprintln!(
+                    "warning: cannot read the wheel cache for {canonical_name}: {err:#}; the package will be rebuilt"
+                );
                 Ok(None)
             }
         }
     }
+}
+
+/// Whether `error` came from an HTTP 401 or 403 response.
+///
+/// The cache gate does not authenticate in M2, so this case gets a dedicated,
+/// actionable warning instead of a generic query failure.
+fn is_auth_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::status)
+            .is_some_and(|status| {
+                matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            })
+    })
 }

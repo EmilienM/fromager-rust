@@ -108,7 +108,16 @@ fn cached_wheel() -> Vec<u8> {
 }
 
 /// Answer one HTTP request from `routes`.
-fn handle(mut stream: TcpStream, routes: &BTreeMap<String, Response>) {
+fn handle(stream: TcpStream, routes: &BTreeMap<String, Response>) {
+    handle_with(stream, routes, &BTreeMap::new());
+}
+
+/// Answer one HTTP request, failing the paths in `failing` with their status.
+fn handle_with(
+    mut stream: TcpStream,
+    routes: &BTreeMap<String, Response>,
+    failing: &BTreeMap<String, &'static str>,
+) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).is_err() {
@@ -124,9 +133,13 @@ fn handle(mut stream: TcpStream, routes: &BTreeMap<String, Response>) {
     }
     let target = request_line.split_whitespace().nth(1).unwrap_or("/");
     let path = target.split('?').next().unwrap_or("/");
-    let (status, content_type, body) = match routes.get(path) {
-        Some(response) => ("200 OK", response.content_type, response.body.clone()),
-        None => ("404 Not Found", "text/plain", b"not found".to_vec()),
+    let (status, content_type, body) = if let Some(status) = failing.get(path) {
+        (*status, "text/plain", b"server error".to_vec())
+    } else {
+        match routes.get(path) {
+            Some(response) => ("200 OK", response.content_type, response.body.clone()),
+            None => ("404 Not Found", "text/plain", b"not found".to_vec()),
+        }
     };
     let header = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -139,11 +152,19 @@ fn handle(mut stream: TcpStream, routes: &BTreeMap<String, Response>) {
 
 /// Serve `routes` on a loopback port and return the base URL.
 fn serve(routes: BTreeMap<String, Response>) -> String {
+    serve_with(routes, BTreeMap::new())
+}
+
+/// Serve `routes` on a loopback port, failing the paths in `failing`.
+fn serve_with(
+    routes: BTreeMap<String, Response>,
+    failing: BTreeMap<String, &'static str>,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            handle(stream, &routes);
+            handle_with(stream, &routes, &failing);
         }
     });
     format!("http://{address}")
@@ -208,23 +229,50 @@ fn main_index(staging: &Path) -> String {
 /// A remote wheel cache serving `files` as a PEP 691 response under
 /// `/simple/stub-pkg/`, with the wheel payloads under `/files/`.
 fn wheel_cache(files: &[(&str, &[u8])]) -> String {
+    wheel_cache_with(files, false)
+}
+
+/// A remote wheel cache whose index page is served but whose blob downloads
+/// fail with a 500, the shape of an index that is public while its blobs are
+/// not.
+fn wheel_cache_with_failing_blobs(files: &[(&str, &[u8])]) -> String {
+    wheel_cache_with(files, true)
+}
+
+/// A remote wheel cache whose index page requires authentication.
+fn unauthorized_cache() -> String {
+    let mut failing = BTreeMap::new();
+    for path in ["/simple/stub-pkg/", "/simple/stub-pkg"] {
+        failing.insert(path.to_owned(), "401 Unauthorized");
+    }
+    serve_with(BTreeMap::new(), failing)
+}
+
+/// Build the cache server; `fail_blobs` turns every wheel download into a 500.
+fn wheel_cache_with(files: &[(&str, &[u8])], fail_blobs: bool) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let mut entries = Vec::new();
     let mut routes = BTreeMap::new();
+    let mut failing = BTreeMap::new();
     for (filename, payload) in files {
         let url = format!("http://{address}/files/{filename}");
         let digest = sha256_hex(payload);
         entries.push(format!(
             "{{\"filename\": \"{filename}\", \"url\": \"{url}\", \"hashes\": {{\"sha256\": \"{digest}\"}}}}"
         ));
-        routes.insert(
-            format!("/files/{filename}"),
-            Response {
-                content_type: "application/octet-stream",
-                body: payload.to_vec(),
-            },
-        );
+        let path = format!("/files/{filename}");
+        if fail_blobs {
+            failing.insert(path, "500 Internal Server Error");
+        } else {
+            routes.insert(
+                path,
+                Response {
+                    content_type: "application/octet-stream",
+                    body: payload.to_vec(),
+                },
+            );
+        }
     }
     let body = format!(
         "{{\"meta\": {{\"api-version\": \"1.0\"}}, \"name\": \"stub-pkg\", \"files\": [{}]}}",
@@ -240,6 +288,41 @@ fn wheel_cache(files: &[(&str, &[u8])]) -> String {
             },
         );
     }
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            handle_with(stream, &routes, &failing);
+        }
+    });
+    format!("http://{address}")
+}
+
+/// A remote wheel cache that publishes a wrong digest for `filename`.
+fn cache_with_wrong_digest(filename: &str, payload: &[u8]) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let url = format!("http://{address}/files/{filename}");
+    let body = format!(
+        "{{\"meta\": {{\"api-version\": \"1.0\"}}, \"name\": \"stub-pkg\", \"files\": [{{\"filename\": \"{filename}\", \"url\": \"{url}\", \"hashes\": {{\"sha256\": \"{}\"}}}}]}}",
+        "0".repeat(64)
+    )
+    .into_bytes();
+    let mut routes = BTreeMap::new();
+    for path in ["/simple/stub-pkg/", "/simple/stub-pkg"] {
+        routes.insert(
+            path.to_owned(),
+            Response {
+                content_type: "application/vnd.pypi.simple.v1+json",
+                body: body.clone(),
+            },
+        );
+    }
+    routes.insert(
+        format!("/files/{filename}"),
+        Response {
+            content_type: "application/octet-stream",
+            body: payload.to_vec(),
+        },
+    );
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             handle(stream, &routes);
@@ -438,6 +521,132 @@ fn test_fnd_cache_wrong_tag_rebuilds() {
     assert!(
         build_order.contains("\"reused\": false"),
         "the build order must record a real build, got: {build_order}"
+    );
+}
+
+#[test]
+fn test_fnd_cache_download_failure_rebuilds() {
+    // Arrange: the cache index lists a matching wheel, but its blob download
+    // fails. A public index in front of authenticated blobs has this shape,
+    // and the gate does not authenticate in M2.
+    let root = TempDir::new().unwrap();
+    let index = main_index(root.path());
+    let settings = write_settings(root.path(), &index);
+    let settings = settings.file_name().unwrap().to_str().unwrap();
+    let payload = cached_wheel();
+    let cache = wheel_cache_with_failing_blobs(&[(WHEEL, &payload)]);
+    let cache_url = format!("{cache}/simple/");
+
+    // Act: the build must fall back to a real build instead of failing.
+    let output = run(root.path(), &fnd_args(settings, Some(&cache_url), PIN));
+    assert_success(&output);
+
+    // Assert: the failure is loud, no cached artifact is adopted, and the
+    // freshly built wheel is collected.
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        log.contains("cannot download the cached wheel"),
+        "the download failure must be reported, got:\n{log}"
+    );
+    assert!(
+        log.contains("rebuilding from source"),
+        "the warning must say the package is rebuilt, got:\n{log}"
+    );
+    assert!(
+        !log.contains("found cached wheel"),
+        "a failed download must not be reported as a cache hit, got:\n{log}"
+    );
+    let wheel = root.path().join("wheels-repo/downloads").join(WHEEL);
+    assert!(wheel.is_file(), "missing {}", wheel.display());
+    assert!(
+        !wheel_contains(&wheel, CACHED_MARKER),
+        "the wheel must be rebuilt, not taken from the cache"
+    );
+    let build_order = fs::read_to_string(root.path().join("work-dir/build-order.json")).unwrap();
+    assert!(
+        build_order.contains("\"reused\": false"),
+        "the build order must record a real build, got: {build_order}"
+    );
+}
+
+#[test]
+fn test_fnd_cache_auth_failure_rebuilds() {
+    // Arrange: the cache index requires authentication. The gate does not
+    // authenticate in M2, so the cache must be skipped, not fatal.
+    let root = TempDir::new().unwrap();
+    let index = main_index(root.path());
+    let settings = write_settings(root.path(), &index);
+    let settings = settings.file_name().unwrap().to_str().unwrap();
+    let cache = unauthorized_cache();
+    let cache_url = format!("{cache}/simple/");
+
+    // Act
+    let output = run(root.path(), &fnd_args(settings, Some(&cache_url), PIN));
+    assert_success(&output);
+
+    // Assert: the warning names the limitation and the package is rebuilt.
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        log.contains("requires authentication"),
+        "the warning must name the auth failure, got:\n{log}"
+    );
+    assert!(
+        log.contains("does not support in M2"),
+        "the warning must name the M2 limitation, got:\n{log}"
+    );
+    let wheel = root.path().join("wheels-repo/downloads").join(WHEEL);
+    assert!(wheel.is_file(), "missing {}", wheel.display());
+    let build_order = fs::read_to_string(root.path().join("work-dir/build-order.json")).unwrap();
+    assert!(
+        build_order.contains("\"reused\": false"),
+        "the build order must record a real build, got: {build_order}"
+    );
+}
+
+#[test]
+fn test_fnd_cache_digest_mismatch_fails() {
+    // Arrange: the cache matches the wheel but publishes the wrong digest.
+    let root = TempDir::new().unwrap();
+    let index = main_index(root.path());
+    let settings = write_settings(root.path(), &index);
+    let settings = settings.file_name().unwrap().to_str().unwrap();
+    let payload = cached_wheel();
+    let cache = cache_with_wrong_digest(WHEEL, &payload);
+    let cache_url = format!("{cache}/simple/");
+
+    // Act
+    let output = run(root.path(), &fnd_args(settings, Some(&cache_url), PIN));
+
+    // Assert: an integrity failure is fatal; it never falls back to a build.
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a digest mismatch must be a hard failure"
+    );
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        log.contains("sha256 mismatch for cached wheel"),
+        "the error must name the integrity failure, got:\n{log}"
+    );
+    assert!(
+        !root
+            .path()
+            .join("wheels-repo/downloads")
+            .join(WHEEL)
+            .exists(),
+        "a rejected cached wheel must not be collected"
     );
 }
 

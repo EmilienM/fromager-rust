@@ -263,7 +263,9 @@ struct BootstrapArgs {
     /// Simple index URL of the remote wheel cache.
     ///
     /// Consulted before each build and used as an extra index for build
-    /// requirements. Credentials come from `NETRC`, never the URL.
+    /// requirements. `NETRC` reaches uv's installs, but the cache gate itself
+    /// does not authenticate in M2: an authenticated cache is skipped with a
+    /// warning and the package is rebuilt.
     #[arg(long, value_name = "URL")]
     cache_wheel_server_url: Option<String>,
     /// Work directory shared by all stages.

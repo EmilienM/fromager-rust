@@ -20,8 +20,7 @@ Global flags precede the subcommand in any order and `--constraints-file` may
 repeat; one `bootstrap` runs per pin, sequentially, into a shared output
 directory. fnd also runs `package list-versions --ignore-no-versions --format
 json NAME`, then reads `work-dir/graph.json`, `wheels-repo/downloads/`,
-`sdists-repo/builds/`, and the exit code (non-zero surfaces stderr as a
-`FndError`). Credentials live in `NETRC`.
+`sdists-repo/builds/`, and the exit code. Credentials live in `NETRC`.
 
 ## Decision
 
@@ -40,11 +39,13 @@ current directory. It exits 0 only on a complete run, 1 on a hard failure, and
 canonical name, the exact parsed version, and the build tag this build would
 produce is downloaded with its published SHA-256 digest and the build is
 skipped; anything else rebuilds. The cache is also an extra index for
-build-requirement installs, and `NETRC` is passed through to uv.
+build-requirement installs, and `NETRC` is passed through to uv. The gate's
+own HTTP requests do not authenticate in M2: an authenticated cache is skipped
+with a warning, and packages are rebuilt. A failed download of a matched wheel
+also rebuilds; only a digest mismatch aborts.
 
-The seam in fondue is one line: its `fromager_command` reads a
-`FONDUE_FROMAGER` environment variable for the binary path, behind R10 (that
-branch is out of scope here).
+The seam in fondue is one line: its `fromager_command` reads `FONDUE_FROMAGER`
+for the binary path, behind R10 (out of scope here).
 
 ## Known divergences
 
@@ -55,5 +56,5 @@ branch is out of scope here).
 - `package list-versions` emits `cooldown: ""`; M2 has no cooldown policy
   until M3.
 
-fnd reads the graph by key, the artifacts, and the exit code, so these do not
+fnd reads the graph by key, the artifacts, and the exit code; these do not
 affect it, and fromager-rust can replace fromager behind the env seam.

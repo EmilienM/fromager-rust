@@ -25,7 +25,7 @@ use crate::config::{
 use crate::fndcompat::WheelCache;
 use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
 use crate::plan::{PlanPackage, read_plan, resolved_versions, verify_uv};
-use crate::prepare::{download_with_digest, read_build_metadata};
+use crate::prepare::{DownloadFailure, download_checked, read_build_metadata};
 use crate::requirements::canonicalize;
 use crate::uv::{
     DEFAULT_UV_TIMEOUT, UV_CACHE_DIR, index_args_with_cache, installed_versions, subprocess_env,
@@ -560,32 +560,43 @@ pub(crate) async fn build_package(
     }
 
     // The remote cache gate: a wheel published under this exact name, version,
-    // and build tag is adopted instead of rebuilt.
+    // and build tag is adopted instead of rebuilt. A digest mismatch is fatal;
+    // a transport failure falls through to a real build, so a cache outage
+    // only costs build time.
     if let Some(cache) = &context.cache
         && let Some(cached) = cache
             .find(&canonical, &package.version, &expected_tag)
             .await?
     {
         remove_stale_wheels(&index, &canonical, &package.version)?;
-        download_with_digest(&cached.url, &cached.sha256, &index.join(&cached.filename))
-            .await
-            .with_context(|| {
-                format!(
-                    "downloading the cached wheel {} for {canonical} {}",
+        match download_checked(&cached.url, &cached.sha256, &index.join(&cached.filename)).await {
+            Ok(_) => {
+                println!(
+                    "found cached wheel for {} {} with build tag {}",
+                    canonical, package.version, expected_tag
+                );
+                with_state(state, |state| {
+                    state
+                        .build_order
+                        .push(build_order_entry(package, &state.graph, true));
+                    state.persist()
+                })?;
+                return Ok(());
+            }
+            Err(DownloadFailure::DigestMismatch { expected, actual }) => {
+                bail!(
+                    "sha256 mismatch for cached wheel {} of {canonical} {}: expected {expected}, actual {actual}",
+                    cached.filename,
+                    package.version
+                );
+            }
+            Err(DownloadFailure::Transport(error)) => {
+                eprintln!(
+                    "warning: cannot download the cached wheel {} for {canonical} {}: {error:#}; rebuilding from source",
                     cached.filename, package.version
-                )
-            })?;
-        println!(
-            "found cached wheel for {} {} with build tag {}",
-            canonical, package.version, expected_tag
-        );
-        with_state(state, |state| {
-            state
-                .build_order
-                .push(build_order_entry(package, &state.graph, true));
-            state.persist()
-        })?;
-        return Ok(());
+                );
+            }
+        }
     }
 
     let env = package_env(work_dir, settings, &package_settings, context.offline);

@@ -48,6 +48,40 @@ pub struct BuildSystem {
     pub backend: String,
 }
 
+/// Why a digest-verified download failed.
+///
+/// A caller that can fall back to another source must distinguish an integrity
+/// failure from a transport failure, so a digest mismatch is never downgraded
+/// to a retry.
+#[derive(Debug)]
+pub enum DownloadFailure {
+    /// The content's digest did not match the expected digest.
+    DigestMismatch {
+        /// Digest the caller expected.
+        expected: String,
+        /// Digest the downloaded content produced.
+        actual: String,
+    },
+    /// A request, status, or I/O failure.
+    Transport(anyhow::Error),
+}
+
+impl std::fmt::Display for DownloadFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DownloadFailure::DigestMismatch { expected, actual } => {
+                write!(
+                    formatter,
+                    "sha256 mismatch: expected {expected}, actual {actual}"
+                )
+            }
+            DownloadFailure::Transport(error) => write!(formatter, "{error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for DownloadFailure {}
+
 /// Download `url` to `dest`, verifying its SHA-256 digest.
 ///
 /// The digest is computed while streaming. A mismatch removes the partially
@@ -57,16 +91,39 @@ pub async fn download_with_digest(
     expected_sha256: &str,
     dest: &Path,
 ) -> Result<PathBuf> {
+    match download_checked(url, expected_sha256, dest).await {
+        Ok(path) => Ok(path),
+        Err(DownloadFailure::DigestMismatch { expected, actual }) => {
+            bail!("sha256 mismatch for {url}: expected {expected}, actual {actual}");
+        }
+        Err(DownloadFailure::Transport(error)) => Err(error),
+    }
+}
+
+/// Download `url` to `dest`, verifying its SHA-256 digest and keeping an
+/// integrity mismatch distinct from a transport failure.
+///
+/// A caller that can fall back to another source uses this instead of
+/// [`download_with_digest`], so a downloaded digest mismatch stays fatal while
+/// a network or status failure can become a rebuild.
+pub async fn download_checked(
+    url: &str,
+    expected_sha256: &str,
+    dest: &Path,
+) -> std::result::Result<PathBuf, DownloadFailure> {
     let client = reqwest::Client::new();
     match download_and_hash(&client, url, dest).await {
         Ok(actual) if actual.eq_ignore_ascii_case(expected_sha256) => Ok(dest.to_path_buf()),
         Ok(actual) => {
             remove_partial(dest).await;
-            bail!("sha256 mismatch for {url}: expected {expected_sha256}, actual {actual}");
+            Err(DownloadFailure::DigestMismatch {
+                expected: expected_sha256.to_owned(),
+                actual,
+            })
         }
-        Err(err) => {
+        Err(error) => {
             remove_partial(dest).await;
-            Err(err)
+            Err(DownloadFailure::Transport(error))
         }
     }
 }
