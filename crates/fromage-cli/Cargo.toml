@@ -11,5 +11,7 @@ path = "src/main.rs"
 e2e = []
 
 [dependencies]
+anyhow.workspace = true
 clap.workspace = true
 fromage-core = { path = "../fromage-core" }
+tokio.workspace = true

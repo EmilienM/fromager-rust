@@ -1,19 +1,97 @@
 //! Command-line interface for fromage-rust.
 
-use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, ensure};
+use clap::{Args, Parser, Subcommand};
+use fromage_core::config::{Settings, load_settings};
+use fromage_core::graph::BuildGraph;
+use fromage_core::plan::{resolve, verify_uv, write_plan};
+use fromage_core::requirements::{load_constraints, parse_pin};
+
+/// Settings file read when present.
+const DEFAULT_SETTINGS_FILE: &str = "settings.yaml";
 
 /// Build Python wheels from source.
 #[derive(Debug, Parser)]
 #[command(name = "fromage", version, about)]
 struct Cli {
     #[command(subcommand)]
-    command: Option<Command>,
+    command: Command,
 }
 
-/// Subcommands are added as pipeline stages land.
+/// Pipeline stages.
 #[derive(Debug, Subcommand)]
-enum Command {}
+enum Command {
+    /// Resolve pins into `plan.lock` and `graph.json`.
+    Plan(PlanArgs),
+}
 
-fn main() {
-    let _cli = Cli::parse();
+/// Arguments for the plan stage.
+#[derive(Debug, Args)]
+struct PlanArgs {
+    /// Global settings file.
+    ///
+    /// Defaults to `settings.yaml` when it exists, built-in settings otherwise.
+    #[arg(long)]
+    settings_file: Option<PathBuf>,
+    /// Per-package settings directory (accepted for adapter symmetry; unused in M0).
+    #[arg(long)]
+    settings_dir: Option<PathBuf>,
+    /// Constraint file in pip format; may be repeated.
+    #[arg(short = 'c', long = "constraint")]
+    constraints: Vec<PathBuf>,
+    /// Work directory shared by all stages.
+    #[arg(long, default_value = "work")]
+    work_dir: PathBuf,
+    /// Strict `name==version` pins.
+    #[arg(required = true)]
+    pins: Vec<String>,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Plan(args) => run_plan(args).await,
+    }
+}
+
+/// Run the plan stage.
+async fn run_plan(args: PlanArgs) -> Result<()> {
+    let settings = load_cli_settings(args.settings_file.as_deref())?;
+    if let Some(dir) = &args.settings_dir {
+        ensure!(
+            dir.is_dir(),
+            "settings directory {} does not exist",
+            dir.display()
+        );
+    }
+    let constraints = load_constraints(&args.constraints)?;
+    let pins = args
+        .pins
+        .iter()
+        .map(|spec| parse_pin(spec))
+        .collect::<Result<Vec<_>>>()?;
+
+    verify_uv().await?;
+    let plan = resolve(&pins, &constraints, &settings, &args.work_dir).await?;
+    write_plan(&plan, &args.work_dir.join("plan.lock"))?;
+    let graph = BuildGraph::from_plan(&plan)?;
+    graph.write_json(&args.work_dir.join("graph.json"))?;
+    for package in &plan.packages {
+        println!("{}=={}", package.name, package.version);
+    }
+    Ok(())
+}
+
+/// Load settings from an explicit file, the default file, or the defaults.
+fn load_cli_settings(explicit: Option<&Path>) -> Result<Settings> {
+    match explicit {
+        Some(path) => load_settings(path),
+        None if Path::new(DEFAULT_SETTINGS_FILE).exists() => {
+            load_settings(Path::new(DEFAULT_SETTINGS_FILE))
+        }
+        None => Ok(Settings::default()),
+    }
 }

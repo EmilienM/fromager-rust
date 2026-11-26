@@ -1,0 +1,129 @@
+//! Tests for build graph construction, ordering, and JSON output.
+
+use std::fs;
+
+use fromage_core::graph::BuildGraph;
+use fromage_core::plan::{Plan, PlanMode, PlanPackage};
+use pep440_rs::Version;
+
+fn version(text: &str) -> Version {
+    text.parse().unwrap()
+}
+
+fn package(name: &str, requires: &[&str]) -> PlanPackage {
+    PlanPackage {
+        name: name.to_owned(),
+        version: version("1.0"),
+        sdist_url: format!("https://files.test/{name}-1.0.tar.gz"),
+        sdist_sha256: "0".repeat(64),
+        requires: requires.iter().map(|spec| (*spec).to_owned()).collect(),
+    }
+}
+
+fn plan(packages: Vec<PlanPackage>) -> Plan {
+    Plan {
+        variant: "cpu".to_owned(),
+        mode: PlanMode::PerPackage,
+        packages,
+    }
+}
+
+#[test]
+fn test_build_order_topological() {
+    // Arrange: a depends on b, b depends on c.
+    let graph = BuildGraph::from_plan(&plan(vec![
+        package("a", &["b"]),
+        package("b", &["c"]),
+        package("c", &[]),
+    ]))
+    .unwrap();
+
+    // Act
+    let order = graph.build_order().unwrap();
+
+    // Assert: dependencies come first.
+    assert_eq!(order, vec!["c", "b", "a"]);
+}
+
+#[test]
+fn test_build_order_cycle_detected() {
+    // Arrange
+    let graph = BuildGraph::from_plan(&plan(vec![
+        package("alpha", &["beta"]),
+        package("beta", &["alpha"]),
+    ]))
+    .unwrap();
+
+    // Act
+    let err = graph.build_order().unwrap_err();
+
+    // Assert
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("cycle"),
+        "error must report a cycle, got: {message}"
+    );
+    assert!(
+        message.contains("alpha"),
+        "error must name alpha, got: {message}"
+    );
+    assert!(
+        message.contains("beta"),
+        "error must name beta, got: {message}"
+    );
+}
+
+#[test]
+fn test_from_plan_filters_markers() {
+    // Arrange: python_version < "3" is false for the 3.12 target; the
+    // sys_platform == "linux" requirement applies.
+    let graph = BuildGraph::from_plan(&plan(vec![
+        package(
+            "demo",
+            &[
+                "kept; sys_platform == \"linux\"",
+                "dropped; python_version < \"3\"",
+                "plain",
+            ],
+        ),
+        package("kept", &[]),
+        package("plain", &[]),
+    ]))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("graph.json");
+
+    // Act
+    graph.write_json(&path).unwrap();
+
+    // Assert: edges are observable through the public JSON output.
+    let json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let children: Vec<&str> = json["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edge| edge["child"].as_str().unwrap())
+        .collect();
+    assert!(children.contains(&"kept"), "edges: {children:?}");
+    assert!(children.contains(&"plain"), "edges: {children:?}");
+    assert!(!children.contains(&"dropped"), "edges: {children:?}");
+}
+
+#[test]
+fn test_graph_json_written() {
+    // Arrange
+    let graph =
+        BuildGraph::from_plan(&plan(vec![package("a", &["b"]), package("b", &[])])).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("graph.json");
+
+    // Act
+    graph.write_json(&path).unwrap();
+
+    // Assert
+    let json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(json.get("nodes").is_some_and(|value| value.is_array()));
+    assert!(json.get("edges").is_some_and(|value| value.is_array()));
+}

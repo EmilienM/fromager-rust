@@ -96,6 +96,13 @@ impl Constraints {
             .is_none_or(|specifiers| specifiers.iter().all(|set| set.contains(version)))
     }
 
+    /// Iterate over the accumulated constraints per canonical package name.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[VersionSpecifiers])> {
+        self.0
+            .iter()
+            .map(|(name, specifiers)| (name.as_str(), specifiers.as_slice()))
+    }
+
     /// Parse and add constraints from the contents of one file.
     fn add_from_str(&mut self, contents: &str) -> Result<()> {
         for (index, line) in contents.lines().enumerate() {
