@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 200" width="640" height="200" role="img" aria-labelledby="title">
-  <title id="title">fromage-rust</title>
+  <title id="title">fromager-rust</title>
   <style>
     .word { fill: #1f2328; }
     .tag { fill: #59636e; }
