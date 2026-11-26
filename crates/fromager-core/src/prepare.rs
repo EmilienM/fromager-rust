@@ -14,6 +14,7 @@ use crate::config::Settings;
 use crate::plan::{PlanPackage, read_plan, verify_uv};
 use crate::unpack::unpack_archive;
 use crate::uv::{UV_CACHE_DIR, filtered_parent_env, index_args, uv_env};
+use crate::vendor::vendor_rust;
 
 /// Name of the plan file read by the stage.
 const PLAN_FILE: &str = "plan.lock";
@@ -162,7 +163,9 @@ struct BuildSystemTable {
 /// Prepare every package of `work_dir/plan.lock`, in plan order.
 ///
 /// When `patches_dir` is given, the patches of each package are applied to its
-/// unpacked source tree before its build system is read.
+/// unpacked source tree before its build system is read. Rust packages have
+/// their cargo dependencies vendored after patches and before the build system
+/// is read.
 pub async fn prepare(
     work_dir: &Path,
     settings: &Settings,
@@ -327,6 +330,8 @@ async fn prepare_package(
     fs::remove_dir(&staging).with_context(|| format!("removing {}", staging.display()))?;
 
     apply_patches(patches_dir, &source_dir, &package.name, &package.version)?;
+
+    vendor_rust(&source_dir)?;
 
     let build_system = read_build_system(&source_dir)?;
 

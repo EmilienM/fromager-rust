@@ -18,8 +18,9 @@ pub(crate) const UV_CACHE_DIR: &str = "uv-cache";
 
 /// Reduce `vars` to the parent variables the build needs.
 ///
-/// `PATH`, `HOME`, `LANG`, `TMPDIR`, and any `LC_*` locale variable are kept;
-/// everything else, in particular every `UV_*` variable, is dropped.
+/// `PATH`, `HOME`, `LANG`, `TMPDIR`, `RUSTUP_HOME`, `CARGO_HOME`, and any
+/// `LC_*` locale variable are kept; everything else, in particular every
+/// `UV_*` variable, is dropped.
 pub(crate) fn filtered_env<I>(vars: I) -> BTreeMap<String, String>
 where
     I: IntoIterator<Item = (OsString, OsString)>,
@@ -28,8 +29,10 @@ where
         .filter_map(|(key, value)| {
             let key = key.into_string().ok()?;
             let value = value.into_string().ok()?;
-            let keep = matches!(key.as_str(), "PATH" | "HOME" | "LANG" | "TMPDIR")
-                || key.starts_with("LC_");
+            let keep = matches!(
+                key.as_str(),
+                "PATH" | "HOME" | "LANG" | "TMPDIR" | "RUSTUP_HOME" | "CARGO_HOME"
+            ) || key.starts_with("LC_");
             keep.then_some((key, value))
         })
         .collect()
@@ -120,6 +123,14 @@ mod tests {
             (OsString::from("LANG"), OsString::from("C.UTF-8")),
             (OsString::from("LC_ALL"), OsString::from("C.UTF-8")),
             (OsString::from("TMPDIR"), OsString::from("/tmp")),
+            (
+                OsString::from("RUSTUP_HOME"),
+                OsString::from("/home/build/.rustup"),
+            ),
+            (
+                OsString::from("CARGO_HOME"),
+                OsString::from("/home/build/.cargo"),
+            ),
             (OsString::from("SOME_OTHER_VAR"), OsString::from("dropped")),
             (
                 OsString::from("UV_INDEX"),
@@ -148,6 +159,8 @@ mod tests {
         assert_eq!(env["LANG"], "C.UTF-8");
         assert_eq!(env["LC_ALL"], "C.UTF-8");
         assert_eq!(env["TMPDIR"], "/tmp");
+        assert_eq!(env["RUSTUP_HOME"], "/home/build/.rustup");
+        assert_eq!(env["CARGO_HOME"], "/home/build/.cargo");
         assert!(!env.contains_key("SOME_OTHER_VAR"));
         for key in [
             "UV_INDEX",
