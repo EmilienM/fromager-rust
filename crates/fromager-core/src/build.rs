@@ -662,6 +662,7 @@ pub(crate) async fn build_package(
                     prepared_tree_sha256: None,
                     sdist_sha256: None,
                     wheel_sha256: wheel_sha256.clone(),
+                    target: Some(target.to_string()),
                     transformations: vec![CACHE_REUSE.to_owned()],
                 },
             );
@@ -698,6 +699,7 @@ pub(crate) async fn build_package(
                     prepared_tree_sha256,
                     sdist_sha256: None,
                     wheel_sha256: wheel_sha256.clone(),
+                    target: Some(target.to_string()),
                     transformations: vec![CACHE_REUSE.to_owned()],
                 },
             );
@@ -749,6 +751,7 @@ pub(crate) async fn build_package(
                             prepared_tree_sha256,
                             sdist_sha256: None,
                             wheel_sha256: wheel_sha256.clone(),
+                            target: Some(target.to_string()),
                             transformations: vec![CACHE_REUSE.to_owned()],
                         },
                     );
@@ -955,6 +958,7 @@ pub(crate) async fn build_package(
         &canonical,
         &package.version,
         &wheel_file.version,
+        &target.to_string(),
     )
     .with_context(|| format!("writing the SBOM of {canonical}"))?;
     let tagged = repack_wheel(&root, &staging, &expected_tag)
@@ -1006,6 +1010,7 @@ pub(crate) async fn build_package(
                 prepared_tree_sha256,
                 sdist_sha256: Some(sdist_sha256),
                 wheel_sha256: wheel_sha256.clone(),
+                target: Some(target.to_string()),
                 transformations,
             },
         );

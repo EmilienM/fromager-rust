@@ -5,6 +5,10 @@
 //! any pre-existing CycloneDX SBOMs (for example maturin's
 //! `rust.cyclonedx.json`). The document is written to
 //! `.dist-info/sboms/fromager.spdx.json`.
+//!
+//! The wheel package entry carries an `OTHER` SPDX annotation naming the
+//! Python target the wheel was built for, so the SBOM records the target
+//! alongside the rest of the build metadata.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -45,6 +49,10 @@ const CYCLONEDX_REF_COMMENT: &str =
     "Declared in the build tool SBOM {filename}. The license text is not available in that SBOM.";
 /// Maximum declaration length quoted in `licenseComments`.
 const COMMENT_RAW_MAX: usize = 200;
+/// SPDX annotation type used for the wheel's target note.
+const TARGET_ANNOTATION_TYPE: &str = "OTHER";
+/// Prefix of the annotation comment recording the Python target.
+const TARGET_COMMENT_PREFIX: &str = "Python target: ";
 
 /// SPDX `LicenseRef-` identifiers in an expression.
 static LICENSE_REF_RE: LazyLock<Regex> =
@@ -176,6 +184,13 @@ pub struct SpdxPackage {
     pub external_refs: Option<Vec<ExternalRef>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksums: Option<Vec<Checksum>>,
+    /// SPDX annotations on this package.
+    ///
+    /// SPDX 2.3 has no per-package `properties`, so build metadata belongs in
+    /// an `OTHER` annotation. The wheel entry uses one to record the Python
+    /// target the wheel was built for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<Vec<Annotation>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
 }
@@ -197,6 +212,17 @@ pub struct Checksum {
     pub algorithm: String,
     #[serde(rename = "checksumValue")]
     pub checksum_value: String,
+}
+
+/// An SPDX annotation attached to a package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Annotation {
+    #[serde(rename = "annotationDate")]
+    pub annotation_date: String,
+    #[serde(rename = "annotationType")]
+    pub annotation_type: String,
+    pub annotator: String,
+    pub comment: String,
 }
 
 /// An SPDX relationship between two document elements.
@@ -227,18 +253,21 @@ pub struct ExtractedLicense {
 ///
 /// `name` is the canonical distribution name, `upstream_version` the resolved
 /// source version, and `wheel_version` the version of the wheel actually
-/// built (which may carry a local suffix). `metadata` is the wheel's
+/// built (which may carry a local suffix). `target` is the Python target tag
+/// the wheel was built for, such as `cp314`. `metadata` is the wheel's
 /// `METADATA` file, from which the license fields are derived.
 pub fn generate_sbom(
     settings: &SbomSettings,
     name: &str,
     upstream_version: &Version,
     wheel_version: &Version,
+    target: &str,
     metadata: &str,
 ) -> SpdxDocument {
     let timestamp = UploadTime::now().iso8601_string();
+    let tool_creator = format!("Tool: fromager-{}", env!("CARGO_PKG_VERSION"));
     let mut creators = settings.creators.clone();
-    creators.push(format!("Tool: fromager-{}", env!("CARGO_PKG_VERSION")));
+    creators.push(tool_creator.clone());
 
     let wheel_version_text = wheel_version.to_string();
     let upstream_version_text = upstream_version.to_string();
@@ -270,6 +299,15 @@ pub fn generate_sbom(
     let (license_declared, license_comments, extracted) =
         license_fields(declared_license(metadata).as_ref());
 
+    // SPDX 2.3 has no per-package properties, so the target the wheel serves
+    // is recorded as an `OTHER` annotation on the wheel package entry.
+    let target_annotation = Annotation {
+        annotation_date: timestamp.clone(),
+        annotation_type: TARGET_ANNOTATION_TYPE.to_owned(),
+        annotator: tool_creator,
+        comment: format!("{TARGET_COMMENT_PREFIX}{target}"),
+    };
+
     let wheel_entry = SpdxPackage {
         spdxid: wheel_id.clone(),
         name: name.to_owned(),
@@ -281,6 +319,7 @@ pub fn generate_sbom(
         license_comments: Some(license_comments.clone()),
         external_refs: Some(vec![purl_reference(downstream_purl)]),
         checksums: None,
+        annotations: Some(vec![target_annotation]),
         comment: None,
     };
 
@@ -295,6 +334,7 @@ pub fn generate_sbom(
         license_comments: Some(license_comments),
         external_refs: Some(vec![purl_reference(upstream_purl)]),
         checksums: None,
+        annotations: None,
         comment: None,
     };
 
@@ -477,6 +517,7 @@ pub fn write_sbom(
     name: &str,
     upstream_version: &Version,
     wheel_version: &Version,
+    target: &str,
 ) -> Result<Option<PathBuf>> {
     let Some(sbom_settings) = settings.sbom.as_ref() else {
         return Ok(None);
@@ -494,6 +535,7 @@ pub fn write_sbom(
         name,
         upstream_version,
         wheel_version,
+        target,
         &metadata,
     );
     merge_cyclonedx_sboms(
@@ -1362,6 +1404,7 @@ fn cyclonedx_package(component: &Value, spdxid: String, purl: Option<&str>) -> S
         } else {
             Some(checksums)
         },
+        annotations: None,
         comment: cyclonedx_scope_comment(component),
     }
 }
@@ -1425,6 +1468,7 @@ mod tests {
             "demo",
             &version("1.2.3"),
             &version("1.2.3+local.1"),
+            "cp314",
             metadata,
         )
     }
@@ -1502,6 +1546,26 @@ mod tests {
         assert_eq!(doc.relationships[1].relationship_type, "GENERATED_FROM");
         assert_eq!(doc.relationships[1].related_spdx_element, upstream.spdxid);
         assert_eq!(wheel.license_declared.as_deref(), Some("MIT"));
+    }
+
+    #[test]
+    fn test_generate_sbom_annotates_the_wheel_with_its_target() {
+        // Arrange / Act.
+        let doc = doc("License: MIT\n");
+
+        // Assert: the wheel package carries an OTHER annotation naming the
+        // target it was built for, and the upstream entry carries none.
+        let value = serde_json::to_value(&doc).unwrap();
+        let annotations = value["packages"][0]["annotations"]
+            .as_array()
+            .expect("the wheel package must carry the target annotation");
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0]["annotationType"], "OTHER");
+        assert_eq!(annotations[0]["comment"], "Python target: cp314");
+        assert!(
+            value["packages"][1].get("annotations").is_none(),
+            "the upstream package must not carry the target annotation"
+        );
     }
 
     #[test]
@@ -1697,6 +1761,7 @@ mod tests {
             "demo",
             &version("1.2.3"),
             &version("1.2.3"),
+            "cp312",
         )
         .unwrap();
 
@@ -1724,6 +1789,7 @@ mod tests {
             "demo",
             &version("1.2.3"),
             &version("1.2.3+local.1"),
+            "cp314",
         )
         .unwrap()
         .unwrap();

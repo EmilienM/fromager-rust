@@ -18,6 +18,8 @@
 //!   tree (see [`hash_tree`]).
 //! - `sdist_sha256`: the built source distribution, after any repack.
 //! - `wheel_sha256`: the published wheel.
+//! - `target`: the Python target tag the build or reuse served, for example
+//!   `cp314`.
 //! - `transformations`: the ordered labels of the steps the build actually ran.
 //!
 //! A wheel adopted without building (a flat-index cache hit, a remote-cache
@@ -79,6 +81,15 @@ pub struct Lineage {
     pub sdist_sha256: Option<String>,
     /// Digest of the published wheel.
     pub wheel_sha256: String,
+    /// Target the build or reuse served, as a tag such as `cp314`.
+    ///
+    /// A target-specific package records its own target; a target-shared
+    /// package records the primary target it was built for, while its
+    /// unsuffixed key carries the fact that the wheel serves every declared
+    /// target. Omitted when reading a lineage written before the target axis
+    /// existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     /// Ordered labels of the steps applied to this build.
     pub transformations: Vec<String>,
 }
@@ -292,6 +303,7 @@ mod tests {
             prepared_tree_sha256: Some("2".repeat(64)),
             sdist_sha256: Some("3".repeat(64)),
             wheel_sha256: wheel_sha256.to_owned(),
+            target: Some("cp312".to_owned()),
             transformations: vec!["unpack".to_owned()],
         }
     }
@@ -411,6 +423,53 @@ mod tests {
         assert_eq!(lineages.len(), 2);
         assert_eq!(lineages[1].wheel_sha256, "5".repeat(64));
         assert_eq!(reread.builds["demo==2.0.0"].len(), 1);
+    }
+
+    #[test]
+    fn test_index_round_trips_the_target_a_wheel_serves() {
+        // Arrange: a lineage written with the target its wheel serves.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROVENANCE_FILE);
+        let document = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "builds": {
+                "demo==1.0.0@cp314": [{
+                    "upstream": {"url": "https://pkg.test/demo-1.0.0.tar.gz"},
+                    "wheel_sha256": "4".repeat(64),
+                    "transformations": [CACHE_REUSE],
+                    "target": "cp314",
+                }],
+            },
+        });
+        fs::write(&path, serde_json::to_string_pretty(&document).unwrap()).unwrap();
+
+        // Act: read and rewrite, as the build and finish stages do.
+        let index = ProvenanceIndex::read(&path).unwrap();
+        index.write(&path).unwrap();
+        let reread: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+
+        // Assert: the lineage keeps the target it was written with.
+        assert_eq!(reread["builds"]["demo==1.0.0@cp314"][0]["target"], "cp314");
+    }
+
+    #[test]
+    fn test_index_omits_an_absent_target() {
+        // Arrange: a lineage from before the target axis, with no target.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROVENANCE_FILE);
+        let mut index = ProvenanceIndex::new();
+        let mut lineage = lineage(&"7".repeat(64));
+        lineage.target = None;
+        index.record("demo==1.0.0", lineage);
+
+        // Act.
+        index.write(&path).unwrap();
+        let reread: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+
+        // Assert: an absent target is omitted rather than serialized as null.
+        assert!(reread["builds"]["demo==1.0.0"][0].get("target").is_none());
     }
 
     #[test]

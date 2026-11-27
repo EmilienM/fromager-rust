@@ -24,6 +24,7 @@ use fromager_core::plan::{
 };
 use fromager_core::pytarget::{PyTarget, default_platforms};
 use fromager_core::requirements::{Constraints, load_constraints};
+use fromager_core::sbom::SbomSettings;
 use pep440_rs::Version;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -1613,6 +1614,36 @@ async fn test_shared_parent_orders_both_variants_of_a_divergent_dependency() {
     assert!(position("child==1.0.0@cp314") < position("parent==1.0.0"));
 }
 
+/// The build-order entry whose `req` key is `key`.
+fn build_order_entry<'a>(entries: &'a [serde_json::Value], key: &str) -> &'a serde_json::Value {
+    entries
+        .iter()
+        .find(|entry| entry["req"] == key)
+        .unwrap_or_else(|| panic!("missing build-order entry {key}"))
+}
+
+/// The `fromager.spdx.json` document inside the wheel's `dist_info` directory.
+fn read_wheel_sbom(wheel: &Path, dist_info: &str) -> serde_json::Value {
+    let contents = read_wheel_text(wheel, &format!("{dist_info}/sboms/fromager.spdx.json"));
+    serde_json::from_str(&contents).unwrap()
+}
+
+/// Settings for a two-target build that also writes the wheel SBOM.
+fn multi_target_sbom_settings() -> Settings {
+    Settings {
+        indexes: Vec::new(),
+        targets: vec!["cp312".to_owned(), "cp314".to_owned()],
+        sbom: Some(SbomSettings {
+            supplier: "Organization: Test".to_owned(),
+            namespace: "https://spdx.test".to_owned(),
+            creators: Vec::new(),
+            purl_type: "pypi".to_owned(),
+            repository_url: None,
+        }),
+        ..Settings::default()
+    }
+}
+
 /// Read the `reused` and `target` fields of each build-order entry, in order.
 fn reuse_and_target(work: &Path) -> Vec<(String, bool, Option<String>)> {
     read_build_order(work)
@@ -1760,6 +1791,185 @@ async fn test_multi_target_rebuilds_when_the_primary_wheel_does_not_serve() {
             "stub_pkg-1.0.0-0-cp312-cp312-linux_x86_64.whl".to_owned(),
             "stub_pkg-1.0.0-0-cp314-cp314-linux_x86_64.whl".to_owned(),
         ]
+    );
+}
+
+#[tokio::test]
+async fn test_pipeline_records_each_target_in_artifacts_and_metadata() {
+    // Arrange: one distribution built for two targets, each backend emitting
+    // its own interpreter-specific wheel.
+    let fixture = setup_targeted(
+        &["cp312", "cp314"],
+        &[
+            TargetedSpec {
+                name: "stub-pkg",
+                target: Some("cp312"),
+                requires: &[],
+            },
+            TargetedSpec {
+                name: "stub-pkg",
+                target: Some("cp314"),
+                requires: &[],
+            },
+        ],
+    );
+    let work = fixture.work();
+    let platform = &default_platforms()[0];
+    let cp312_wheel = format!("stub_pkg-1.0.0-0-cp312-cp312-{platform}.whl");
+    let cp314_wheel = format!("stub_pkg-1.0.0-0-cp314-cp314-{platform}.whl");
+    write_wheel_tag(
+        work,
+        "stub-pkg-1.0.0-cp312",
+        &format!("cp312-cp312-{platform}"),
+    );
+    write_wheel_tag(
+        work,
+        "stub-pkg-1.0.0-cp314",
+        &format!("cp314-cp314-{platform}"),
+    );
+    let artifact = work.parent().unwrap().join("artifact");
+
+    // Act: build both targets, then collect the release artifacts.
+    build_with_options(
+        work,
+        &multi_target_sbom_settings(),
+        None,
+        false,
+        &options(1),
+    )
+    .await
+    .unwrap();
+    finish(work, &artifact).await.unwrap();
+
+    // Assert: both targets' wheels land in the one artifact directory, told
+    // apart by their file-name tags.
+    assert!(artifact.join(&cp312_wheel).is_file());
+    assert!(artifact.join(&cp314_wheel).is_file());
+
+    // Assert: every build-order wheel entry records the target it served.
+    let entries = read_build_order(&artifact);
+    assert_eq!(
+        build_order_entry(&entries, "stub-pkg==1.0.0@cp312")["target"],
+        "cp312"
+    );
+    assert_eq!(
+        build_order_entry(&entries, "stub-pkg==1.0.0@cp314")["target"],
+        "cp314"
+    );
+
+    // Assert: the shipped provenance index records, per wheel, the target it
+    // serves under the target-aware key.
+    let provenance: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(artifact.join("provenance-index.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        provenance["builds"]["stub-pkg==1.0.0@cp312"][0]["target"],
+        "cp312"
+    );
+    assert_eq!(
+        provenance["builds"]["stub-pkg==1.0.0@cp314"][0]["target"],
+        "cp314"
+    );
+
+    // Assert: each wheel's SBOM annotates the wheel package with its target.
+    let cp312_sbom = read_wheel_sbom(&artifact.join(&cp312_wheel), "stub_pkg-1.0.0.dist-info");
+    let cp314_sbom = read_wheel_sbom(&artifact.join(&cp314_wheel), "stub_pkg-1.0.0.dist-info");
+    assert_eq!(
+        cp312_sbom["packages"][0]["annotations"][0]["comment"],
+        "Python target: cp312"
+    );
+    assert_eq!(
+        cp314_sbom["packages"][0]["annotations"][0]["comment"],
+        "Python target: cp314"
+    );
+
+    // Assert: constraints still pin the divergent-target plan once (the
+    // per-target constraints bookkeeping stays correct).
+    assert_eq!(
+        fs::read_to_string(work.join("constraints.txt")).unwrap(),
+        "stub-pkg==1.0.0\n"
+    );
+}
+
+#[tokio::test]
+async fn test_single_target_run_records_the_target_without_changing_shared_entries() {
+    // Arrange: a single declared target, one target-specific package, and one
+    // target-shared package.
+    let fixture = setup_targeted(
+        &["cp312"],
+        &[
+            TargetedSpec {
+                name: "stub-pkg",
+                target: Some("cp312"),
+                requires: &[],
+            },
+            TargetedSpec {
+                name: "stub-shared",
+                target: None,
+                requires: &[],
+            },
+        ],
+    );
+    let work = fixture.work();
+    let settings = Settings {
+        indexes: Vec::new(),
+        targets: vec!["cp312".to_owned()],
+        sbom: Some(SbomSettings {
+            supplier: "Organization: Test".to_owned(),
+            namespace: "https://spdx.test".to_owned(),
+            creators: Vec::new(),
+            purl_type: "pypi".to_owned(),
+            repository_url: None,
+        }),
+        ..Settings::default()
+    };
+    let artifact = work.parent().unwrap().join("artifact");
+
+    // Act.
+    build_with_options(work, &settings, None, false, &options(1))
+        .await
+        .unwrap();
+    finish(work, &artifact).await.unwrap();
+
+    // Assert: the target-specific build-order entry records its target, while
+    // the target-shared entry keeps its existing shape without one.
+    let entries = read_build_order(&artifact);
+    assert_eq!(
+        build_order_entry(&entries, "stub-pkg==1.0.0@cp312")["target"],
+        "cp312"
+    );
+    assert!(
+        build_order_entry(&entries, "stub-shared==1.0.0")
+            .get("target")
+            .is_none(),
+        "a target-shared build-order entry keeps its existing shape"
+    );
+
+    // Assert: provenance records the target each wheel serves, including the
+    // primary target a shared package is built for.
+    let provenance: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(artifact.join("provenance-index.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        provenance["builds"]["stub-pkg==1.0.0@cp312"][0]["target"],
+        "cp312"
+    );
+    assert_eq!(
+        provenance["builds"]["stub-shared==1.0.0"][0]["target"],
+        "cp312"
+    );
+
+    // Assert: the SBOMs annotate both wheels with the served target.
+    let pkg_wheel = artifact.join("stub_pkg-1.0.0-0-py3-none-any.whl");
+    let shared_wheel = artifact.join("stub_shared-1.0.0-0-py3-none-any.whl");
+    assert_eq!(
+        read_wheel_sbom(&pkg_wheel, "stub_pkg-1.0.0.dist-info")["packages"][0]["annotations"][0]["comment"],
+        "Python target: cp312"
+    );
+    assert_eq!(
+        read_wheel_sbom(&shared_wheel, "stub_shared-1.0.0.dist-info")["packages"][0]["annotations"]
+            [0]["comment"],
+        "Python target: cp312"
     );
 }
 
