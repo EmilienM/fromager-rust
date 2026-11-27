@@ -101,6 +101,14 @@ pub async fn stage_checkout(project_url: &str, tag: &str, destination: &Path) ->
     Ok(())
 }
 
+/// The commit SHA checked out at `destination`.
+///
+/// Provenance records it as the identity of a git-sourced build, so a rebuild
+/// from the same tag is distinguishable from a moved tag.
+pub async fn head_commit(destination: &Path) -> Result<String> {
+    git_output(Some(destination), &["rev-parse", "HEAD"]).await
+}
+
 /// Whether `destination` is a clean checkout of `tag` from `project_url`.
 async fn is_reusable(destination: &Path, project_url: &str, tag: &str) -> Result<bool> {
     if !destination.join(".git").exists() {

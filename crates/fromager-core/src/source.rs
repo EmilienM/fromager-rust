@@ -116,6 +116,13 @@ pub struct DownloadedSource {
     pub path: PathBuf,
     /// How prepare should stage the artifact.
     pub kind: SourceKind,
+    /// Observed SHA-256 digest of the downloaded artifact.
+    ///
+    /// Present for an archive or a prebuilt wheel; absent for a git checkout,
+    /// whose identity is the checked-out commit instead.
+    pub observed_sha256: Option<String>,
+    /// Commit SHA of a git checkout, absent for an artifact download.
+    pub git_commit: Option<String>,
 }
 
 /// A source-resolver profile, discriminated on `provider:`.

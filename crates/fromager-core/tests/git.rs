@@ -7,6 +7,7 @@ use std::fs;
 use fromager_core::git::{parse_git_url, stage_checkout};
 use fromager_core::plan::PlanPackage;
 use fromager_core::prepare::stage_source;
+use fromager_core::provenance::hash_tree;
 use fromager_core::source::{SourceKind, SourceRequest};
 
 #[test]
@@ -216,4 +217,39 @@ fn package(url: &str) -> PlanPackage {
         sdist_sha256: String::new(),
         requires: Vec::new(),
     }
+}
+
+#[tokio::test]
+async fn test_hash_tree_ignores_a_checkouts_git_metadata_churn() {
+    // Arrange: a real checkout of a tagged repository.
+    let dir = tempfile::tempdir().unwrap();
+    let bare = support::seeded_repo(dir.path(), &[("v1.0.0", "one\n")]);
+    let destination = dir.path().join("checkout");
+    stage_checkout(&support::file_url(&bare), "v1.0.0", &destination)
+        .await
+        .unwrap();
+    let before = hash_tree(&destination).unwrap();
+
+    // Act: refresh a tracked file's stat data, rewrite the index through
+    // `git status`, then append to the reflog with `git reset`. Only VCS
+    // metadata changes; the working tree content does not.
+    fs::write(destination.join("README.md"), b"one\n").unwrap();
+    support::git(&destination, &["status", "--porcelain"]);
+    support::git(
+        &destination,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@test.test",
+            "reset",
+            "--hard",
+            "HEAD",
+        ],
+    );
+    let after = hash_tree(&destination).unwrap();
+
+    // Assert: the digest is unaffected by .git index and reflog churn, so a
+    // checkout's digest is stable across machines.
+    assert_eq!(before, after);
 }

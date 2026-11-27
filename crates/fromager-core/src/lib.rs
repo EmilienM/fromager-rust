@@ -14,6 +14,7 @@ pub mod index;
 pub mod patchops;
 pub mod plan;
 pub mod prepare;
+pub mod provenance;
 pub mod requirements;
 pub mod sbom;
 mod scheduler;

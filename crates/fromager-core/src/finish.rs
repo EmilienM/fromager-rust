@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use crate::constraints::{CONSTRAINTS_FILE, write_constraints_file};
 use crate::graph::{BuildGraph, GRAPH_FILE, read_graph};
 use crate::plan::{Plan, PlanPackage, read_plan};
+use crate::provenance::{PROVENANCE_FILE, ProvenanceIndex};
 use crate::requirements::canonicalize;
 
 /// Name of the plan file read by the stage.
@@ -84,7 +85,39 @@ pub async fn finish(work_dir: &Path, artifact_dir: &Path) -> Result<()> {
             destination.display()
         )
     })?;
+    copy_provenance(&work_dir, &artifact_dir)?;
     Ok(())
+}
+
+/// Copy the lineages of this run's builds into `artifact_dir`.
+///
+/// The provenance index accumulates across runs on a reused work dir, while
+/// `build-order.json` describes only the current run. The artifact therefore
+/// receives only the lineages whose keys appear in this run's build order, so
+/// its `artifact_sha256` field always has a matching upstream record without
+/// the artifact carrying lineage history from earlier runs.
+fn copy_provenance(work_dir: &Path, artifact_dir: &Path) -> Result<()> {
+    let source = work_dir.join(PROVENANCE_FILE);
+    if !source.is_file() {
+        return Ok(());
+    }
+    let index = ProvenanceIndex::read(&source)?;
+    let build_order = work_dir.join(BUILD_ORDER_FILE);
+    let entries: Vec<serde_json::Value> = serde_json::from_str(
+        &fs::read_to_string(&build_order)
+            .with_context(|| format!("reading {}", build_order.display()))?,
+    )
+    .with_context(|| format!("parsing {}", build_order.display()))?;
+    let mut filtered = ProvenanceIndex::new();
+    for entry in &entries {
+        let Some(key) = entry.get("req").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if let Some(lineages) = index.builds.get(key) {
+            filtered.builds.insert(key.to_owned(), lineages.clone());
+        }
+    }
+    filtered.write(&artifact_dir.join(PROVENANCE_FILE))
 }
 
 /// Collect the artifacts of a completed build into separate directories.

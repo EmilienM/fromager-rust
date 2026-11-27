@@ -16,6 +16,7 @@ use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
 use crate::index::{IndexClient, select_prebuilt_wheel_with_cooldown};
 use crate::patchops::apply_sdist_patches;
 use crate::plan::{Plan, PlanPackage, read_plan, resolved_versions, verify_uv};
+use crate::provenance::{self, UpstreamIdentity};
 use crate::requirements::canonicalize;
 use crate::source::{
     DownloadedSource, SourceKind, SourceRequest, effective_source, index_supports_upload_time,
@@ -353,26 +354,31 @@ async fn verify_patch() -> Result<()> {
 /// directory is a no-op; a patch that fails to apply is an error naming the
 /// patch file and the package. A local version is ignored when locating the
 /// version-scoped directory, matching fromager.
+///
+/// Returns the number of patch files applied, which provenance records as the
+/// count of the `patches:<n>` transformation.
 pub fn apply_patches(
     patches_dir: Option<&Path>,
     source_dir: &Path,
     canonical_name: &str,
     version: &Version,
-) -> Result<()> {
+) -> Result<usize> {
     let Some(patches_dir) = patches_dir else {
-        return Ok(());
+        return Ok(0);
     };
     let version = version.clone().without_local();
     let directories = [
         patches_dir.join(canonical_name),
         patches_dir.join(format!("{canonical_name}-{version}")),
     ];
+    let mut applied = 0;
     for directory in directories {
         for patch in patch_files(&directory)? {
             apply_patch(&patch, source_dir, canonical_name, &version)?;
+            applied += 1;
         }
     }
-    Ok(())
+    Ok(applied)
 }
 
 /// The `*.patch` files of `directory`, sorted by file name.
@@ -469,9 +475,12 @@ pub async fn stage_source(
                 "the git source URL names {project_url}, but the configured project_url is {expected}"
             );
             git::stage_checkout(project_url, tag, source_dir).await?;
+            let git_commit = git::head_commit(source_dir).await?;
             Ok(DownloadedSource {
                 path: source_dir.to_path_buf(),
                 kind: SourceKind::GitCheckout,
+                observed_sha256: None,
+                git_commit: Some(git_commit),
             })
         }
         SourceKind::PrebuiltWheel => bail!(
@@ -514,10 +523,13 @@ async fn stage_tag_archive(
     );
     let archive = work_dir.join(SDISTS_DIR).join(&file_name);
     download_unverified(&package.sdist_url, &archive).await?;
+    let observed_sha256 = provenance::hash_file(&archive)?;
     unpack_into_source(work_dir, package, &archive, source_dir)?;
     Ok(DownloadedSource {
         path: archive,
         kind: SourceKind::Tarball,
+        observed_sha256: Some(observed_sha256),
+        git_commit: None,
     })
 }
 
@@ -532,10 +544,13 @@ async fn stage_archive(
     let extension = sdist_extension(&package.sdist_url)?;
     let archive = work_dir.join(SDISTS_DIR).join(format!("{id}{extension}"));
     download_with_digest(&package.sdist_url, &package.sdist_sha256, &archive).await?;
+    let observed_sha256 = provenance::hash_file(&archive)?;
     unpack_into_source(work_dir, package, &archive, source_dir)?;
     Ok(DownloadedSource {
         path: archive,
         kind,
+        observed_sha256: Some(observed_sha256),
+        git_commit: None,
     })
 }
 
@@ -582,10 +597,13 @@ async fn stage_download(
     sdist_extension(&file_name)?;
     let archive = work_dir.join(SDISTS_DIR).join(&file_name);
     download_unverified(url, &archive).await?;
+    let observed_sha256 = provenance::hash_file(&archive)?;
     unpack_into_source(work_dir, package, &archive, source_dir)?;
     Ok(DownloadedSource {
         path: archive,
         kind: source.kind,
+        observed_sha256: Some(observed_sha256),
+        git_commit: None,
     })
 }
 
@@ -768,9 +786,9 @@ async fn prepare_package(
     }
 
     let source_dir = work_dir.join(SOURCES_DIR).join(&id);
-    stage_source(work_dir, package, &source_dir, &source).await?;
+    let downloaded = stage_source(work_dir, package, &source_dir, &source).await?;
 
-    apply_patches(
+    let patch_files = apply_patches(
         context.patches_dir,
         &source_dir,
         &package.name,
@@ -780,10 +798,11 @@ async fn prepare_package(
     // Declarative `sdist` patch operations run between the patch files and
     // cargo vendoring, so a pyproject edit is visible to the build-system read.
     let patch_ops = package_settings.patch_ops();
-    apply_sdist_patches(&patch_ops, &source_dir, &package.name, &package.version)
-        .with_context(|| format!("applying the patch operations of {canonical}"))?;
+    let sdist_patch_ops =
+        apply_sdist_patches(&patch_ops, &source_dir, &package.name, &package.version)
+            .with_context(|| format!("applying the patch operations of {canonical}"))?;
 
-    vendor_rust(&source_dir)?;
+    let vendored = vendor_rust(&source_dir)?;
 
     let build_system = read_build_system(&source_dir)?;
 
@@ -816,10 +835,75 @@ async fn prepare_package(
         sdist_url: package.sdist_url.clone(),
         sdist_sha256: package.sdist_sha256.clone(),
         build_system,
+        upstream: Some(upstream_identity(package, &source, &downloaded)),
+        prepared_tree_sha256: Some(provenance::hash_tree(&source_dir)?),
+        transformations: prepare_transformations(
+            source.kind,
+            patch_files,
+            sdist_patch_ops,
+            vendored,
+        ),
     };
     let path = work_dir.join(BUILD_META_DIR).join(format!("{id}.json"));
     let contents = serde_json::to_string_pretty(&metadata).context("serializing build metadata")?;
     fs::write(&path, contents).with_context(|| format!("writing {}", path.display()))
+}
+
+/// The upstream identity prepare records for a staged source.
+///
+/// The expected digest is present only when the provider published one for the
+/// bytes prepare fetched; a URL-template download and a tag archive publish
+/// none. A git checkout records its commit instead of a digest.
+fn upstream_identity(
+    package: &PlanPackage,
+    source: &SourceRequest,
+    downloaded: &DownloadedSource,
+) -> UpstreamIdentity {
+    let url = source
+        .download_url
+        .clone()
+        .unwrap_or_else(|| package.sdist_url.clone());
+    let expected_sha256 = if source.kind != SourceKind::GitCheckout
+        && source.download_url.is_none()
+        && !source.unverified_download
+    {
+        Some(package.sdist_sha256.clone()).filter(|digest| !digest.is_empty())
+    } else {
+        None
+    };
+    UpstreamIdentity {
+        url,
+        expected_sha256,
+        observed_sha256: downloaded.observed_sha256.clone(),
+        git_commit: downloaded.git_commit.clone(),
+    }
+}
+
+/// The ordered transformation labels of the steps prepare ran.
+///
+/// The labels follow the plan: `unpack`, `patch:<n>`, `patch-ops:<n>`, and
+/// `vendor`. A git checkout is not an unpack step, and a patch or
+/// patch-operation count is omitted when no step of that kind applied.
+fn prepare_transformations(
+    source_kind: SourceKind,
+    patch_files: usize,
+    patch_ops: usize,
+    vendored: bool,
+) -> Vec<String> {
+    let mut transformations = Vec::new();
+    if source_kind != SourceKind::GitCheckout {
+        transformations.push("unpack".to_owned());
+    }
+    if patch_files > 0 {
+        transformations.push(format!("patch:{patch_files}"));
+    }
+    if patch_ops > 0 {
+        transformations.push(format!("patch-ops:{patch_ops}"));
+    }
+    if vendored {
+        transformations.push("vendor".to_owned());
+    }
+    transformations
 }
 
 /// Record the package's `[build-system] requires` as `build-system` edges.
@@ -863,18 +947,44 @@ pub struct BuildMetadata {
     pub sdist_sha256: String,
     /// Build system declared by the source tree.
     pub build_system: BuildSystem,
+    /// Upstream identity of the staged source.
+    ///
+    /// Absent in metadata written before provenance capture existed.
+    #[serde(default)]
+    pub upstream: Option<UpstreamIdentity>,
+    /// Deterministic digest of the prepared source tree.
+    #[serde(default)]
+    pub prepared_tree_sha256: Option<String>,
+    /// Ordered transformation labels of the steps prepare ran.
+    #[serde(default)]
+    pub transformations: Vec<String>,
 }
 
 /// Read the build metadata recorded by [`prepare`] for package `id`
 /// (`{name}-{version}`).
 ///
 /// The build stage uses it for the build-system requirement set it embeds in
-/// the wheel.
+/// the wheel and for the provenance lineage it records.
 pub fn read_build_metadata(work_dir: &Path, id: &str) -> Result<BuildMetadata> {
+    read_existing_build_metadata(work_dir, id)?
+        .with_context(|| format!("missing build metadata for {id}; run prepare first"))
+}
+
+/// Read the build metadata recorded by [`prepare`], or `None` when prepare did
+/// not run for this package.
+///
+/// The build stage's cache-reuse paths have no prepared source to read, so they
+/// tolerate a missing file and fall back to the plan's upstream identity.
+pub fn read_existing_build_metadata(work_dir: &Path, id: &str) -> Result<Option<BuildMetadata>> {
     let path = work_dir.join(BUILD_META_DIR).join(format!("{id}.json"));
-    let contents =
-        fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_str(&contents).with_context(|| format!("parsing {}", path.display()))
+    let contents = match fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+    };
+    let metadata =
+        serde_json::from_str(&contents).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(Some(metadata))
 }
 
 /// Determine the archive extension from an sdist URL.
@@ -990,6 +1100,49 @@ mod tests {
                 .collect(),
             ..Settings::default()
         }
+    }
+
+    #[test]
+    fn test_git_source_records_the_commit_without_an_unpack_step() {
+        // Arrange: a git checkout whose identity is its commit, with no
+        // artifact digest and no unpack step.
+        let package = PlanPackage {
+            name: "demo".to_owned(),
+            version: "1.0.0".parse().unwrap(),
+            sdist_url: "git+https://github.com/org/repo@v1.0.0".to_owned(),
+            sdist_sha256: String::new(),
+            requires: Vec::new(),
+        };
+        let source = SourceRequest {
+            kind: SourceKind::GitCheckout,
+            index_url: None,
+            download_url: None,
+            destination_filename: None,
+            git_project_url: Some("https://github.com/org/repo".to_owned()),
+            unverified_download: false,
+            download_host: None,
+        };
+        let downloaded = DownloadedSource {
+            path: PathBuf::from("/work/sources/demo-1.0.0"),
+            kind: SourceKind::GitCheckout,
+            observed_sha256: None,
+            git_commit: Some("abc123".to_owned()),
+        };
+
+        // Act
+        let upstream = upstream_identity(&package, &source, &downloaded);
+        let transformations = prepare_transformations(SourceKind::GitCheckout, 0, 0, false);
+
+        // Assert: the commit is the identity, no digest is recorded, and the
+        // transformations hold no unpack step.
+        assert_eq!(upstream.url, "git+https://github.com/org/repo@v1.0.0");
+        assert_eq!(upstream.git_commit.as_deref(), Some("abc123"));
+        assert!(upstream.observed_sha256.is_none());
+        assert!(upstream.expected_sha256.is_none());
+        assert!(
+            transformations.is_empty(),
+            "a git checkout is not an unpack step, got {transformations:?}"
+        );
     }
 
     #[test]

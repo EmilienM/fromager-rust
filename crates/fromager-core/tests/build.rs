@@ -20,6 +20,7 @@ use fromager_core::graph::{BuildGraph, ReqType, read_graph};
 use fromager_core::plan::{Plan, PlanMode, PlanPackage, read_plan, resolved_versions, write_plan};
 use fromager_core::requirements::load_constraints;
 use pep440_rs::Version;
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 /// A package to stage by hand, as `prepare` would have left it on disk.
@@ -133,12 +134,23 @@ fn write_build_meta(work: &Path, name: &str) {
 fn write_build_meta_at(work: &Path, name: &str, package_version: &str) {
     let directory = work.join("build-meta");
     fs::create_dir_all(&directory).unwrap();
+    let source = work
+        .join("sources")
+        .join(format!("{name}-{package_version}"));
+    let prepared_tree_sha256 = fromager_core::provenance::hash_tree(&source).unwrap();
     let metadata = serde_json::json!({
         "name": name,
         "version": package_version,
         "sdist_url": format!("https://files.test/{name}-{package_version}.tar.gz"),
         "sdist_sha256": "0".repeat(64),
         "build_system": {"requires": [], "backend": "stub_backend"},
+        "upstream": {
+            "url": format!("https://files.test/{name}-{package_version}.tar.gz"),
+            "expected_sha256": "0".repeat(64),
+            "observed_sha256": sha256_hex(UPSTREAM_BYTES),
+        },
+        "prepared_tree_sha256": prepared_tree_sha256,
+        "transformations": ["unpack"],
     });
     fs::write(
         directory.join(format!("{name}-{package_version}.json")),
@@ -234,6 +246,24 @@ fn write_wheel(index: &Path, module: &str, dist: &str, version: &str) {
 
 fn read_build_order(work: &Path) -> Vec<serde_json::Value> {
     let path = work.join("build-order.json");
+    serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap()
+}
+
+/// Bytes whose digest the staged build metadata records as the observed
+/// upstream digest.
+const UPSTREAM_BYTES: &[u8] = b"upstream source bytes\n";
+
+/// The hex-encoded SHA-256 digest of `bytes`.
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Read the provenance index written by the build stage.
+fn read_provenance(work: &Path) -> serde_json::Value {
+    let path = work.join("provenance-index.json");
     serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap()
 }
 
@@ -1961,4 +1991,172 @@ async fn test_build_applies_pin_requires_dist_patch() {
         metadata.contains("Requires-Dist: torch==2.10.0"),
         "the build stage must apply the dist-info patch operation, got: {metadata}"
     );
+}
+
+#[tokio::test]
+async fn test_provenance_records_source_build_digests() {
+    // Arrange: one stub package, with the prepared-tree digest captured before
+    // the build adds its PKG-INFO stub to the source tree.
+    let fixture = setup(&[PackageSpec {
+        name: "stub-pkg",
+        project_name: "stub-pkg",
+        requires: &[],
+    }]);
+    let work = fixture.work();
+    let prepared =
+        fromager_core::provenance::hash_tree(&work.join("sources/stub-pkg-1.0.0")).unwrap();
+
+    // Act
+    build(work, &hermetic_settings(), None, false)
+        .await
+        .unwrap();
+
+    // Assert: the lineages, the sdist, and the wheel digests match the bytes on
+    // disk, and the ordered transformations are the steps the build ran.
+    let wheel = work.join("index/stub_pkg-1.0.0-0-py3-none-any.whl");
+    let sdist = work.join("sdists-built/stub_pkg-1.0.0.tar.gz");
+    let wheel_sha256 = sha256_hex(&fs::read(&wheel).unwrap());
+    let sdist_sha256 = sha256_hex(&fs::read(&sdist).unwrap());
+    let provenance = read_provenance(work);
+    assert_eq!(provenance["schema_version"], 1);
+    let lineages = provenance["builds"]["stub-pkg==1.0.0"].as_array().unwrap();
+    assert_eq!(lineages.len(), 1);
+    assert_eq!(
+        lineages[0]["upstream"]["url"],
+        "https://files.test/stub-pkg-1.0.0.tar.gz"
+    );
+    assert_eq!(lineages[0]["upstream"]["expected_sha256"], "0".repeat(64));
+    assert_eq!(
+        lineages[0]["upstream"]["observed_sha256"],
+        sha256_hex(UPSTREAM_BYTES)
+    );
+    assert_eq!(lineages[0]["prepared_tree_sha256"], prepared);
+    assert_eq!(lineages[0]["sdist_sha256"], sdist_sha256);
+    assert_eq!(lineages[0]["wheel_sha256"], wheel_sha256);
+    assert_eq!(
+        lineages[0]["transformations"],
+        serde_json::json!(["unpack", "sdist-repack", "metadata-embed"])
+    );
+    assert_eq!(read_build_order(work)[0]["artifact_sha256"], wheel_sha256);
+}
+
+#[tokio::test]
+async fn test_provenance_records_cache_reuse_for_a_reused_wheel() {
+    // Arrange: build the package, then build again so the flat-index gate
+    // reuses the wheel the first run published.
+    let fixture = setup(&[PackageSpec {
+        name: "stub-pkg",
+        project_name: "stub-pkg",
+        requires: &[],
+    }]);
+    let work = fixture.work();
+    build(work, &hermetic_settings(), None, false)
+        .await
+        .unwrap();
+
+    // Act
+    build(work, &hermetic_settings(), None, false)
+        .await
+        .unwrap();
+
+    // Assert: the same key keeps a list, and the second lineage records the
+    // same upstream identity with the cache-reuse step instead of a build.
+    let provenance = read_provenance(work);
+    let lineages = provenance["builds"]["stub-pkg==1.0.0"].as_array().unwrap();
+    assert_eq!(lineages.len(), 2, "the same key must keep a list");
+    assert_eq!(
+        lineages[0]["transformations"],
+        serde_json::json!(["unpack", "sdist-repack", "metadata-embed"])
+    );
+    assert_eq!(
+        lineages[1]["transformations"],
+        serde_json::json!(["cache-reuse"])
+    );
+    assert_eq!(lineages[1]["upstream"], lineages[0]["upstream"]);
+    assert_eq!(
+        lineages[1]["prepared_tree_sha256"],
+        lineages[0]["prepared_tree_sha256"]
+    );
+    assert_eq!(lineages[1]["wheel_sha256"], lineages[0]["wheel_sha256"]);
+    assert!(
+        lineages[1].get("sdist_sha256").is_none(),
+        "a reused wheel has no sdist of its own"
+    );
+}
+
+#[tokio::test]
+async fn test_provenance_keeps_two_versions_under_distinct_keys() {
+    // Arrange: two versions of one distribution.
+    let fixture = setup_versioned(&[("stub-pkg", "1.0.0", &[]), ("stub-pkg", "2.0.0", &[])]);
+    let work = fixture.work();
+
+    // Act
+    build(work, &hermetic_settings(), None, false)
+        .await
+        .unwrap();
+
+    // Assert: each version has its own key and its own wheel digest.
+    let provenance = read_provenance(work);
+    let one = provenance["builds"]["stub-pkg==1.0.0"].as_array().unwrap();
+    let two = provenance["builds"]["stub-pkg==2.0.0"].as_array().unwrap();
+    assert_eq!(one.len(), 1);
+    assert_eq!(two.len(), 1);
+    assert_ne!(one[0]["wheel_sha256"], two[0]["wheel_sha256"]);
+}
+
+#[tokio::test]
+async fn test_provenance_records_prebuilt_wheel_digests() {
+    // Arrange: a prebuilt variant whose verified wheel is already staged.
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let plan = Plan {
+        variant: "cpu".to_owned(),
+        mode: PlanMode::PerPackage,
+        packages: vec![plan_package_at("demo", "1.0.0", &[])],
+    };
+    write_plan(&plan, &work.join("plan.lock")).unwrap();
+    write_wheel(&work.join("index"), "demo", "demo", "1.0.0");
+    let wheel = work.join("index/demo-1.0.0-py3-none-any.whl");
+    let wheel_sha256 = sha256_hex(&fs::read(&wheel).unwrap());
+    let wheel_url = "https://wheels.test/demo-1.0.0-py3-none-any.whl";
+    let key = "demo==1.0.0";
+    let mut graph = BuildGraph::from_plan(&plan).unwrap();
+    let mut node = graph.node(key).unwrap().clone();
+    node.download_url = wheel_url.to_owned();
+    graph.add_node(node);
+    graph.write_graph(&work.join("graph.json")).unwrap();
+    let settings_dir = TempDir::new().unwrap();
+    fs::write(
+        settings_dir.path().join("demo.yaml"),
+        "variants:\n  cpu:\n    pre_built: true\n",
+    )
+    .unwrap();
+
+    // Act
+    build(
+        &work,
+        &hermetic_settings(),
+        Some(settings_dir.path()),
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Assert: the downloaded wheel's digest is both the upstream identity and
+    // the wheel digest, with no prepared tree or sdist.
+    let provenance = read_provenance(&work);
+    let lineages = provenance["builds"]["demo==1.0.0"].as_array().unwrap();
+    assert_eq!(lineages.len(), 1);
+    let lineage = &lineages[0];
+    assert_eq!(lineage["upstream"]["url"], wheel_url);
+    assert_eq!(lineage["upstream"]["observed_sha256"], wheel_sha256);
+    assert_eq!(lineage["wheel_sha256"], wheel_sha256);
+    assert!(lineage.get("prepared_tree_sha256").is_none());
+    assert!(lineage.get("sdist_sha256").is_none());
+    assert_eq!(
+        lineage["transformations"],
+        serde_json::json!(["cache-reuse"])
+    );
+    assert_eq!(read_build_order(&work)[0]["artifact_sha256"], wheel_sha256);
 }

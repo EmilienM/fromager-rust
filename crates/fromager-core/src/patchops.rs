@@ -283,12 +283,16 @@ impl ProjectOverride {
 /// Run every sdist-step operation that applies to `version`.
 ///
 /// `source_root` is the unpacked source tree. Files are confined to it.
+///
+/// Returns the number of operations run, which provenance records as the count
+/// of the `patch-ops:<n>` transformation.
 pub fn apply_sdist_patches(
     ops: &[PatchOp],
     source_root: &Path,
     package_name: &str,
     version: &Version,
-) -> Result<()> {
+) -> Result<usize> {
+    let mut applied = 0;
     for op in ops {
         if op.step() != PatchStep::Sdist || !op.applies_to(version) {
             continue;
@@ -296,8 +300,9 @@ pub fn apply_sdist_patches(
         let effect = run_sdist_op(op, source_root, package_name, version)
             .with_context(|| format!("applying patch operation `{}`", op.common().title))?;
         ensure_effect(op, effect)?;
+        applied += 1;
     }
-    Ok(())
+    Ok(applied)
 }
 
 /// Run every dist-info-metadata operation that applies to `version`.

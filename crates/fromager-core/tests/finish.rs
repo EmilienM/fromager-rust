@@ -267,3 +267,88 @@ async fn test_finish_collects_a_prebuilt_wheel_without_an_sdist() {
     );
     assert_eq!(fs::read(artifact.join("build-order.json")).unwrap(), b"[]");
 }
+
+#[tokio::test]
+async fn test_finish_copies_only_this_runs_provenance_lineages() {
+    // Arrange: a work dir whose provenance index holds this run's build plus a
+    // lineage left behind by an earlier run, and a build order naming only this
+    // run's build.
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    let artifact = root.path().join("artifact");
+    fs::create_dir_all(work.join("index")).unwrap();
+    stage_plan(&work, vec![package("stub-pkg", "1.0.0")]);
+    fs::write(work.join("index/stub_pkg-1.0.0-py3-none-any.whl"), b"wheel").unwrap();
+    let build_order = serde_json::json!([{
+        "req": "stub-pkg==1.0.0",
+        "artifact_sha256": "a".repeat(64),
+    }]);
+    fs::write(
+        work.join("build-order.json"),
+        serde_json::to_string(&build_order).unwrap(),
+    )
+    .unwrap();
+    let index = serde_json::json!({
+        "schema_version": 1,
+        "builds": {
+            "stub-pkg==1.0.0": [{
+                "upstream": {
+                    "url": "https://files.test/stub-pkg-1.0.0.tar.gz",
+                    "observed_sha256": "b".repeat(64),
+                },
+                "wheel_sha256": "a".repeat(64),
+                "transformations": ["unpack", "metadata-embed"],
+            }],
+            "stale-pkg==0.1.0": [{
+                "upstream": {"url": "https://files.test/stale-pkg-0.1.0.tar.gz"},
+                "wheel_sha256": "c".repeat(64),
+                "transformations": ["cache-reuse"],
+            }],
+        },
+    });
+    fs::write(
+        work.join("provenance-index.json"),
+        serde_json::to_string_pretty(&index).unwrap(),
+    )
+    .unwrap();
+
+    // Act
+    finish(&work, &artifact).await.unwrap();
+
+    // Assert: the artifact ships this run's lineage only, so its
+    // artifact_sha256 has a matching upstream record and no stale history.
+    let shipped: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(artifact.join("provenance-index.json")).unwrap())
+            .unwrap();
+    assert_eq!(shipped["schema_version"], 1);
+    assert!(shipped["builds"].get("stub-pkg==1.0.0").is_some());
+    assert!(
+        shipped["builds"].get("stale-pkg==0.1.0").is_none(),
+        "a lineage from an earlier run must not ship"
+    );
+    assert_eq!(
+        shipped["builds"]["stub-pkg==1.0.0"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_finish_does_not_create_a_provenance_index_without_one() {
+    // Arrange: a work dir that never ran the build stage.
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    let artifact = root.path().join("artifact");
+    fs::create_dir_all(work.join("index")).unwrap();
+    stage_plan(&work, vec![package("demo", "1.0.0")]);
+    fs::write(work.join("index/demo-1.0.0-py3-none-any.whl"), b"wheel").unwrap();
+    fs::write(work.join("build-order.json"), b"[]").unwrap();
+
+    // Act
+    finish(&work, &artifact).await.unwrap();
+
+    // Assert: finish does not invent an index for a work dir without one.
+    assert!(!artifact.join("provenance-index.json").exists());
+}

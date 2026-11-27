@@ -874,3 +874,96 @@ async fn test_prepare_applies_sdist_patch_operations() {
         "prepare must apply the declarative sdist operation"
     );
 }
+
+/// Pack `source` into a gzip tarball whose top-level directory is `stem`.
+fn write_tarball(source: &Path, stem: &str) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    {
+        let encoder = flate2::write::GzEncoder::new(&mut buffer, flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        builder.append_dir_all(stem, source).unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+    buffer
+}
+
+#[tokio::test]
+async fn test_prepare_records_provenance_for_a_patched_vendored_source() {
+    // Arrange: a Rust package served as an sdist, plus one patch file, so
+    // prepare unpacks, patches, and vendors in that order.
+    let root = tempfile::tempdir().unwrap();
+    let source_root = root.path().join("source");
+    fs::create_dir_all(source_root.join("src")).unwrap();
+    fs::write(
+        source_root.join("pyproject.toml"),
+        "[build-system]\nrequires = []\nbuild-backend = \"maturin\"\n\n\
+         [project]\nname = \"demo\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        source_root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n\
+         [lib]\nname = \"demo\"\ncrate-type = [\"cdylib\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        source_root.join("src/lib.rs"),
+        "/// Stub entry point.\npub fn noop() {}\n",
+    )
+    .unwrap();
+    let archive = write_tarball(&source_root, "demo-1.0.0");
+    let digest = sha256_hex(&archive);
+    let url = format!("{}/demo-1.0.0.tar.gz", serve_base(archive).await);
+    let work = tempfile::tempdir().unwrap();
+    let plan = Plan {
+        variant: "cpu".to_owned(),
+        mode: PlanMode::PerPackage,
+        packages: vec![PlanPackage {
+            name: "demo".to_owned(),
+            version: "1.0.0".parse::<Version>().unwrap(),
+            sdist_url: url.clone(),
+            sdist_sha256: digest.clone(),
+            requires: Vec::new(),
+        }],
+    };
+    write_plan(&plan, &work.path().join("plan.lock")).unwrap();
+    let patches = tempfile::tempdir().unwrap();
+    fs::create_dir_all(patches.path().join("demo")).unwrap();
+    fs::write(
+        patches.path().join("demo/append.patch"),
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n /// Stub entry point.\n+// provenance patch\n",
+    )
+    .unwrap();
+    let settings = Settings {
+        indexes: Vec::new(),
+        ..Settings::default()
+    };
+
+    // Act
+    prepare(work.path(), &settings, None, Some(patches.path()))
+        .await
+        .unwrap();
+
+    // Assert: the build metadata carries the upstream identity, the prepared
+    // tree digest, and the ordered steps prepare actually ran.
+    let source = work.path().join("sources/demo-1.0.0");
+    assert!(
+        source.join("vendor").is_dir(),
+        "the maturin source must be vendored"
+    );
+    let meta_path = work.path().join("build-meta/demo-1.0.0.json");
+    let meta: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta["upstream"]["url"], url);
+    assert_eq!(meta["upstream"]["expected_sha256"], digest);
+    assert_eq!(meta["upstream"]["observed_sha256"], digest);
+    assert!(meta["upstream"].get("git_commit").is_none());
+    assert_eq!(
+        meta["prepared_tree_sha256"],
+        fromager_core::provenance::hash_tree(&source).unwrap()
+    );
+    assert_eq!(
+        meta["transformations"],
+        serde_json::json!(["unpack", "patch:1", "vendor"])
+    );
+}

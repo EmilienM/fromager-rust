@@ -37,7 +37,13 @@ use crate::fndcompat::WheelCache;
 use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
 use crate::patchops::apply_dist_info_patches;
 use crate::plan::{PlanPackage, read_plan, resolved_versions, verify_uv};
-use crate::prepare::{DownloadFailure, download_checked, read_build_metadata};
+use crate::prepare::{
+    BuildMetadata, DownloadFailure, download_checked, read_build_metadata,
+    read_existing_build_metadata,
+};
+use crate::provenance::{
+    CACHE_REUSE, Lineage, PROVENANCE_FILE, ProvenanceIndex, UpstreamIdentity, hash_file,
+};
 use crate::requirements::{Constraints, canonicalize};
 use crate::source::{BuildSdist, SourceKind, effective_source};
 use crate::uv::{
@@ -410,19 +416,25 @@ pub(crate) struct SharedState {
     pub(crate) graph: BuildGraph,
     /// Build-order entries in completion order.
     build_order: Vec<BuildOrderEntry>,
+    /// Digest lineage of every package built in this work dir.
+    provenance: ProvenanceIndex,
     /// Path of `graph.json`.
     graph_path: PathBuf,
     /// Path of `build-order.json`.
     build_order_path: PathBuf,
+    /// Path of `provenance-index.json`.
+    provenance_path: PathBuf,
     /// Flat index receiving the built wheels.
     index_dir: PathBuf,
 }
 
 impl SharedState {
-    /// Write the graph then the build order, each atomically.
+    /// Write the graph, the build order, and the provenance index, each
+    /// atomically.
     fn persist(&self) -> Result<()> {
         self.graph.write_graph(&self.graph_path)?;
-        write_build_order(&self.build_order_path, &self.build_order)
+        write_build_order(&self.build_order_path, &self.build_order)?;
+        self.provenance.write(&self.provenance_path)
     }
 }
 
@@ -541,11 +553,16 @@ pub async fn build_with_cache(
         cache,
         constraints: constraints.clone(),
     });
+    let provenance_path = work_dir.join(PROVENANCE_FILE);
     let state = Arc::new(Mutex::new(SharedState {
         graph,
         build_order: Vec::new(),
+        // A work dir reused by a later run keeps the lineages recorded by the
+        // earlier one, so each build appends to the existing index.
+        provenance: ProvenanceIndex::read(&provenance_path)?,
         graph_path,
         build_order_path,
+        provenance_path,
         index_dir: work_dir.join(INDEX_DIR),
     }));
     crate::scheduler::run(state, &plan, context).await
@@ -566,6 +583,7 @@ pub(crate) async fn build_package(
     let settings = &context.settings;
     let canonical = canonicalize(&package.name);
     let id = format!("{}-{}", package.name, package.version);
+    let key = format!("{canonical}=={}", package.version);
     let source_dir = work_dir.join(SOURCES_DIR).join(&id);
     let venv_python = work_dir.join(VENVS_DIR).join(&id).join("bin/python");
     let package_settings = match context.settings_dir.as_deref() {
@@ -582,19 +600,41 @@ pub(crate) async fn build_package(
     // so, and the wheel is already in the flat index finish collects from.
     let source = effective_source(&package_settings, &settings.variant);
     if source.source_kind() == Some(SourceKind::PrebuiltWheel) {
-        let key = format!("{canonical}=={}", package.version);
         let staged = matching_wheels_in(&index, &canonical, &package.version)?;
-        ensure!(
-            !staged.is_empty(),
-            "no prebuilt wheel for {canonical} {} in {}; run prepare first",
-            package.version,
-            index.display()
-        );
+        let wheel = staged.first().with_context(|| {
+            format!(
+                "no prebuilt wheel for {canonical} {} in {}; run prepare first",
+                package.version,
+                index.display()
+            )
+        })?;
+        let wheel_sha256 = hash_file(wheel)?;
         with_state(state, |state| {
             state.graph.mark_prebuilt(&key, None)?;
-            state
-                .build_order
-                .push(build_order_entry(package, &state.graph, true, true));
+            // A prebuilt wheel is adopted, never built: its own digest is both
+            // the upstream identity and the wheel digest.
+            state.provenance.record(
+                &key,
+                Lineage {
+                    upstream: UpstreamIdentity {
+                        url: graph_download_url(&state.graph, package),
+                        expected_sha256: None,
+                        observed_sha256: Some(wheel_sha256.clone()),
+                        git_commit: None,
+                    },
+                    prepared_tree_sha256: None,
+                    sdist_sha256: None,
+                    wheel_sha256: wheel_sha256.clone(),
+                    transformations: vec![CACHE_REUSE.to_owned()],
+                },
+            );
+            state.build_order.push(build_order_entry(
+                package,
+                &state.graph,
+                true,
+                true,
+                wheel_sha256,
+            ));
             state.persist()
         })?;
         return Ok(());
@@ -602,15 +642,33 @@ pub(crate) async fn build_package(
 
     let expected_tag = build_tag(settings, &package_settings, &package.version)
         .with_context(|| format!("computing the build tag for {canonical}"))?;
-    if reusable_wheel(&index, &canonical, &package.version, &expected_tag)? {
+    if let Some(wheel) = reusable_wheel(&index, &canonical, &package.version, &expected_tag)? {
         println!(
             "found existing wheel for {} {} with build tag {}",
             canonical, package.version, expected_tag
         );
+        let wheel_sha256 = hash_file(&wheel)?;
+        let metadata = read_existing_build_metadata(work_dir, &id)?;
         with_state(state, |state| {
-            state
-                .build_order
-                .push(build_order_entry(package, &state.graph, true, false));
+            let (upstream, prepared_tree_sha256) =
+                reused_identity(metadata.as_ref(), package, &state.graph);
+            state.provenance.record(
+                &key,
+                Lineage {
+                    upstream,
+                    prepared_tree_sha256,
+                    sdist_sha256: None,
+                    wheel_sha256: wheel_sha256.clone(),
+                    transformations: vec![CACHE_REUSE.to_owned()],
+                },
+            );
+            state.build_order.push(build_order_entry(
+                package,
+                &state.graph,
+                true,
+                false,
+                wheel_sha256,
+            ));
             state.persist()
         })?;
         return Ok(());
@@ -626,16 +684,35 @@ pub(crate) async fn build_package(
             .await?
     {
         remove_stale_wheels(&index, &canonical, &package.version)?;
-        match download_checked(&cached.url, &cached.sha256, &index.join(&cached.filename)).await {
+        let destination = index.join(&cached.filename);
+        match download_checked(&cached.url, &cached.sha256, &destination).await {
             Ok(_) => {
                 println!(
                     "found cached wheel for {} {} with build tag {}",
                     canonical, package.version, expected_tag
                 );
+                let wheel_sha256 = hash_file(&destination)?;
+                let metadata = read_existing_build_metadata(work_dir, &id)?;
                 with_state(state, |state| {
-                    state
-                        .build_order
-                        .push(build_order_entry(package, &state.graph, true, false));
+                    let (upstream, prepared_tree_sha256) =
+                        reused_identity(metadata.as_ref(), package, &state.graph);
+                    state.provenance.record(
+                        &key,
+                        Lineage {
+                            upstream,
+                            prepared_tree_sha256,
+                            sdist_sha256: None,
+                            wheel_sha256: wheel_sha256.clone(),
+                            transformations: vec![CACHE_REUSE.to_owned()],
+                        },
+                    );
+                    state.build_order.push(build_order_entry(
+                        package,
+                        &state.graph,
+                        true,
+                        false,
+                        wheel_sha256,
+                    ));
                     state.persist()
                 })?;
                 return Ok(());
@@ -742,25 +819,28 @@ pub(crate) async fn build_package(
     };
 
     let sdist_dir = work_dir.join(BUILT_SDISTS_DIR);
-    match strategy {
-        BuildSdist::Pep517 => {
-            run_shim_with_env(
-                &venv_python,
-                &source_dir,
-                ShimHook::BuildSdist,
-                Some(&sdist_dir),
-                &env,
-                Some(&package_settings.config_settings),
-                context.options.shim_timeout,
-            )
-            .await
-            .context("building the source distribution")?;
-        }
+    let sdist_artifact = match strategy {
+        BuildSdist::Pep517 => match run_shim_with_env(
+            &venv_python,
+            &source_dir,
+            ShimHook::BuildSdist,
+            Some(&sdist_dir),
+            &env,
+            Some(&package_settings.config_settings),
+            context.options.shim_timeout,
+        )
+        .await
+        .context("building the source distribution")?
+        {
+            ShimOutput::Artifact(path) => path,
+            ShimOutput::Requires(_) => bail!("the build-sdist hook returned requirements"),
+        },
         BuildSdist::Tarball => {
             default_build_sdist(&source_dir, &package.name, &package.version, &sdist_dir)
-                .context("repacking the source distribution")?;
+                .context("repacking the source distribution")?
         }
-    }
+    };
+    let sdist_sha256 = hash_file(&sdist_artifact)?;
 
     let staging = work_dir.join(WHEELS_BUILD_DIR);
     let artifact = match run_shim_with_env(
@@ -825,27 +905,51 @@ pub(crate) async fn build_package(
         .with_context(|| format!("removing {}", unpack_dir.display()))?;
     fs::remove_file(&artifact)
         .with_context(|| format!("removing the untagged wheel {}", artifact.display()))?;
+    let wheel_sha256 = hash_file(&tagged)?;
+    // The build appends the steps it ran to the ones prepare recorded, in the
+    // order they ran: repack the sdist, then assemble and embed the wheel
+    // metadata.
+    let mut transformations = build_metadata.transformations.clone();
+    if strategy == BuildSdist::Tarball {
+        transformations.push("sdist-repack".to_owned());
+    }
+    transformations.push("metadata-embed".to_owned());
 
     with_state(state, |state| {
         if let Some(resolved) = &resolved {
-            let parent_key = format!("{canonical}=={}", package.version);
             state.graph.record_requirements(
-                &parent_key,
+                &key,
                 ReqType::BuildBackend,
                 &backend_requires,
                 resolved,
             )?;
             state.graph.record_requirements(
-                &parent_key,
+                &key,
                 ReqType::BuildSdist,
                 &sdist_requires,
                 resolved,
             )?;
         }
         publish_wheel(&tagged, &canonical, &package.version, &state.index_dir)?;
-        state
-            .build_order
-            .push(build_order_entry(package, &state.graph, false, false));
+        let (upstream, prepared_tree_sha256) =
+            reused_identity(Some(&build_metadata), package, &state.graph);
+        state.provenance.record(
+            &key,
+            Lineage {
+                upstream,
+                prepared_tree_sha256,
+                sdist_sha256: Some(sdist_sha256),
+                wheel_sha256: wheel_sha256.clone(),
+                transformations,
+            },
+        );
+        state.build_order.push(build_order_entry(
+            package,
+            &state.graph,
+            false,
+            false,
+            wheel_sha256,
+        ));
         state.persist()
     })
 }
@@ -1122,32 +1226,65 @@ fn render_requirements(requirements: &[String]) -> String {
     rendered
 }
 
+/// The source URL of `package` as the graph records it.
+///
+/// Prepare updates the node to the URL it actually downloaded from, so a
+/// URL-template source reports its real URL and a prebuilt wheel reports the
+/// wheel URL. A node with no URL falls back to the plan's sdist URL.
+fn graph_download_url(graph: &BuildGraph, package: &PlanPackage) -> String {
+    let key = format!("{}=={}", canonicalize(&package.name), package.version);
+    graph
+        .node(&key)
+        .map(|node| node.download_url.clone())
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| package.sdist_url.clone())
+}
+
+/// The upstream identity and prepared-tree digest for an adopted wheel.
+///
+/// The identity comes from the metadata prepare recorded, so a reused wheel
+/// reports the same upstream as the build that produced it. Without metadata,
+/// the plan's URL and published digest stand in and the tree digest is absent.
+fn reused_identity(
+    metadata: Option<&BuildMetadata>,
+    package: &PlanPackage,
+    graph: &BuildGraph,
+) -> (UpstreamIdentity, Option<String>) {
+    let url = graph_download_url(graph, package);
+    let upstream = metadata
+        .and_then(|metadata| metadata.upstream.clone())
+        .unwrap_or_else(|| UpstreamIdentity {
+            url,
+            expected_sha256: Some(package.sdist_sha256.clone()).filter(|digest| !digest.is_empty()),
+            observed_sha256: None,
+            git_commit: None,
+        });
+    let prepared_tree_sha256 = metadata.and_then(|metadata| metadata.prepared_tree_sha256.clone());
+    (upstream, prepared_tree_sha256)
+}
+
 /// Build the `build-order.json` entry of `package`, marking whether its wheel
 /// was reused from the flat index and whether it came from a prebuilt source.
 ///
 /// The source URL comes from the graph node, which prepare updates to the URL
 /// actually downloaded; a source build's node already carries the plan sdist
-/// URL.
+/// URL. `artifact_sha256` is the digest of the wheel the entry records.
 fn build_order_entry(
     package: &PlanPackage,
     graph: &BuildGraph,
     reused: bool,
     prebuilt: bool,
+    artifact_sha256: String,
 ) -> BuildOrderEntry {
     let canonical = canonicalize(&package.name);
     let key = format!("{canonical}=={}", package.version);
-    let source_url = graph
-        .node(&key)
-        .map(|node| node.download_url.clone())
-        .filter(|url| !url.is_empty())
-        .unwrap_or_else(|| package.sdist_url.clone());
     BuildOrderEntry {
         req: key,
         constraint: String::new(),
         dist: canonical.clone(),
         version: package.version.to_string(),
         prebuilt,
-        source_url,
+        source_url: graph_download_url(graph, package),
         source_url_type: if prebuilt {
             SourceUrlType::Prebuilt
         } else {
@@ -1156,23 +1293,24 @@ fn build_order_entry(
         source_provider: None,
         why: why(graph, &canonical, &package.version),
         reused,
+        artifact_sha256,
     }
 }
 
-/// Whether the flat index already holds a wheel of `canonical` at `version`
-/// whose parsed build tag equals `expected_tag`.
+/// The wheel of `canonical` at `version` in the flat index whose parsed build
+/// tag equals `expected_tag`, if the index already holds one.
 fn reusable_wheel(
     index: &Path,
     canonical: &str,
     version: &Version,
     expected_tag: &str,
-) -> Result<bool> {
+) -> Result<Option<PathBuf>> {
     for path in matching_wheels_in(index, canonical, version)? {
         if parse_wheel_filename(&path)?.build_tag.as_deref() == Some(expected_tag) {
-            return Ok(true);
+            return Ok(Some(path));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// The environment of every subprocess run for a package.
@@ -1330,6 +1468,8 @@ struct BuildOrderEntry {
     why: String,
     /// Whether the wheel was reused from the flat index instead of built.
     reused: bool,
+    /// Hex-encoded SHA-256 of the wheel this entry records.
+    artifact_sha256: String,
 }
 
 /// Replace the build order file with `entries`.
