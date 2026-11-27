@@ -305,3 +305,106 @@ fn test_from_plan_toplevel_pin_covers_every_target_variant() {
         .collect();
     assert_eq!(top_level, ["root==1.0@cp312", "root==1.0@cp314"]);
 }
+
+/// The planned keys grouped by name, for the `resolved` map of a build edge.
+fn resolved_for(plan: &Plan) -> std::collections::BTreeMap<String, String> {
+    plan.packages
+        .iter()
+        .map(|package| (package.name.clone(), package.version.to_string()))
+        .collect()
+}
+
+#[test]
+fn test_record_requirements_links_the_parents_target_variant() {
+    // Arrange: a dependency with one variant per target, and a parent that is
+    // specific to cp314.
+    let cp312 = target("cp312");
+    let cp314 = target("cp314");
+    let plan = Plan {
+        variant: "cpu".to_owned(),
+        mode: PlanMode::PerPackage,
+        targets: vec![cp312, cp314],
+        packages: vec![
+            package_for("parent", "1.0", &[], Some(cp314)),
+            package_for("child", "1.0", &[], Some(cp312)),
+            package_for("child", "1.0", &[], Some(cp314)),
+        ],
+    };
+    let resolved = resolved_for(&plan);
+    let mut graph = BuildGraph::from_plan(&plan).unwrap();
+
+    // Act
+    graph
+        .record_requirements(
+            "parent==1.0@cp314",
+            fromager_core::graph::ReqType::BuildSystem,
+            &["child==1.0".to_owned()],
+            &resolved,
+            cp314,
+        )
+        .unwrap();
+
+    // Assert: the build edge selects the parent's own target variant.
+    let edges: Vec<String> = graph
+        .node("parent==1.0@cp314")
+        .unwrap()
+        .edges
+        .iter()
+        .filter(|edge| edge.req_type == fromager_core::graph::ReqType::BuildSystem)
+        .map(|edge| edge.key.clone())
+        .collect();
+    assert_eq!(edges, ["child==1.0@cp314"]);
+}
+
+#[test]
+fn test_record_requirements_evaluates_markers_for_the_target() {
+    // Arrange: a build requirement guarded by `python_version >= "3.14"`, and
+    // a parent that builds for each target.
+    let cp312 = target("cp312");
+    let cp314 = target("cp314");
+    let plan = Plan {
+        variant: "cpu".to_owned(),
+        mode: PlanMode::PerPackage,
+        targets: vec![cp312, cp314],
+        packages: vec![
+            package_for("parent", "1.0", &[], None),
+            package_for("dep", "1.0", &[], None),
+        ],
+    };
+    let resolved = resolved_for(&plan);
+    let requirements = vec!["dep==1.0; python_version >= \"3.14\"".to_owned()];
+
+    // Act: record for cp312, then for cp314, in separate graphs.
+    let mut graph_312 = BuildGraph::from_plan(&plan).unwrap();
+    graph_312
+        .record_requirements(
+            "parent==1.0",
+            fromager_core::graph::ReqType::BuildSystem,
+            &requirements,
+            &resolved,
+            cp312,
+        )
+        .unwrap();
+    let mut graph_314 = BuildGraph::from_plan(&plan).unwrap();
+    graph_314
+        .record_requirements(
+            "parent==1.0",
+            fromager_core::graph::ReqType::BuildSystem,
+            &requirements,
+            &resolved,
+            cp314,
+        )
+        .unwrap();
+
+    // Assert: only the cp314 build-dependency closure keeps the requirement.
+    let has_build_edge = |graph: &BuildGraph| {
+        graph
+            .node("parent==1.0")
+            .unwrap()
+            .edges
+            .iter()
+            .any(|edge| edge.req_type == fromager_core::graph::ReqType::BuildSystem)
+    };
+    assert!(!has_build_edge(&graph_312));
+    assert!(has_build_edge(&graph_314));
+}

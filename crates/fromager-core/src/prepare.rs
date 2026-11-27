@@ -13,10 +13,13 @@ use tokio::io::AsyncWriteExt;
 use crate::config::{PackageSettings, Settings, is_plain_file_name, load_package_settings};
 use crate::git;
 use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
-use crate::index::{IndexClient, select_prebuilt_wheel_with_cooldown};
+use crate::index::{IndexClient, select_prebuilt_wheel_for_target_with_cooldown};
 use crate::patchops::apply_sdist_patches_in;
-use crate::plan::{Plan, PlanPackage, read_plan, resolved_versions, verify_uv};
+use crate::plan::{
+    Plan, PlanPackage, TargetSet, graph_key, read_plan, resolved_versions, verify_uv,
+};
 use crate::provenance::{self, UpstreamIdentity};
+use crate::pytarget::PyTarget;
 use crate::requirements::canonicalize;
 use crate::source::{
     DownloadedSource, SourceKind, SourceRequest, effective_source, index_supports_upload_time,
@@ -24,7 +27,7 @@ use crate::source::{
 };
 use crate::unpack::unpack_archive;
 use crate::uv::{
-    UV_CACHE_DIR, filtered_parent_env, index_args_with_cache, installed_versions, uv_env,
+    UV_CACHE_DIR, filtered_parent_env, index_args_with_cache, installed_versions, uv_env_for_python,
 };
 use crate::vendor::vendor_rust;
 use crate::wheel::{remove_stale_wheels, validate_wheel_metadata};
@@ -300,6 +303,7 @@ pub async fn prepare_with_cache(
         verify_patch().await?;
     }
     let plan = read_plan(&work_dir.join(PLAN_FILE))?;
+    let targets = TargetSet::from_plan(&plan);
     for directory in [
         SDISTS_DIR,
         SOURCES_DIR,
@@ -318,8 +322,13 @@ pub async fn prepare_with_cache(
     } else {
         BuildGraph::from_plan(&plan)?
     };
+    // `graph.json` does not serialize the planned set, so a resumed prepare
+    // must restore it: the target-aware build-dependency variant selection in
+    // `record_requirements` depends on it, exactly as in the build stage.
+    graph.set_planned_from_plan(&plan);
     let context = PrepareContext {
         plan: &plan,
+        targets,
         settings,
         settings_dir: settings_dir.as_deref(),
         patches_dir: patches_dir.as_deref(),
@@ -457,17 +466,18 @@ pub async fn stage_source(
     source_dir: &Path,
     source: &SourceRequest,
 ) -> Result<DownloadedSource> {
+    let id = stage_id(package);
     match source.kind {
         SourceKind::Sdist | SourceKind::Tarball => {
             if source.download_url.is_some() {
-                stage_download(work_dir, package, source_dir, source).await
+                stage_download(work_dir, package, source_dir, source, &id).await
             } else if source.unverified_download {
                 // A tag archive has no published digest; the observed one is
                 // logged by `download_unverified`. The flag comes from the
                 // settings-derived profile, never from the plan's hash.
-                stage_tag_archive(work_dir, package, source_dir, source).await
+                stage_tag_archive(work_dir, package, source_dir, source, &id).await
             } else {
-                stage_archive(work_dir, package, source_dir, source.kind).await
+                stage_archive(work_dir, package, source_dir, source.kind, &id).await
             }
         }
         SourceKind::GitCheckout => {
@@ -499,19 +509,37 @@ pub async fn stage_source(
     }
 }
 
+/// The staging id a standalone [`stage_source`] call uses for `package`.
+///
+/// A target-specific entry carries its target tag, so the two variants of a
+/// divergent distribution never share an archive or unpack staging directory.
+/// A shared entry has no variant to collide with, so it keeps the plain id.
+/// This deliberately differs from `TargetSet::work_id`, which suffixes a
+/// shared package with the primary target under a multi-target plan: a shared
+/// entry and a per-target entry for the same name/version never coexist
+/// (`merge_targets` emits one or the other), so the archive name cannot clash.
+fn stage_id(package: &PlanPackage) -> String {
+    match package.target {
+        Some(target) => format!("{}-{}-{target}", package.name, package.version),
+        None => format!("{}-{}", package.name, package.version),
+    }
+}
+
 /// Download a git tag archive and unpack it into `source_dir`.
 ///
 /// GitHub's `tarball_url` and GitLab's archive URL publish no digest, so the
 /// download is unverified and its observed sha256 is logged. The plan URL must
 /// name the configured provider host, so a tampered `plan.lock` cannot redirect
 /// an unverified download. The file is always named
-/// `{canonical_name}-{version}.tar.gz`; the URL's own filename is never
-/// trusted, because GitHub's tarball URL does not even carry one.
+/// `{canonical_name}-{version}.tar.gz` (with the target suffix for a
+/// target-specific entry); the URL's own filename is never trusted, because
+/// GitHub's tarball URL does not even carry one.
 async fn stage_tag_archive(
     work_dir: &Path,
     package: &PlanPackage,
     source_dir: &Path,
     source: &SourceRequest,
+    id: &str,
 ) -> Result<DownloadedSource> {
     let expected_host = source.download_host.as_deref().with_context(|| {
         format!(
@@ -524,7 +552,7 @@ async fn stage_tag_archive(
         host.eq_ignore_ascii_case(expected_host),
         "the tag archive URL names host {host}, but the configured provider host is {expected_host}"
     );
-    let file_name = format!("{}-{}.tar.gz", package.name, package.version);
+    let file_name = format!("{id}.tar.gz");
     ensure!(
         is_plain_file_name(&file_name),
         "the tag archive destination `{file_name}` must be a plain file name"
@@ -532,7 +560,7 @@ async fn stage_tag_archive(
     let archive = work_dir.join(SDISTS_DIR).join(&file_name);
     download_unverified(&package.sdist_url, &archive).await?;
     let observed_sha256 = provenance::hash_file(&archive)?;
-    unpack_into_source(work_dir, package, &archive, source_dir)?;
+    unpack_into_source(work_dir, &archive, source_dir, id)?;
     Ok(DownloadedSource {
         path: archive,
         kind: SourceKind::Tarball,
@@ -547,13 +575,13 @@ async fn stage_archive(
     package: &PlanPackage,
     source_dir: &Path,
     kind: SourceKind,
+    id: &str,
 ) -> Result<DownloadedSource> {
-    let id = format!("{}-{}", package.name, package.version);
     let extension = sdist_extension(&package.sdist_url)?;
     let archive = work_dir.join(SDISTS_DIR).join(format!("{id}{extension}"));
     download_with_digest(&package.sdist_url, &package.sdist_sha256, &archive).await?;
     let observed_sha256 = provenance::hash_file(&archive)?;
-    unpack_into_source(work_dir, package, &archive, source_dir)?;
+    unpack_into_source(work_dir, &archive, source_dir, id)?;
     Ok(DownloadedSource {
         path: archive,
         kind,
@@ -575,6 +603,7 @@ async fn stage_download(
     package: &PlanPackage,
     source_dir: &Path,
     source: &SourceRequest,
+    id: &str,
 ) -> Result<DownloadedSource> {
     let url = source
         .download_url
@@ -589,12 +618,7 @@ async fn stage_download(
     );
     let file_name = match &source.destination_filename {
         Some(name) => name.clone(),
-        None => format!(
-            "{}-{}{}",
-            package.name,
-            package.version,
-            sdist_extension(url)?
-        ),
+        None => format!("{id}{}", sdist_extension(url)?),
     };
     ensure!(
         is_plain_file_name(&file_name),
@@ -606,7 +630,7 @@ async fn stage_download(
     let archive = work_dir.join(SDISTS_DIR).join(&file_name);
     download_unverified(url, &archive).await?;
     let observed_sha256 = provenance::hash_file(&archive)?;
-    unpack_into_source(work_dir, package, &archive, source_dir)?;
+    unpack_into_source(work_dir, &archive, source_dir, id)?;
     Ok(DownloadedSource {
         path: archive,
         kind: source.kind,
@@ -616,13 +640,7 @@ async fn stage_download(
 }
 
 /// Unpack `archive` into `source_dir` through a fresh staging directory.
-fn unpack_into_source(
-    work_dir: &Path,
-    package: &PlanPackage,
-    archive: &Path,
-    source_dir: &Path,
-) -> Result<()> {
-    let id = format!("{}-{}", package.name, package.version);
+fn unpack_into_source(work_dir: &Path, archive: &Path, source_dir: &Path, id: &str) -> Result<()> {
     let staging = work_dir.join(format!(".unpack-{id}"));
     if staging.exists() {
         fs::remove_dir_all(&staging).with_context(|| format!("removing {}", staging.display()))?;
@@ -649,16 +667,16 @@ struct StagedPrebuilt {
 /// Resolve, download, verify, and stage a prebuilt wheel.
 ///
 /// Resolution queries the index's PEP 691 page for the package and selects the
-/// wheel matching the canonical name, the exact version, and the target
-/// Python's platform tags. The download is digest-verified against the index's
-/// published `sha256`, the wheel's `.dist-info/METADATA` entry is validated, and
-/// only then does the wheel enter the flat index. A wheel that fails validation
-/// is removed again.
+/// wheel matching the canonical name, the exact version, and `target`'s accepted
+/// tags. The download is digest-verified against the index's published
+/// `sha256`, the wheel's `.dist-info/METADATA` entry is validated, and only then
+/// does the wheel enter the flat index. A wheel that fails validation is
+/// removed again.
 async fn stage_prebuilt_wheel(
     work_dir: &Path,
     package: &PlanPackage,
     source: &SourceRequest,
-    python: &str,
+    target: PyTarget,
 ) -> Result<StagedPrebuilt> {
     let canonical = canonicalize(&package.name);
     let index_url = source
@@ -674,11 +692,11 @@ async fn stage_prebuilt_wheel(
     // plan-time pin exemption applies and no cooldown is passed here. The
     // cooldown-aware selector keeps one selection path, so a future non-exempt
     // requirement would enforce the policy without a second call site.
-    let wheel = select_prebuilt_wheel_with_cooldown(
+    let wheel = select_prebuilt_wheel_for_target_with_cooldown(
         &body,
         &canonical,
         &package.version,
-        python,
+        target,
         None,
         index_supports_upload_time(index_url),
         is_localhost_index(index_url),
@@ -732,6 +750,8 @@ async fn stage_prebuilt_wheel(
 struct PrepareContext<'a> {
     /// Plan being prepared.
     plan: &'a Plan,
+    /// Per-target build environments selected from the plan.
+    targets: TargetSet,
     /// Global settings.
     settings: &'a Settings,
     /// Per-package settings directory, if configured.
@@ -755,7 +775,9 @@ async fn prepare_package(
     context: &PrepareContext<'_>,
     graph: &mut BuildGraph,
 ) -> Result<()> {
-    let id = format!("{}-{}", package.name, package.version);
+    let targets = &context.targets;
+    let target = targets.target_for(package);
+    let id = targets.work_id(package);
     let canonical = canonicalize(&package.name);
     let package_settings = match context.settings_dir {
         Some(dir) => load_package_settings(dir, &canonical)?,
@@ -771,10 +793,10 @@ async fn prepare_package(
         &package.version,
     )
     .with_context(|| format!("resolving the source of {canonical}"))?;
-    let key = format!("{canonical}=={}", package.version);
+    let key = graph_key(package);
 
     if source.kind == SourceKind::PrebuiltWheel {
-        let staged = stage_prebuilt_wheel(work_dir, package, &source, &context.settings.python)
+        let staged = stage_prebuilt_wheel(work_dir, package, &source, target)
             .await
             .with_context(|| format!("staging the prebuilt wheel for {canonical}"))?;
         graph.mark_prebuilt(&key, Some(&staged.source_url))?;
@@ -831,13 +853,15 @@ async fn prepare_package(
     let build_system = read_build_system(&build_root)?;
 
     let venv = work_dir.join(VENVS_DIR).join(&id);
-    create_venv(&venv, work_dir, context.settings).await?;
+    let python = target.uv_selector();
+    create_venv(&venv, work_dir, &python).await?;
     if !build_system.requires.is_empty() {
         install_build_requires(
             &venv,
             &build_system.requires,
             work_dir,
             context.settings,
+            &python,
             context.cache_url,
         )
         .await?;
@@ -848,7 +872,7 @@ async fn prepare_package(
             &build_system,
             &venv,
             work_dir,
-            context.settings,
+            target,
         )
         .await?;
     }
@@ -942,6 +966,9 @@ fn prepare_transformations(
 /// A planned requirement resolves to the plan's version. An unplanned one
 /// resolves to the version the install produced, read back from the venv with a
 /// single `uv pip list` query, so its node never carries an empty version.
+/// `target` selects the marker environment, so a target's `python_version`
+/// marker never leaks into another target's build closure.
+#[allow(clippy::too_many_arguments)]
 async fn record_build_system_edges(
     graph: &mut BuildGraph,
     plan: &Plan,
@@ -949,19 +976,21 @@ async fn record_build_system_edges(
     build_system: &BuildSystem,
     venv: &Path,
     work_dir: &Path,
-    settings: &Settings,
+    target: PyTarget,
 ) -> Result<()> {
     let mut resolved = resolved_versions(plan);
-    let installed = installed_versions(&venv.join("bin/python"), work_dir, settings).await?;
+    let installed =
+        installed_versions(&venv.join("bin/python"), work_dir, &target.uv_selector()).await?;
     for (name, version) in installed {
         resolved.entry(name).or_insert(version);
     }
-    let parent_key = format!("{}=={}", canonicalize(&package.name), package.version);
+    let parent_key = graph_key(package);
     graph.record_requirements(
         &parent_key,
         ReqType::BuildSystem,
         &build_system.requires,
         &resolved,
+        target,
     )
 }
 
@@ -1040,17 +1069,16 @@ fn sdist_extension(url: &str) -> Result<&'static str> {
         .with_context(|| format!("cannot determine the archive format of {url}"))
 }
 
-/// Create the build virtual environment for `venv`.
-async fn create_venv(venv: &Path, work_dir: &Path, settings: &Settings) -> Result<()> {
-    let output = tokio::process::Command::new("uv")
-        .arg("venv")
-        .arg("--clear")
-        .arg("--python")
-        .arg(&settings.python)
-        .arg(venv)
-        .current_dir(work_dir)
-        .env_clear()
-        .envs(uv_env(work_dir, settings, false))
+/// Create the build virtual environment for `venv` with the interpreter
+/// `python` (a target selector such as `3.14` or `3.14t`).
+///
+/// `uv venv --python <selector>` resolves the selector to a system or uv-managed
+/// interpreter. When neither exists and downloads are disabled, uv exits
+/// immediately with "No interpreter found for Python X.Y in search path or
+/// managed installations"; its stderr is surfaced here. With downloads enabled
+/// uv installs a managed interpreter first, which needs network access.
+async fn create_venv(venv: &Path, work_dir: &Path, python: &str) -> Result<()> {
+    let output = venv_command(venv, work_dir, python)
         .output()
         .await
         .context("running `uv venv`; uv must be installed and on PATH")?;
@@ -1063,15 +1091,31 @@ async fn create_venv(venv: &Path, work_dir: &Path, settings: &Settings) -> Resul
     Ok(())
 }
 
+/// The `uv venv` command with the target interpreter and the work-dir uv cache.
+fn venv_command(venv: &Path, work_dir: &Path, python: &str) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("uv");
+    command
+        .arg("venv")
+        .arg("--clear")
+        .arg("--python")
+        .arg(python)
+        .arg(venv)
+        .current_dir(work_dir)
+        .env_clear()
+        .envs(uv_env_for_python(work_dir, false, python));
+    command
+}
+
 /// Install the build-system requirements into `venv`.
 async fn install_build_requires(
     venv: &Path,
     requires: &[String],
     work_dir: &Path,
     settings: &Settings,
+    python: &str,
     cache_url: Option<&str>,
 ) -> Result<()> {
-    let mut command = pip_install_command(venv, requires, work_dir, settings, cache_url);
+    let mut command = pip_install_command(venv, requires, work_dir, settings, python, cache_url);
     let output = command
         .output()
         .await
@@ -1090,12 +1134,15 @@ async fn install_build_requires(
 /// The first configured index is uv's default index and the remaining ones are
 /// extra indexes, so no unconfigured PyPI fallback is layered underneath. With
 /// no indexes configured, index lookups are disabled entirely, unless a cache
-/// URL is given, in which case the cache is the only index.
+/// URL is given, in which case the cache is the only index. `python` is the
+/// target selector uv sees through `UV_PYTHON`.
+#[allow(clippy::too_many_arguments)]
 fn pip_install_command(
     venv: &Path,
     requires: &[String],
     work_dir: &Path,
     settings: &Settings,
+    python: &str,
     cache_url: Option<&str>,
 ) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("uv");
@@ -1110,7 +1157,7 @@ fn pip_install_command(
         .args(requires)
         .current_dir(work_dir)
         .env_clear()
-        .envs(uv_env(work_dir, settings, false));
+        .envs(uv_env_for_python(work_dir, false, python));
     command
 }
 
@@ -1197,6 +1244,7 @@ mod tests {
             &["setuptools>=61".to_owned()],
             Path::new("/work"),
             &settings,
+            "3.12",
             None,
         );
         let arguments = arguments(&command);
@@ -1235,6 +1283,7 @@ mod tests {
             &["setuptools>=61".to_owned()],
             Path::new("/work"),
             &settings,
+            "3.12",
             None,
         );
         let arguments = arguments(&command);
@@ -1248,6 +1297,25 @@ mod tests {
             !arguments
                 .iter()
                 .any(|argument| argument == "--default-index")
+        );
+    }
+
+    #[test]
+    fn test_venv_command_uses_the_target_interpreter_selector() {
+        // Act: uv's version-only spelling for a free-threaded target.
+        let command = venv_command(
+            Path::new("/work/venvs/pkg-1.0-cp314t"),
+            Path::new("/work"),
+            "3.14t",
+        );
+        let arguments = arguments(&command);
+
+        // Assert: `--python` names the target interpreter, not the ambient one.
+        assert!(
+            arguments
+                .windows(2)
+                .any(|pair| pair[0] == "--python" && pair[1] == "3.14t"),
+            "expected `--python 3.14t`, got: {arguments:?}"
         );
     }
 }

@@ -4,9 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use fromager_core::config::Settings;
-use fromager_core::graph::read_graph;
+use fromager_core::graph::{ReqType, read_graph};
 use fromager_core::plan::{Plan, PlanMode, PlanPackage, write_plan};
 use fromager_core::prepare::{download_with_digest, prepare, read_build_system, stage_source};
+use fromager_core::pytarget::PyTarget;
 use fromager_core::source::{SourceKind, SourceRequest};
 use pep440_rs::Version;
 use sha2::{Digest, Sha256};
@@ -1037,5 +1038,110 @@ async fn test_prepare_records_provenance_for_a_patched_vendored_source() {
     assert_eq!(
         meta["transformations"],
         serde_json::json!(["unpack", "patch:1", "vendor"])
+    );
+}
+
+/// Write a minimal pure wheel for `module` into the flat index `index`.
+fn write_flat_index_wheel(index: &Path, module: &str, dist: &str, wheel_version: &str) {
+    use std::io::Write;
+    fs::create_dir_all(index).unwrap();
+    let file =
+        fs::File::create(index.join(format!("{module}-{wheel_version}-py3-none-any.whl"))).unwrap();
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default();
+    let mut add = |name: &str, contents: &str| {
+        writer.start_file(name, options).unwrap();
+        writer.write_all(contents.as_bytes()).unwrap();
+    };
+    add(&format!("{module}/__init__.py"), "");
+    add(
+        &format!("{module}-{wheel_version}.dist-info/METADATA"),
+        &format!("Metadata-Version: 2.1\nName: {dist}\nVersion: {wheel_version}\n"),
+    );
+    add(
+        &format!("{module}-{wheel_version}.dist-info/WHEEL"),
+        "Wheel-Version: 1.0\nGenerator: stub\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    );
+    add(&format!("{module}-{wheel_version}.dist-info/RECORD"), "");
+    writer.finish().unwrap();
+}
+
+#[tokio::test]
+async fn test_prepare_resume_keeps_target_aware_build_edges() {
+    // Arrange: a two-target plan whose entries exist only for cp312, which is
+    // what a package resolved only under the primary target looks like. Both
+    // packages are target-specific, so the build edge from `parent` to `dep`
+    // must keep the `@cp312` suffix when prepare resumes from `graph.json`.
+    let work = tempfile::tempdir().unwrap();
+    let cp312 = PyTarget::parse("cp312").unwrap();
+    let cp314 = PyTarget::parse("cp314").unwrap();
+    let parent_archive = tar_gz_tree(
+        "parent-1.0.0",
+        &[(
+            "pyproject.toml",
+            "[build-system]\nrequires = [\"dep==1.0.0\"]\nbuild-backend = \"stub_backend\"\n",
+        )],
+    );
+    let dep_archive = tar_gz_tree(
+        "dep-1.0.0",
+        &[("pyproject.toml", "[build-system]\nrequires = []\n")],
+    );
+    let parent_digest = sha256_hex(&parent_archive);
+    let dep_digest = sha256_hex(&dep_archive);
+    let parent_url = serve_bytes(parent_archive).await;
+    let dep_url = serve_bytes(dep_archive).await;
+    let plan = Plan {
+        variant: "cpu".to_owned(),
+        mode: PlanMode::PerPackage,
+        targets: vec![cp312, cp314],
+        packages: vec![
+            PlanPackage {
+                name: "parent".to_owned(),
+                version: "1.0.0".parse().unwrap(),
+                sdist_url: parent_url,
+                sdist_sha256: parent_digest,
+                requires: Vec::new(),
+                target: Some(cp312),
+            },
+            PlanPackage {
+                name: "dep".to_owned(),
+                version: "1.0.0".parse().unwrap(),
+                sdist_url: dep_url,
+                sdist_sha256: dep_digest,
+                requires: Vec::new(),
+                target: Some(cp312),
+            },
+        ],
+    };
+    write_plan(&plan, &work.path().join("plan.lock")).unwrap();
+    write_flat_index_wheel(&work.path().join("index"), "dep", "dep", "1.0.0");
+    let settings = Settings {
+        indexes: Vec::new(),
+        ..Settings::default()
+    };
+
+    // Act: the first prepare writes graph.json, the second resumes from it.
+    prepare(work.path(), &settings, None, None).await.unwrap();
+    prepare(work.path(), &settings, None, None).await.unwrap();
+
+    // Assert: the resumed run keeps the target-aware edge and creates no
+    // unplanned unsuffixed child node.
+    let graph = read_graph(&work.path().join("graph.json")).unwrap();
+    let build_edges: Vec<String> = graph
+        .node("parent==1.0.0@cp312")
+        .expect("the target-specific parent node must exist")
+        .edges
+        .iter()
+        .filter(|edge| edge.req_type == ReqType::BuildSystem)
+        .map(|edge| edge.key.clone())
+        .collect();
+    assert_eq!(
+        build_edges,
+        ["dep==1.0.0@cp312"],
+        "a resumed prepare must keep the planned target variant"
+    );
+    assert!(
+        graph.node("dep==1.0.0").is_none(),
+        "a resumed prepare must not add an unplanned unsuffixed child node"
     );
 }

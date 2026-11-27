@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 import re
+import sys
 import time
 import tomllib
 import zipfile
@@ -25,6 +26,9 @@ STARTED_FILE = "started.txt"
 # and end timestamps around the hook, so a test can prove whether two builds
 # overlapped.
 INTERVAL_FILE = "interval.txt"
+# Marker the tests pre-create: each hook overwrites it with the interpreter the
+# hook was launched with, proving which build venv served the package.
+PYTHON_PATH_FILE = "python_path.txt"
 
 # Distinct requirement sets so tests can tell which hook supplied which set.
 WHEEL_REQUIREMENTS = ["stub-dep>=1"]
@@ -39,6 +43,14 @@ def _record_start(hook):
         return
     with open(STARTED_FILE, "a", encoding="utf-8") as fh:
         fh.write(hook + "\n")
+
+
+def _record_python():
+    """Record the interpreter path when the tests created the marker."""
+    if not os.path.isfile(PYTHON_PATH_FILE):
+        return
+    with open(PYTHON_PATH_FILE, "w", encoding="utf-8") as fh:
+        fh.write(sys.executable + "\n")
 
 
 def _maybe_fail():
@@ -130,18 +142,21 @@ def _record_config_settings(directory, hook, config_settings):
 
 def get_requires_for_build_wheel(config_settings=None):
     _record_start("get-requires-for-build-wheel")
+    _record_python()
     _maybe_require_index()
     return list(WHEEL_REQUIREMENTS)
 
 
 def get_requires_for_build_sdist(config_settings=None):
     _record_start("get-requires-for-build-sdist")
+    _record_python()
     _maybe_require_index()
     return list(SDIST_REQUIREMENTS)
 
 
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     _record_start("build-wheel")
+    _record_python()
     _record_config_settings(wheel_directory, "build-wheel", config_settings)
     print("stub backend: building wheel")
     _maybe_require_index()
@@ -177,6 +192,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
 
 def build_sdist(sdist_directory, config_settings=None):
     _record_start("build-sdist")
+    _record_python()
     _record_config_settings(sdist_directory, "build-sdist", config_settings)
     _maybe_require_index()
     _maybe_fail()

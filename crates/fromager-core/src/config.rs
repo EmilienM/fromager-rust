@@ -596,14 +596,24 @@ pub struct DeclaredTarget {
 ///
 /// Each declaration is a CPython tag such as `cp312` or `cp314t`, optionally
 /// suffixed with `:required` or `:optional`. The first declaration is primary
-/// and cannot be optional; later declarations default to optional.
+/// and cannot be optional; later declarations default to optional. A target
+/// declared twice is rejected, since one interpreter cannot fill two slots.
 pub fn parse_targets(specs: &[String]) -> Result<Vec<DeclaredTarget>> {
     ensure!(!specs.is_empty(), "at least one Python target is required");
-    specs
+    let declared: Vec<DeclaredTarget> = specs
         .iter()
         .enumerate()
         .map(|(index, spec)| parse_target_declaration(spec, index == 0))
-        .collect()
+        .collect::<Result<_>>()?;
+    let mut seen = std::collections::BTreeSet::new();
+    for declaration in &declared {
+        ensure!(
+            seen.insert(declaration.target),
+            "duplicate Python target {}: declare each target once",
+            declaration.target
+        );
+    }
+    Ok(declared)
 }
 
 /// Parse one target declaration.

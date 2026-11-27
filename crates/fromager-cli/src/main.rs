@@ -16,8 +16,9 @@ use fromager_core::graph::{BuildGraph, GRAPH_FILE};
 use fromager_core::index::{
     IndexClient, UploadTime, VersionRow, rows_to_json, version_rows_with_cooldown,
 };
-use fromager_core::plan::{Plan, resolve, write_plan};
+use fromager_core::plan::{Plan, PlanPackage, graph_key, read_plan, resolve, write_plan};
 use fromager_core::prepare::{prepare, prepare_with_cache};
+use fromager_core::pytarget::PyTarget;
 use fromager_core::requirements::{Constraints, Pin, canonicalize, load_constraints, parse_pin};
 
 #[cfg(feature = "e2e")]
@@ -185,10 +186,10 @@ struct PrepareArgs {
     /// Build variant; overrides the variant from the settings file.
     #[arg(long)]
     variant: Option<String>,
-    /// Python target as `cpXY[t]`, optionally `:required` or `:optional`.
+    /// Python targets recorded in `plan.lock`.
     ///
-    /// May be repeated; the first target is primary and always required.
-    /// Overrides the target list from the settings file.
+    /// When given, the list must match the targets the plan was resolved with;
+    /// the plan itself is authoritative for the per-target build environment.
     #[arg(long = "target", value_name = "TARGET")]
     targets: Vec<String>,
     /// Work directory shared by all stages.
@@ -214,10 +215,10 @@ struct BuildArgs {
     /// Build variant; overrides the variant from the settings file.
     #[arg(long)]
     variant: Option<String>,
-    /// Python target as `cpXY[t]`, optionally `:required` or `:optional`.
+    /// Python targets recorded in `plan.lock`.
     ///
-    /// May be repeated; the first target is primary and always required.
-    /// Overrides the target list from the settings file.
+    /// When given, the list must match the targets the plan was resolved with;
+    /// the plan itself is authoritative for the per-target build environment.
     #[arg(long = "target", value_name = "TARGET")]
     targets: Vec<String>,
     /// Work directory shared by all stages.
@@ -449,9 +450,17 @@ async fn run_plan(args: PlanArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
     )
     .await?;
     for package in &plan.packages {
-        println!("{}=={}", package.name, package.version);
+        println!("{}", plan_entry_line(package));
     }
     Ok(BuildOutcome::Complete)
+}
+
+/// One planned package as the plan stage prints it.
+///
+/// A target-specific entry carries its `@<target>` suffix, so two divergent
+/// variants of one distribution are distinguishable in the plan output.
+fn plan_entry_line(package: &PlanPackage) -> String {
+    graph_key(package)
 }
 
 /// Run the prepare stage.
@@ -465,6 +474,7 @@ async fn run_prepare(args: PrepareArgs, global: &GlobalArgs) -> Result<BuildOutc
     ensure_settings_dir(settings_dir.as_deref())?;
     let patches_dir = global.patches_dir(args.patches_dir.as_deref());
     ensure_patches_dir(patches_dir.as_deref())?;
+    ensure_targets_match_plan(&args.work_dir, &args.targets)?;
     prepare(
         &args.work_dir,
         &settings,
@@ -486,6 +496,7 @@ async fn run_build(args: BuildArgs, global: &GlobalArgs) -> Result<BuildOutcome>
     ensure_settings_dir(settings_dir.as_deref())?;
     let patches_dir = global.patches_dir(args.patches_dir.as_deref());
     ensure_patches_dir(patches_dir.as_deref())?;
+    ensure_targets_match_plan(&args.work_dir, &args.targets)?;
     let constraints = load_constraints(&global.constraints_files)?;
     let options = build_options(args.max_workers, args.best_effort)?;
     build_with_cache(
@@ -784,6 +795,39 @@ fn apply_targets(settings: &mut Settings, targets: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Reject `--target` flags that disagree with the plan a later stage consumes.
+///
+/// Prepare and build read `plan.lock`, which carries the targets resolution
+/// ran for; the flags cannot change that without re-resolving. They are still
+/// accepted so a build script can pass the same target list to every stage,
+/// but a mismatch is an error rather than a silently ignored flag.
+fn ensure_targets_match_plan(work_dir: &Path, targets: &[String]) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let plan = read_plan(&work_dir.join("plan.lock"))?;
+    let declared: Vec<_> = parse_targets(targets)?
+        .into_iter()
+        .map(|declaration| declaration.target)
+        .collect();
+    ensure!(
+        declared == plan.targets,
+        "the --target flags declare [{}] but plan.lock was resolved for [{}]; re-run plan with the same targets",
+        render_targets(&declared),
+        render_targets(&plan.targets)
+    );
+    Ok(())
+}
+
+/// Render a target list as comma-separated tags.
+fn render_targets(targets: &[PyTarget]) -> String {
+    targets
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Load settings from an explicit file, the default file, or the defaults.
 fn load_cli_settings(explicit: Option<&Path>) -> Result<Settings> {
     match explicit {
@@ -811,6 +855,62 @@ fn build_options(max_workers: Option<usize>, best_effort: bool) -> Result<BuildO
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    /// Write `work/plan.lock` for `targets`, with one package target-specific
+    /// to the last target when `package_target` is set.
+    fn write_plan_for_targets(work: &Path, targets: &[&str], package_target: Option<&str>) {
+        fs::create_dir_all(work).unwrap();
+        let targets: Vec<String> = targets.iter().map(|tag| format!("\"{tag}\"")).collect();
+        let target = package_target
+            .map(|tag| format!("target = \"{tag}\"\n"))
+            .unwrap_or_default();
+        let contents = format!(
+            "variant = \"cpu\"\nmode = \"per-package\"\ntargets = [{}]\n\n\
+             [[packages]]\nname = \"demo\"\nversion = \"1.0.0\"\n\
+             sdist_url = \"https://files.test/demo-1.0.0.tar.gz\"\n\
+             sdist_sha256 = \"{}\"\nrequires = []\n{target}",
+            targets.join(", "),
+            "0".repeat(64)
+        );
+        fs::write(work.join("plan.lock"), contents).unwrap();
+    }
+
+    #[test]
+    fn test_plan_entry_line_shows_a_target_specific_variant() {
+        // Arrange: a divergent entry, as the plan stage prints it.
+        let dir = tempfile::tempdir().unwrap();
+        write_plan_for_targets(dir.path(), &["cp312", "cp314"], Some("cp314"));
+        let plan = read_plan(&dir.path().join("plan.lock")).unwrap();
+
+        // Act and assert
+        assert_eq!(plan_entry_line(&plan.packages[0]), "demo==1.0.0@cp314");
+    }
+
+    #[test]
+    fn test_target_flags_must_match_the_plan() {
+        // Arrange: a plan resolved for cp312 and cp314.
+        let dir = tempfile::tempdir().unwrap();
+        write_plan_for_targets(dir.path(), &["cp312", "cp314"], None);
+
+        // Act: matching flags are accepted, a different list is rejected.
+        ensure_targets_match_plan(dir.path(), &["cp312".to_owned(), "cp314".to_owned()])
+            .expect("the matching target list must be accepted");
+        let err = ensure_targets_match_plan(dir.path(), &["cp312".to_owned()])
+            .expect_err("a mismatched target list must be rejected");
+
+        // Assert: the error names both lists.
+        let message = format!("{err:#}");
+        assert!(message.contains("cp314"), "got: {message}");
+        assert!(message.contains("plan.lock"), "got: {message}");
+    }
+
+    #[test]
+    fn test_no_target_flags_leave_the_plan_authoritative() {
+        // Act: without flags the check never reads the plan.
+        ensure_targets_match_plan(Path::new("/does/not/exist"), &[])
+            .expect("no flags means the plan decides");
+    }
 
     #[test]
     fn test_exit_code_mapping() {

@@ -18,12 +18,12 @@ use pep440_rs::Version;
 use pep508_rs::{Requirement, VerbatimUrl};
 use serde::{Deserialize, Serialize};
 
-use crate::plan::{Plan, marker_environment, planned_versions, requirement_target_version};
+use crate::plan::{
+    Plan, TargetSet, graph_key, marker_environment_for_target, planned_versions,
+    requirement_target_version,
+};
+use crate::pytarget::PyTarget;
 use crate::requirements::{Pin, canonicalize};
-
-/// Python version assumed when re-evaluating markers on a plan that was not
-/// produced by [`crate::plan::resolve`].
-const DEFAULT_TARGET_PYTHON: &str = "3.12";
 
 /// Key of the synthetic root node in `graph.json`.
 const ROOT_KEY: &str = "";
@@ -131,11 +131,7 @@ fn node_key(name: &str, version: &str, target: Option<&str>) -> String {
 
 /// The graph key of a planned package.
 fn plan_package_key(package: &crate::plan::PlanPackage) -> String {
-    node_key(
-        &canonicalize(&package.name),
-        &package.version.to_string(),
-        package.target.as_ref().map(ToString::to_string).as_deref(),
-    )
+    graph_key(package)
 }
 
 /// The graph keys of a `(name, version)` pair, each with its target.
@@ -180,6 +176,62 @@ fn resolve_child_keys(
         "requirement `{spec}` of package {parent_name} targets a package missing from the plan"
     );
     Ok(keys)
+}
+
+/// The planned graph keys a requirement resolves to after planning.
+///
+/// This mirrors [`resolve_child_keys`] for requirements discovered later, in
+/// the build hooks: a target-specific parent prefers the variant of its own
+/// target, then the shared variant; a shared parent prefers the shared
+/// variant; otherwise every planned variant of the `(name, version)` pair is
+/// returned. An empty result means the requirement is not planned.
+fn planned_child_keys(
+    planned: &BTreeSet<String>,
+    name: &str,
+    version: &str,
+    parent_target: Option<&str>,
+) -> Vec<String> {
+    let shared = format!("{name}=={version}");
+    if let Some(target) = parent_target {
+        let variant = format!("{shared}@{target}");
+        if planned.contains(&variant) {
+            return vec![variant];
+        }
+    }
+    if planned.contains(&shared) {
+        return vec![shared];
+    }
+    let prefix = format!("{shared}@");
+    planned
+        .iter()
+        .filter(|key| key.starts_with(&prefix))
+        .cloned()
+        .collect()
+}
+
+/// Expand a graph edge key to the planned keys that realize it.
+///
+/// A graph built by [`BuildGraph::from_plan`] already keys target-specific
+/// edges exactly, so this returns the key unchanged. It also maps a shared
+/// `name==version` edge onto the planned variant matching the parent's target
+/// (or onto every variant when the parent is shared), so a build edge recorded
+/// without the target suffix still gates dispatch instead of being dropped.
+pub(crate) fn planned_edge_keys(
+    planned: &BTreeSet<String>,
+    edge_key: &str,
+    parent_target: Option<&str>,
+) -> Vec<String> {
+    if planned.contains(edge_key) {
+        return vec![edge_key.to_owned()];
+    }
+    let Some((name, version)) = edge_key.split_once("==") else {
+        return Vec::new();
+    };
+    // An `@target` edge that is not planned is exact: do not reinterpret it.
+    if version.contains('@') {
+        return Vec::new();
+    }
+    planned_child_keys(planned, name, version, parent_target)
 }
 
 /// One outgoing edge of a [`GraphNode`].
@@ -327,7 +379,7 @@ impl BuildGraph {
     /// target-specific package links to the variant of its own target (or the
     /// shared variant) rather than to another target's entry.
     fn from_plan_inner(plan: &Plan, pins: Option<&[Pin]>) -> Result<BuildGraph> {
-        let environment = marker_environment(DEFAULT_TARGET_PYTHON)?;
+        let targets = TargetSet::from_plan(plan);
         let mut graph = BuildGraph::new();
         let mut keys: BTreeSet<String> = BTreeSet::new();
         // Planned keys grouped by `(name, version)`, with their target, so a
@@ -367,6 +419,9 @@ impl BuildGraph {
                 &package.version.to_string(),
                 parent_target.as_deref(),
             );
+            // Requirements are re-evaluated for the parent's own target, so a
+            // `python_version` marker never leaks another target's branch.
+            let environment = marker_environment_for_target(targets.target_for(package))?;
             for spec in &package.requires {
                 let requirement: Requirement<VerbatimUrl> = spec.parse().with_context(|| {
                     format!("parsing requirement `{spec}` of package {parent_name}")
@@ -450,19 +505,28 @@ impl BuildGraph {
     /// Every requirement must resolve to a version in `resolved` (canonical
     /// name to version). A target that is not yet a node becomes one with an
     /// empty download URL, marking it as an unplanned build dependency. A
-    /// requirement whose marker does not apply to the target is skipped.
+    /// requirement whose marker does not apply to `target` is skipped, so the
+    /// build-dependency closure matches the target the parent builds for. A
+    /// planned requirement links to the variant matching the parent's target,
+    /// falling back to the shared variant or to every variant, mirroring the
+    /// install edges built by [`BuildGraph::from_plan`].
     pub fn record_requirements(
         &mut self,
         parent_key: &str,
         req_type: ReqType,
         requirements: &[String],
         resolved: &BTreeMap<String, String>,
+        target: PyTarget,
     ) -> Result<()> {
         ensure!(
             self.nodes.contains_key(parent_key),
             "node {parent_key} is missing from the graph"
         );
-        let environment = marker_environment(DEFAULT_TARGET_PYTHON)?;
+        let environment = marker_environment_for_target(target)?;
+        let parent_target = self
+            .nodes
+            .get(parent_key)
+            .and_then(|node| node.target.clone());
         for spec in requirements {
             let requirement: Requirement<VerbatimUrl> = spec
                 .parse()
@@ -474,18 +538,24 @@ impl BuildGraph {
             let version = resolved.get(&name).with_context(|| {
                 format!("cannot resolve the version of build requirement `{spec}` for {parent_key}")
             })?;
-            let key = format!("{name}=={version}");
-            self.nodes
-                .entry(key.clone())
-                .or_insert_with(|| GraphNode::build_dependency(name, version.clone()));
-            self.add_edge(
-                parent_key,
-                GraphEdge {
-                    key,
-                    req_type,
-                    req: spec.clone(),
-                },
-            )?;
+            let mut keys =
+                planned_child_keys(&self.planned, &name, version, parent_target.as_deref());
+            if keys.is_empty() {
+                keys.push(format!("{name}=={version}"));
+            }
+            for key in keys {
+                self.nodes
+                    .entry(key.clone())
+                    .or_insert_with(|| GraphNode::build_dependency(name.clone(), version.clone()));
+                self.add_edge(
+                    parent_key,
+                    GraphEdge {
+                        key,
+                        req_type,
+                        req: spec.clone(),
+                    },
+                )?;
+            }
         }
         Ok(())
     }

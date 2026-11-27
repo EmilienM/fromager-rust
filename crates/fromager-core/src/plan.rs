@@ -172,10 +172,100 @@ pub fn write_plan(plan: &Plan, path: &Path) -> Result<()> {
 }
 
 /// Read a TOML plan from `path`.
+///
+/// A plan written before the target axis existed has no `targets` list, and an
+/// older fixture may carry an empty one. Both read as the legacy single
+/// `cp312` target, so every consumer sees a non-empty, primary-first list.
 pub fn read_plan(path: &Path) -> Result<Plan> {
     let contents =
         fs::read_to_string(path).with_context(|| format!("reading plan {}", path.display()))?;
-    toml::from_str(&contents).with_context(|| format!("parsing plan {}", path.display()))
+    let mut plan: Plan =
+        toml::from_str(&contents).with_context(|| format!("parsing plan {}", path.display()))?;
+    if plan.targets.is_empty() {
+        plan.targets = legacy_targets();
+    }
+    Ok(plan)
+}
+
+/// The graph key of a planned package: `name==version`, plus `@target` when
+/// the package is target-specific.
+///
+/// This is the package's identity in the graph and in the scheduler: two
+/// target variants of one distribution stay distinct nodes.
+pub fn graph_key(package: &PlanPackage) -> String {
+    let name = canonicalize(&package.name);
+    match package.target {
+        Some(target) => format!("{name}=={}@{target}", package.version),
+        None => format!("{name}=={}", package.version),
+    }
+}
+
+/// The Python targets of one run, primary first.
+///
+/// A shared package, whose resolution is identical for every target, builds in
+/// the primary target's environment. A target-specific package builds in its
+/// own target's environment, so one target's venv, marker evaluation, and
+/// `Requires-Python` never serve another's build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TargetSet {
+    targets: Vec<PyTarget>,
+}
+
+impl TargetSet {
+    /// Snapshot the plan's targets, mapping an empty list to the legacy target.
+    pub(crate) fn from_plan(plan: &Plan) -> Self {
+        let targets = if plan.targets.is_empty() {
+            legacy_targets()
+        } else {
+            plan.targets.clone()
+        };
+        Self { targets }
+    }
+
+    /// The primary target: the first declared one.
+    pub(crate) fn primary(&self) -> PyTarget {
+        *self
+            .targets
+            .first()
+            .expect("a target set always has a primary target")
+    }
+
+    /// Whether the plan declares more than one target.
+    pub(crate) fn is_multi_target(&self) -> bool {
+        self.targets.len() > 1
+    }
+
+    /// The target a package builds for: its own target, or the primary target
+    /// for a shared package.
+    pub(crate) fn target_for(&self, package: &PlanPackage) -> PyTarget {
+        package.target.unwrap_or_else(|| self.primary())
+    }
+
+    /// The staging suffix for a package, empty when it has no target axis.
+    ///
+    /// A multi-target run suffixes every staging directory with the effective
+    /// target; a package-specific target is suffixed even if the plan declares
+    /// only that target.
+    pub(crate) fn suffix_for(&self, package: &PlanPackage) -> String {
+        if self.is_multi_target() || package.target.is_some() {
+            format!("-{}", self.target_for(package))
+        } else {
+            String::new()
+        }
+    }
+
+    /// The per-package staging id, `name-version[-target]`.
+    ///
+    /// Source trees, build metadata, venvs, and wheel staging use it, so two
+    /// target variants of one distribution never share a build environment.
+    pub(crate) fn work_id(&self, package: &PlanPackage) -> String {
+        format!(
+            "{}-{}{}",
+            package.name,
+            package.version,
+            self.suffix_for(package)
+        )
+    }
 }
 
 /// Resolve `pins` into a plan by running one `uv lock` per pin in `work_dir`.
@@ -763,16 +853,12 @@ fn sorted_requirements(requires: &[String]) -> Vec<&str> {
 
 /// The `X.Y` Python version of `target`, e.g. `3.14`.
 fn target_python_version(target: PyTarget) -> String {
-    format!("{}.{}", target.version.0, target.version.1)
+    target.python_version()
 }
 
 /// The interpreter selector uv understands for `target`, e.g. `3.14` or `3.14t`.
 fn target_python_selector(target: PyTarget) -> String {
-    let mut selector = target_python_version(target);
-    if target.free_threaded {
-        selector.push('t');
-    }
-    selector
+    target.uv_selector()
 }
 
 /// Which resolution path produced a per-pin sub-plan.
@@ -1957,5 +2043,74 @@ sdist = { url = "https://files.test/bar-1.0.tar.gz", hash = "sha256:cc" }
             project["project"]["requires-python"].as_str(),
             Some("==3.14.*")
         );
+    }
+
+    /// A plan with `targets` and one shared package.
+    fn plan_with_targets(targets: &[&str]) -> Plan {
+        Plan {
+            variant: "cpu".to_owned(),
+            mode: PlanMode::PerPackage,
+            targets: targets
+                .iter()
+                .map(|tag| PyTarget::parse(tag).unwrap())
+                .collect(),
+            packages: vec![PlanPackage {
+                name: "demo".to_owned(),
+                version: "1.0.0".parse().unwrap(),
+                sdist_url: "https://files.test/demo-1.0.0.tar.gz".to_owned(),
+                sdist_sha256: "0".repeat(64),
+                requires: Vec::new(),
+                target: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn test_target_set_suffixes_only_a_multi_target_run() {
+        // Arrange: a single-target plan and a two-target one.
+        let single = plan_with_targets(&["cp312"]);
+        let multi = plan_with_targets(&["cp312", "cp314"]);
+
+        // Act
+        let single_set = TargetSet::from_plan(&single);
+        let multi_set = TargetSet::from_plan(&multi);
+
+        // Assert: only the multi-target plan moves the shared package into the
+        // primary target's staging directory.
+        assert_eq!(single_set.suffix_for(&single.packages[0]), "");
+        assert_eq!(single_set.work_id(&single.packages[0]), "demo-1.0.0");
+        assert_eq!(multi_set.suffix_for(&multi.packages[0]), "-cp312");
+        assert_eq!(multi_set.work_id(&multi.packages[0]), "demo-1.0.0-cp312");
+        assert_eq!(multi_set.primary(), PyTarget::parse("cp312").unwrap());
+    }
+
+    #[test]
+    fn test_target_set_uses_a_packages_own_target() {
+        // Arrange: a target-specific cp314 entry in a two-target plan.
+        let mut plan = plan_with_targets(&["cp312", "cp314"]);
+        plan.packages[0].target = Some(PyTarget::parse("cp314").unwrap());
+        let targets = TargetSet::from_plan(&plan);
+
+        // Act and assert: the package keeps its own target and suffix.
+        assert_eq!(
+            targets.target_for(&plan.packages[0]),
+            PyTarget::parse("cp314").unwrap()
+        );
+        assert_eq!(targets.suffix_for(&plan.packages[0]), "-cp314");
+        assert_eq!(targets.work_id(&plan.packages[0]), "demo-1.0.0-cp314");
+    }
+
+    #[test]
+    fn test_target_set_maps_an_empty_plan_targets_list_to_the_legacy_target() {
+        // Arrange: an unnormalized plan whose target list is empty.
+        let plan = plan_with_targets(&[]);
+
+        // Act
+        let targets = TargetSet::from_plan(&plan);
+
+        // Assert: the legacy cp312 target is the primary target.
+        assert_eq!(targets.primary(), PyTarget::parse("cp312").unwrap());
+        assert!(!targets.is_multi_target());
+        assert_eq!(targets.work_id(&plan.packages[0]), "demo-1.0.0");
     }
 }

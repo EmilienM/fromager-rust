@@ -621,6 +621,21 @@ fn test_parse_targets_first_is_primary_and_required() {
 }
 
 #[test]
+fn test_parse_targets_rejects_duplicates() {
+    // Arrange and act: the same target declared twice, once with a suffix.
+    let err = parse_targets(&[
+        "cp312".to_owned(),
+        "cp314".to_owned(),
+        "cp314:required".to_owned(),
+    ])
+    .expect_err("a duplicated target must be rejected");
+
+    // Assert: the message names the target.
+    assert!(format!("{err:#}").contains("duplicate"), "got: {err:#}");
+    assert!(format!("{err:#}").contains("cp314"), "got: {err:#}");
+}
+
+#[test]
 fn test_parse_targets_rejects_an_optional_primary() {
     // Arrange: an explicit `:optional` on the first target contradicts the
     // primary-is-required rule.

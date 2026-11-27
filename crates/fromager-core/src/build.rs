@@ -36,7 +36,7 @@ use crate::elfdeps::ElfDependencies;
 use crate::fndcompat::WheelCache;
 use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
 use crate::patchops::apply_dist_info_patches;
-use crate::plan::{PlanPackage, read_plan, resolved_versions, verify_uv};
+use crate::plan::{PlanPackage, TargetSet, graph_key, read_plan, resolved_versions, verify_uv};
 use crate::prepare::{
     BuildMetadata, DownloadFailure, download_checked, read_build_metadata,
     read_existing_build_metadata,
@@ -48,7 +48,7 @@ use crate::requirements::{Constraints, canonicalize};
 use crate::source::{BuildSdist, SourceKind, effective_source};
 use crate::uv::{
     DEFAULT_UV_TIMEOUT, UV_CACHE_DIR, index_args_with_cache, installed_versions, subprocess_env,
-    uv_env,
+    uv_env_for_python,
 };
 use crate::wheel::{
     add_dist_info_file, matching_wheels_in, parse_wheel_filename, remove_stale_wheels,
@@ -391,6 +391,8 @@ pub(crate) struct BuildContext {
     pub(crate) work_dir: PathBuf,
     /// Global settings.
     pub(crate) settings: Settings,
+    /// Per-target build environments selected from the plan.
+    pub(crate) targets: TargetSet,
     /// Per-package settings directory, if configured.
     pub(crate) settings_dir: Option<PathBuf>,
     /// Planned versions by canonical package name.
@@ -546,6 +548,7 @@ pub async fn build_with_cache(
     let context = Arc::new(BuildContext {
         work_dir: work_dir.clone(),
         settings: settings.clone(),
+        targets: TargetSet::from_plan(&plan),
         settings_dir: settings_dir.map(Path::to_path_buf),
         plan_versions: resolved_versions(&plan),
         options: options.clone(),
@@ -603,8 +606,13 @@ pub(crate) async fn build_package(
     let work_dir = &context.work_dir;
     let settings = &context.settings;
     let canonical = canonicalize(&package.name);
-    let id = format!("{}-{}", package.name, package.version);
-    let key = format!("{canonical}=={}", package.version);
+    // The staging id and the graph key carry the package's target, so two
+    // target variants of one distribution never share a build environment and
+    // stay distinct in the graph, provenance, and build order.
+    let target = context.targets.target_for(package);
+    let python = target.uv_selector();
+    let id = context.targets.work_id(package);
+    let key = graph_key(package);
     let source_dir = work_dir.join(SOURCES_DIR).join(&id);
     let venv_python = work_dir.join(VENVS_DIR).join(&id).join("bin/python");
     let package_settings = match context.settings_dir.as_deref() {
@@ -762,7 +770,13 @@ pub(crate) async fn build_package(
         }
     }
 
-    let env = package_env(work_dir, settings, &package_settings, context.offline);
+    let env = package_env(
+        work_dir,
+        settings,
+        &package_settings,
+        context.offline,
+        &python,
+    );
     let cache_url = context.cache.as_ref().map(WheelCache::base_url);
 
     // The sdist strategy comes from the effective source, so a variant-level
@@ -838,7 +852,7 @@ pub(crate) async fn build_package(
     } else {
         // The versions the install resolved are the real targets of these
         // edges; planned packages are a fallback for anything not listed.
-        let mut resolved = installed_versions(&venv_python, work_dir, settings).await?;
+        let mut resolved = installed_versions(&venv_python, work_dir, &python).await?;
         for (name, planned, installed) in version_skews(&resolved, &context.plan_versions) {
             eprintln!(
                 "warning: the build environment for {canonical} {} installed {name} {installed}, but the plan pins {name} {planned}; on a first run the planned wheel may not be in the flat index yet",
@@ -957,12 +971,14 @@ pub(crate) async fn build_package(
                 ReqType::BuildBackend,
                 &backend_requires,
                 resolved,
+                target,
             )?;
             state.graph.record_requirements(
                 &key,
                 ReqType::BuildSdist,
                 &sdist_requires,
                 resolved,
+                target,
             )?;
         }
         publish_wheel(&tagged, &canonical, &package.version, &state.index_dir)?;
@@ -1267,7 +1283,7 @@ fn render_requirements(requirements: &[String]) -> String {
 /// URL-template source reports its real URL and a prebuilt wheel reports the
 /// wheel URL. A node with no URL falls back to the plan's sdist URL.
 fn graph_download_url(graph: &BuildGraph, package: &PlanPackage) -> String {
-    let key = format!("{}=={}", canonicalize(&package.name), package.version);
+    let key = graph_key(package);
     graph
         .node(&key)
         .map(|node| node.download_url.clone())
@@ -1312,7 +1328,7 @@ fn build_order_entry(
     artifact_sha256: String,
 ) -> BuildOrderEntry {
     let canonical = canonicalize(&package.name);
-    let key = format!("{canonical}=={}", package.version);
+    let key = graph_key(package);
     BuildOrderEntry {
         req: key,
         constraint: String::new(),
@@ -1326,7 +1342,7 @@ fn build_order_entry(
             SourceUrlType::Sdist
         },
         source_provider: None,
-        why: why(graph, &canonical, &package.version),
+        why: why(graph, package),
         reused,
         artifact_sha256,
     }
@@ -1352,14 +1368,17 @@ fn reusable_wheel(
 ///
 /// Per-package settings are applied last so an explicit customization can
 /// override the defaults the stage sets, and the active variant's environment
-/// is applied after the package one so it wins, as in fromager.
+/// is applied after the package one so it wins, as in fromager. `python` is the
+/// package's target selector, so `UV_PYTHON` never carries another target's
+/// interpreter into the hooks.
 fn package_env(
     work_dir: &Path,
     settings: &Settings,
     package: &PackageSettings,
     offline: bool,
+    python: &str,
 ) -> BTreeMap<String, String> {
-    let mut env = uv_env(work_dir, settings, offline);
+    let mut env = uv_env_for_python(work_dir, offline, python);
     env.extend(
         package
             .env
@@ -1451,10 +1470,10 @@ fn publish_wheel(artifact: &Path, canonical: &str, version: &Version, index: &Pa
         .with_context(|| format!("moving {} to {}", artifact.display(), destination.display()))
 }
 
-/// Explain why `name` at `version` is in the build order, using the graph's
-/// edges to that exact node.
-fn why(graph: &BuildGraph, name: &str, version: &Version) -> String {
-    let parents = graph.parents_of(&format!("{name}=={version}"));
+/// Explain why `package` is in the build order, using the graph's edges to that
+/// exact target-aware node.
+fn why(graph: &BuildGraph, package: &PlanPackage) -> String {
+    let parents = graph.parents_of(&graph_key(package));
     if parents.is_empty() {
         "top-level".to_owned()
     } else {
@@ -1565,12 +1584,14 @@ mod tests {
             &Settings::default(),
             &PackageSettings::default(),
             true,
+            "3.12",
         );
         let online = package_env(
             dir.path(),
             &Settings::default(),
             &PackageSettings::default(),
             false,
+            "3.12",
         );
 
         // Assert: the offline flag reaches uv, and the shared uv variables are
@@ -1611,7 +1632,7 @@ mod tests {
         };
 
         // Act
-        let env = package_env(dir.path(), &settings, &package, false);
+        let env = package_env(dir.path(), &settings, &package, false, "3.12");
 
         // Assert: the variant value wins, and both sets are present.
         assert_eq!(env["SHARED"], "variant");

@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use crate::config::is_plain_file_name;
 use crate::constraints::{CONSTRAINTS_FILE, write_constraints_file};
 use crate::graph::{BuildGraph, GRAPH_FILE, read_graph};
-use crate::plan::{Plan, PlanPackage, read_plan};
+use crate::plan::{Plan, PlanPackage, TargetSet, read_plan};
 use crate::prepare::read_existing_build_metadata;
 use crate::provenance::{PROVENANCE_FILE, ProvenanceIndex};
 use crate::requirements::canonicalize;
@@ -137,6 +137,7 @@ pub async fn finish_into(work_dir: &Path, wheels_dir: &Path, sdists_dir: &Path) 
     let sdists_dir = std::path::absolute(sdists_dir)
         .with_context(|| format!("resolving sdists directory {}", sdists_dir.display()))?;
     let plan = read_plan(&work_dir.join(PLAN_FILE))?;
+    let targets = TargetSet::from_plan(&plan);
 
     if let Some(reason) = constraints_skip_reason(&plan) {
         eprintln!("{reason}");
@@ -172,7 +173,7 @@ pub async fn finish_into(work_dir: &Path, wheels_dir: &Path, sdists_dir: &Path) 
         // a name without separators (whose downloaded and rebuilt file names
         // are identical) keeps the digest-verified download.
         copy_sdists(&built_sdists, &sdists_dir, package, None)?;
-        let recorded = recorded_sdist_name(&work_dir, package)?;
+        let recorded = recorded_sdist_name(&work_dir, package, &targets)?;
         copy_sdists(&sdists, &sdists_dir, package, recorded.as_deref())?;
     }
     Ok(())
@@ -182,9 +183,14 @@ pub async fn finish_into(work_dir: &Path, wheels_dir: &Path, sdists_dir: &Path) 
 ///
 /// A `destination_filename` template can name the download after another
 /// distribution, so the planned name is not enough to find it. A recorded name
-/// that is not a plain file name is ignored rather than trusted.
-fn recorded_sdist_name(work_dir: &Path, package: &PlanPackage) -> Result<Option<String>> {
-    let id = format!("{}-{}", package.name, package.version);
+/// that is not a plain file name is ignored rather than trusted. The metadata
+/// is read under the package's target-aware staging id, matching prepare.
+fn recorded_sdist_name(
+    work_dir: &Path,
+    package: &PlanPackage,
+    targets: &TargetSet,
+) -> Result<Option<String>> {
+    let id = targets.work_id(package);
     let Some(metadata) = read_existing_build_metadata(work_dir, &id)? else {
         return Ok(None);
     };

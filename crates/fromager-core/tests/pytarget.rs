@@ -338,3 +338,13 @@ fn test_wheel_tag_ordering_is_deterministic() {
         ]
     );
 }
+
+#[test]
+fn test_uv_selector_uses_the_version_only_spelling() {
+    // Act and assert: uv resolves `3.14` to a GIL interpreter and `3.14t` to a
+    // free-threaded one; `uv venv --python` accepts both spellings.
+    assert_eq!(PyTarget::parse("cp312").unwrap().uv_selector(), "3.12");
+    assert_eq!(PyTarget::parse("cp314").unwrap().uv_selector(), "3.14");
+    assert_eq!(PyTarget::parse("cp314t").unwrap().uv_selector(), "3.14t");
+    assert_eq!(PyTarget::parse("cp314").unwrap().python_version(), "3.14");
+}

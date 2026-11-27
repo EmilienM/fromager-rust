@@ -70,13 +70,15 @@ pub(crate) fn subprocess_env(extra_env: &BTreeMap<String, String>) -> BTreeMap<S
 
 /// The environment of a uv invocation, built from `parent`.
 ///
-/// The uv cache and interpreter are scoped to the work dir and the settings;
-/// `offline` adds `UV_OFFLINE=1`. Nothing else from `parent` survives.
+/// The uv cache is scoped to the work dir; `python` is the interpreter
+/// selector uv sees through `UV_PYTHON`, so a per-target build never inherits
+/// the ambient interpreter. `offline` adds `UV_OFFLINE=1`. Nothing else from
+/// `parent` survives.
 pub(crate) fn uv_env_from<I>(
     parent: I,
     work_dir: &Path,
-    settings: &Settings,
     offline: bool,
+    python: &str,
 ) -> BTreeMap<String, String>
 where
     I: IntoIterator<Item = (OsString, OsString)>,
@@ -86,7 +88,7 @@ where
         "UV_CACHE_DIR".to_owned(),
         work_dir.join(UV_CACHE_DIR).to_string_lossy().into_owned(),
     );
-    env.insert("UV_PYTHON".to_owned(), settings.python.clone());
+    env.insert("UV_PYTHON".to_owned(), python.to_owned());
     if offline {
         env.insert("UV_OFFLINE".to_owned(), "1".to_owned());
     }
@@ -99,7 +101,20 @@ pub(crate) fn uv_env(
     settings: &Settings,
     offline: bool,
 ) -> BTreeMap<String, String> {
-    uv_env_from(std::env::vars_os(), work_dir, settings, offline)
+    uv_env_from(std::env::vars_os(), work_dir, offline, &settings.python)
+}
+
+/// The environment of a uv invocation for an explicit interpreter selector.
+///
+/// Build and prepare use the per-target selector (`3.14` or `3.14t`) instead
+/// of the legacy settings `python` value, so the interpreter a uv command sees
+/// matches the package's own target.
+pub(crate) fn uv_env_for_python(
+    work_dir: &Path,
+    offline: bool,
+    python: &str,
+) -> BTreeMap<String, String> {
+    uv_env_from(std::env::vars_os(), work_dir, offline, python)
 }
 
 /// The index arguments of a uv install.
@@ -158,11 +173,11 @@ struct InstalledPackage {
 ///
 /// This is the resolved version of every build requirement the stages installed,
 /// so build-dependency edges can name a real version without a second network
-/// resolution.
+/// resolution. `python` is the target selector uv sees through `UV_PYTHON`.
 pub(crate) async fn installed_versions(
     venv_python: &Path,
     work_dir: &Path,
-    settings: &Settings,
+    python: &str,
 ) -> Result<BTreeMap<String, String>> {
     let mut command = tokio::process::Command::new("uv");
     command
@@ -174,7 +189,7 @@ pub(crate) async fn installed_versions(
         .arg("json")
         .current_dir(work_dir)
         .env_clear()
-        .envs(uv_env(work_dir, settings, false))
+        .envs(uv_env_for_python(work_dir, false, python))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -281,8 +296,8 @@ mod tests {
         let settings = Settings::default();
 
         // Act
-        let online = uv_env_from(hostile_parent(), Path::new("/work"), &settings, false);
-        let offline = uv_env_from(hostile_parent(), Path::new("/work"), &settings, true);
+        let online = uv_env_from(hostile_parent(), Path::new("/work"), false, "3.12");
+        let offline = uv_env_from(hostile_parent(), Path::new("/work"), true, "3.12");
 
         // Assert: the caller's uv sources and flags never reach uv, while the
         // ones the stage owns are set.
@@ -296,6 +311,20 @@ mod tests {
         );
         assert_eq!(online["UV_PYTHON"], "3.12");
         assert_eq!(offline.get("UV_OFFLINE").map(String::as_str), Some("1"));
+        // The settings-based helper keeps the legacy default.
+        assert_eq!(
+            uv_env(Path::new("/work"), &settings, false)["UV_PYTHON"],
+            "3.12"
+        );
+    }
+
+    #[test]
+    fn test_uv_env_for_python_uses_the_target_selector() {
+        // Act: a free-threaded target's selector, not the settings python.
+        let env = uv_env_for_python(Path::new("/work"), false, "3.14t");
+
+        // Assert
+        assert_eq!(env["UV_PYTHON"], "3.14t");
     }
 
     #[test]

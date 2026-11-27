@@ -47,8 +47,8 @@ use crate::build::{
     build_package, write_atomic,
 };
 use crate::config::load_package_settings;
-use crate::graph::{BuildGraph, ReqType};
-use crate::plan::{Plan, PlanPackage};
+use crate::graph::{BuildGraph, ReqType, planned_edge_keys};
+use crate::plan::{Plan, PlanPackage, graph_key};
 use crate::requirements::canonicalize;
 
 /// Phase recorded for outcomes observed by this stage.
@@ -84,7 +84,7 @@ fn heavy_packages(plan: &Plan, settings_dir: Option<&Path>) -> Result<BTreeSet<S
         // exclusivity (no ordinary build alongside) is approximated by at most
         // one such build at a time. `load_package_settings` warns once.
         if options.heavy || options.exclusive_build {
-            heavy.insert(format!("{canonical}=={}", package.version));
+            heavy.insert(graph_key(package));
         }
     }
     Ok(heavy)
@@ -144,47 +144,47 @@ struct Topology {
 ///
 /// A build edge whose target is not a planned package is ignored: this stage
 /// does not build it, and it is already present in the flat index for the
-/// install to find. Packages are identified by their `name==version` node key,
-/// so two versions of one distribution stay separate.
+/// install to find. Packages are identified by their full graph key
+/// (`name==version[@target]`), so two versions of one distribution and two
+/// target variants of one version stay separate.
 fn build_topology(graph: &BuildGraph, plan: &Plan) -> Topology {
-    let planned: BTreeSet<String> = plan
-        .packages
-        .iter()
-        .map(|package| format!("{}=={}", canonicalize(&package.name), package.version))
-        .collect();
+    let planned: BTreeSet<String> = plan.packages.iter().map(graph_key).collect();
     let mut build_dependencies: BTreeMap<String, BTreeSet<String>> = planned
         .iter()
         .map(|key| (key.clone(), BTreeSet::new()))
         .collect();
     let mut dependents: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
     for package in &plan.packages {
-        let parent_key = format!("{}=={}", canonicalize(&package.name), package.version);
+        let parent_key = graph_key(package);
         let Some(node) = graph.node(&parent_key) else {
             continue;
         };
+        let parent_target = package.target.map(|target| target.to_string());
         for edge in &node.edges {
-            let target = edge.key.clone();
-            if !planned.contains(&target) {
-                continue;
-            }
+            // The graph records its target-aware child key; expand a shared
+            // key onto the planned variants so an edge recorded without the
+            // target suffix still orders the build instead of being dropped.
+            let targets = planned_edge_keys(&planned, &edge.key, parent_target.as_deref());
             let build = is_build_requirement(edge.req_type);
             // Top-level edges live on the synthetic root, so a package node's
             // remaining non-build edges are install edges.
             if !build && edge.req_type != ReqType::Install {
                 continue;
             }
-            if build {
-                build_dependencies
-                    .entry(parent_key.clone())
+            for target in targets {
+                if build {
+                    build_dependencies
+                        .entry(parent_key.clone())
+                        .or_default()
+                        .insert(target.clone());
+                }
+                let existing = dependents
+                    .entry(target)
                     .or_default()
-                    .insert(target.clone());
+                    .entry(parent_key.clone())
+                    .or_insert(false);
+                *existing |= build;
             }
-            let existing = dependents
-                .entry(target)
-                .or_default()
-                .entry(parent_key.clone())
-                .or_insert(false);
-            *existing |= build;
         }
     }
     Topology {
@@ -260,10 +260,12 @@ fn skipped_record(package: &PlanPackage, cause: &str) -> FailureRecord {
 }
 
 /// Build a failure row in fromager's shape from a planned package.
+///
+/// The row is named by the package's full graph key, so a target-variant
+/// failure never overwrites another variant's row.
 fn failure_record(package: &PlanPackage, error_type: &str, message: String) -> FailureRecord {
-    let canonical = canonicalize(&package.name);
     FailureRecord {
-        name: format!("{canonical}=={}", package.version),
+        name: graph_key(package),
         version: Some(package.version.to_string()),
         phase: BUILD_PHASE.to_owned(),
         error_type: error_type.to_owned(),
@@ -310,12 +312,7 @@ pub(crate) async fn run(
     let packages: BTreeMap<String, PlanPackage> = plan
         .packages
         .iter()
-        .map(|package| {
-            (
-                format!("{}=={}", canonicalize(&package.name), package.version),
-                package.clone(),
-            )
-        })
+        .map(|package| (graph_key(package), package.clone()))
         .collect();
     let total = packages.len();
     // A report left by an earlier run must never describe this one.

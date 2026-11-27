@@ -20,6 +20,7 @@ use fromager_core::fndcompat::WheelCache;
 use fromager_core::graph::{BuildGraph, ReqType, read_graph};
 use fromager_core::netrc::Netrc;
 use fromager_core::plan::{Plan, PlanMode, PlanPackage, read_plan, resolved_versions, write_plan};
+use fromager_core::pytarget::PyTarget;
 use fromager_core::requirements::{Constraints, load_constraints};
 use pep440_rs::Version;
 use sha2::{Digest, Sha256};
@@ -129,6 +130,98 @@ fn setup_versioned(specs: &[(&str, &str, &[&str])]) -> Fixture {
     Fixture { _root: root, work }
 }
 
+/// One package of a multi-target fixture.
+struct TargetedSpec<'a> {
+    /// Canonical name used in the plan and the work dir layout.
+    name: &'a str,
+    /// Package-specific target, or `None` for a target-shared package.
+    target: Option<&'a str>,
+    /// Plan requirements of the package.
+    requires: &'a [&'a str],
+}
+
+/// The staging id of a package in a multi-target fixture.
+///
+/// It mirrors the build stage's rule: a single-target plan keeps the plain
+/// `name-version` id, while a multi-target plan appends the effective target
+/// tag (the package's own, or the primary target for a shared package).
+fn staged_id(name: &str, target: Option<&str>, targets: &[&str]) -> String {
+    let suffix = if targets.len() > 1 || target.is_some() {
+        format!("-{}", target.unwrap_or(targets[0]))
+    } else {
+        String::new()
+    };
+    format!("{name}-1.0.0{suffix}")
+}
+
+/// Stage `work/` for a multi-target plan, without downloading anything.
+///
+/// Each package's source tree, venv, and build metadata are keyed by
+/// [`staged_id`], matching what prepare writes for a per-target build.
+fn setup_targeted(targets: &[&str], specs: &[TargetedSpec<'_>]) -> Fixture {
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let plan = Plan {
+        variant: "cpu".to_owned(),
+        mode: PlanMode::PerPackage,
+        packages: specs
+            .iter()
+            .map(|spec| {
+                let mut package = plan_package_at(spec.name, "1.0.0", spec.requires);
+                package.target = spec.target.map(|tag| PyTarget::parse(tag).unwrap());
+                package
+            })
+            .collect(),
+        targets: targets
+            .iter()
+            .map(|tag| PyTarget::parse(tag).unwrap())
+            .collect(),
+    };
+    write_plan(&plan, &work.join("plan.lock")).unwrap();
+    for spec in specs {
+        let id = staged_id(spec.name, spec.target, targets);
+        write_source_id(&work, &id, spec.name, "1.0.0");
+        create_venv_id(&work, &id);
+        write_build_meta_id(&work, spec.name, &id, "1.0.0");
+    }
+    write_stub_dep_wheel(&work.join("index"));
+    Fixture { _root: root, work }
+}
+
+/// Settings declaring `targets` and no indexes, so only the flat index serves
+/// requirements.
+fn multi_target_settings(targets: &[&str]) -> Settings {
+    Settings {
+        indexes: Vec::new(),
+        targets: targets.iter().map(|tag| (*tag).to_owned()).collect(),
+        ..Settings::default()
+    }
+}
+
+/// Pre-create the marker the stub backend overwrites with the interpreter path
+/// it was launched with.
+fn write_python_path_marker(work: &Path, id: &str) {
+    fs::write(work.join("sources").join(id).join("python_path.txt"), "").unwrap();
+}
+
+/// Read the interpreter path the stub backend was launched with for `id`.
+fn read_python_path(work: &Path, id: &str) -> String {
+    fs::read_to_string(work.join("sources").join(id).join("python_path.txt"))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+/// The expected per-target venv interpreter path of the staging `id`.
+fn venv_python_path(work: &Path, id: &str) -> String {
+    work.join("venvs")
+        .join(id)
+        .join("bin/python")
+        .display()
+        .to_string()
+}
+
 /// Record the build metadata `prepare` would have written for `name`, so the
 /// build stage can read its build-system requirements.
 fn write_build_meta(work: &Path, name: &str) {
@@ -137,11 +230,22 @@ fn write_build_meta(work: &Path, name: &str) {
 
 /// Record the build metadata for `name` at `package_version`.
 fn write_build_meta_at(work: &Path, name: &str, package_version: &str) {
+    write_build_meta_id(
+        work,
+        name,
+        &format!("{name}-{package_version}"),
+        package_version,
+    );
+}
+
+/// Record the build metadata for the staging `id` of `name` at `package_version`.
+///
+/// The staging id carries the target tag for a per-target build, so the
+/// metadata file name follows the same suffix as the source and venv dirs.
+fn write_build_meta_id(work: &Path, name: &str, id: &str, package_version: &str) {
     let directory = work.join("build-meta");
     fs::create_dir_all(&directory).unwrap();
-    let source = work
-        .join("sources")
-        .join(format!("{name}-{package_version}"));
+    let source = work.join("sources").join(id);
     let prepared_tree_sha256 = fromager_core::provenance::hash_tree(&source).unwrap();
     let metadata = serde_json::json!({
         "name": name,
@@ -158,7 +262,7 @@ fn write_build_meta_at(work: &Path, name: &str, package_version: &str) {
         "transformations": ["unpack"],
     });
     fs::write(
-        directory.join(format!("{name}-{package_version}.json")),
+        directory.join(format!("{id}.json")),
         serde_json::to_string_pretty(&metadata).unwrap(),
     )
     .unwrap();
@@ -171,9 +275,17 @@ fn write_source(work: &Path, name: &str, project_name: &str) {
 
 /// Write an unpacked source tree for `name` at `package_version`.
 fn write_source_at(work: &Path, name: &str, project_name: &str, package_version: &str) {
-    let source = work
-        .join("sources")
-        .join(format!("{name}-{package_version}"));
+    write_source_id(
+        work,
+        &format!("{name}-{package_version}"),
+        project_name,
+        package_version,
+    );
+}
+
+/// Write an unpacked source tree for the staging `id` at `package_version`.
+fn write_source_id(work: &Path, id: &str, project_name: &str, package_version: &str) {
+    let source = work.join("sources").join(id);
     fs::create_dir_all(source.join("src/stub_pkg")).unwrap();
     fs::write(
         source.join("pyproject.toml"),
@@ -202,7 +314,12 @@ fn create_venv(work: &Path, name: &str) {
 
 /// Create the build virtual environment for `name` at `package_version`.
 fn create_venv_at(work: &Path, name: &str, package_version: &str) {
-    let venv = work.join("venvs").join(format!("{name}-{package_version}"));
+    create_venv_id(work, &format!("{name}-{package_version}"));
+}
+
+/// Create the build virtual environment for the staging `id`.
+fn create_venv_id(work: &Path, id: &str) {
+    let venv = work.join("venvs").join(id);
     fs::create_dir_all(venv.parent().unwrap()).unwrap();
     let output = Command::new("uv")
         .arg("venv")
@@ -474,6 +591,11 @@ fn write_graph_with_build_edges(work: &Path, edges: &[(&str, &str)]) {
     let plan = read_plan(&work.join("plan.lock")).unwrap();
     let mut graph = BuildGraph::from_plan(&plan).unwrap();
     let resolved = resolved_versions(&plan);
+    let target = plan
+        .targets
+        .first()
+        .copied()
+        .unwrap_or_else(|| PyTarget::parse("cp312").unwrap());
     for (parent, dependency) in edges {
         graph
             .record_requirements(
@@ -481,6 +603,38 @@ fn write_graph_with_build_edges(work: &Path, edges: &[(&str, &str)]) {
                 ReqType::BuildSystem,
                 &[format!("{dependency}==1.0.0")],
                 &resolved,
+                target,
+            )
+            .unwrap();
+    }
+    graph.write_graph(&work.join("graph.json")).unwrap();
+}
+
+/// Like [`write_graph_with_build_edges`], but the pairs are full graph keys.
+fn write_graph_with_build_edges_keys(work: &Path, edges: &[(&str, &str)]) {
+    let plan = read_plan(&work.join("plan.lock")).unwrap();
+    let mut graph = BuildGraph::from_plan(&plan).unwrap();
+    let resolved = resolved_versions(&plan);
+    let primary = plan
+        .targets
+        .first()
+        .copied()
+        .unwrap_or_else(|| PyTarget::parse("cp312").unwrap());
+    for (parent_key, dependency_key) in edges {
+        let target = parent_key
+            .split_once('@')
+            .map(|(_, tag)| PyTarget::parse(tag).unwrap())
+            .unwrap_or(primary);
+        let (dependency, version) = dependency_key
+            .split_once("==")
+            .unwrap_or_else(|| panic!("dependency key {dependency_key} is not name==version"));
+        graph
+            .record_requirements(
+                parent_key,
+                ReqType::BuildSystem,
+                &[format!("{dependency}=={version}")],
+                &resolved,
+                target,
             )
             .unwrap();
     }
@@ -1162,6 +1316,250 @@ async fn test_two_versions_of_one_package() {
         .collect();
     toplevel.sort_unstable();
     assert_eq!(toplevel, vec!["stub-pkg==1.0.0", "stub-pkg==1.1.0"]);
+}
+
+#[tokio::test]
+async fn test_multi_target_build_uses_each_packages_target_venv() {
+    // Arrange: two target-specific packages, one per declared target. The
+    // fixture stages each package's source, venv, and metadata under its
+    // per-target staging id.
+    let fixture = setup_targeted(
+        &["cp312", "cp314"],
+        &[
+            TargetedSpec {
+                name: "stub-a",
+                target: Some("cp312"),
+                requires: &[],
+            },
+            TargetedSpec {
+                name: "stub-b",
+                target: Some("cp314"),
+                requires: &[],
+            },
+        ],
+    );
+    let work = fixture.work();
+    write_python_path_marker(work, "stub-a-1.0.0-cp312");
+    write_python_path_marker(work, "stub-b-1.0.0-cp314");
+
+    // Act
+    build_with_options(
+        work,
+        &multi_target_settings(&["cp312", "cp314"]),
+        None,
+        false,
+        &options(1),
+    )
+    .await
+    .unwrap();
+
+    // Assert: each package's hooks ran under its own target's venv, so no
+    // target's interpreter serves another target's build.
+    assert_eq!(
+        read_python_path(work, "stub-a-1.0.0-cp312"),
+        venv_python_path(work, "stub-a-1.0.0-cp312")
+    );
+    assert_eq!(
+        read_python_path(work, "stub-b-1.0.0-cp314"),
+        venv_python_path(work, "stub-b-1.0.0-cp314")
+    );
+
+    // Assert: both wheels were built and the build order keys carry the
+    // target suffix.
+    let entries = read_build_order(work);
+    let reqs: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["req"].as_str().unwrap())
+        .collect();
+    assert_eq!(reqs, vec!["stub-a==1.0.0@cp312", "stub-b==1.0.0@cp314"]);
+}
+
+#[tokio::test]
+async fn test_multi_target_shared_package_builds_in_the_primary_target_venv() {
+    // Arrange: a target-shared package in a two-target plan. Its resolution is
+    // identical for every target, so it builds once in the primary's venv.
+    let fixture = setup_targeted(
+        &["cp312", "cp314"],
+        &[TargetedSpec {
+            name: "stub-shared",
+            target: None,
+            requires: &[],
+        }],
+    );
+    let work = fixture.work();
+    write_python_path_marker(work, "stub-shared-1.0.0-cp312");
+
+    // Act
+    build_with_options(
+        work,
+        &multi_target_settings(&["cp312", "cp314"]),
+        None,
+        false,
+        &options(1),
+    )
+    .await
+    .unwrap();
+
+    // Assert: the primary target's venv ran the build, and the package keeps
+    // its unsuffixed build-order key.
+    assert_eq!(
+        read_python_path(work, "stub-shared-1.0.0-cp312"),
+        venv_python_path(work, "stub-shared-1.0.0-cp312")
+    );
+    assert_eq!(read_build_order(work)[0]["req"], "stub-shared==1.0.0");
+}
+
+#[tokio::test]
+async fn test_scheduler_builds_both_target_variants_of_one_package() {
+    // Arrange: the same distribution resolved differently per target, so the
+    // plan holds two entries with the same name and version.
+    let fixture = setup_targeted(
+        &["cp312", "cp314"],
+        &[
+            TargetedSpec {
+                name: "stub-pkg",
+                target: Some("cp312"),
+                requires: &[],
+            },
+            TargetedSpec {
+                name: "stub-pkg",
+                target: Some("cp314"),
+                requires: &[],
+            },
+        ],
+    );
+    let work = fixture.work();
+    write_python_path_marker(work, "stub-pkg-1.0.0-cp312");
+
+    // Act
+    build_with_options(
+        work,
+        &multi_target_settings(&["cp312", "cp314"]),
+        None,
+        false,
+        &options(1),
+    )
+    .await
+    .unwrap();
+
+    // Assert: the scheduler kept the variants distinct. Both are settled and
+    // recorded under their own graph keys; the second is served by the flat
+    // index's existing wheel (the stub wheel is pure), which is a reuse
+    // decision the cache gate makes, not a lost package.
+    let entries = read_build_order(work);
+    let reqs: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["req"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        reqs,
+        vec!["stub-pkg==1.0.0@cp312", "stub-pkg==1.0.0@cp314"],
+        "both target variants must be settled under distinct keys"
+    );
+    assert!(
+        read_python_path(work, "stub-pkg-1.0.0-cp312")
+            == venv_python_path(work, "stub-pkg-1.0.0-cp312"),
+        "the built variant must run in its own target venv"
+    );
+}
+
+#[tokio::test]
+async fn test_scheduler_orders_a_target_specific_build_dependency_first() {
+    // Arrange: a target-specific parent listed first depends, at build time,
+    // on a shared dependency listed second. The build edge must survive the
+    // target suffix or the parent starts first.
+    let fixture = setup_targeted(
+        &["cp312", "cp314"],
+        &[
+            TargetedSpec {
+                name: "z-parent",
+                target: Some("cp314"),
+                requires: &[],
+            },
+            TargetedSpec {
+                name: "a-dep",
+                target: None,
+                requires: &[],
+            },
+        ],
+    );
+    let work = fixture.work();
+    write_graph_with_build_edges_keys(work, &[("z-parent==1.0.0@cp314", "a-dep==1.0.0")]);
+
+    // Act
+    build_with_options(
+        work,
+        &multi_target_settings(&["cp312", "cp314"]),
+        None,
+        false,
+        &options(1),
+    )
+    .await
+    .unwrap();
+
+    // Assert: the dependency precedes its target-specific dependent.
+    let entries = read_build_order(work);
+    let reqs: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["req"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        reqs,
+        vec!["a-dep==1.0.0", "z-parent==1.0.0@cp314"],
+        "the target-specific build edge must order the dependency first"
+    );
+}
+
+#[tokio::test]
+async fn test_shared_parent_orders_both_variants_of_a_divergent_dependency() {
+    // Arrange: a shared parent requires a dependency that resolves differently
+    // per target, so the graph links the parent to both variants.
+    let fixture = setup_targeted(
+        &["cp312", "cp314"],
+        &[
+            TargetedSpec {
+                name: "parent",
+                target: None,
+                requires: &["child==1.0.0"],
+            },
+            TargetedSpec {
+                name: "child",
+                target: Some("cp312"),
+                requires: &[],
+            },
+            TargetedSpec {
+                name: "child",
+                target: Some("cp314"),
+                requires: &[],
+            },
+        ],
+    );
+    let work = fixture.work();
+
+    // Act
+    build_with_options(
+        work,
+        &multi_target_settings(&["cp312", "cp314"]),
+        None,
+        false,
+        &options(1),
+    )
+    .await
+    .unwrap();
+
+    // Assert: both child variants precede the shared parent.
+    let entries = read_build_order(work);
+    let reqs: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["req"].as_str().unwrap())
+        .collect();
+    let position = |key: &str| {
+        reqs.iter()
+            .position(|req| *req == key)
+            .unwrap_or_else(|| panic!("missing build-order key {key}, got {reqs:?}"))
+    };
+    assert!(position("child==1.0.0@cp312") < position("parent==1.0.0"));
+    assert!(position("child==1.0.0@cp314") < position("parent==1.0.0"));
 }
 
 #[tokio::test]

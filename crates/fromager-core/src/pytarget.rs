@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::wheel::parse_wheel_filename;
 
 /// A declared CPython target, parsed from a tag such as `cp312` or `cp314t`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PyTarget {
     /// `(major, minor)` version, for example `(3, 12)`.
     pub version: (u32, u32),
@@ -57,6 +57,26 @@ impl PyTarget {
     /// The interpreter tag without the free-threaded suffix, e.g. `cp312`.
     fn interpreter(&self) -> String {
         format!("cp{}{}", self.version.0, self.version.1)
+    }
+
+    /// The `X.Y` version string, e.g. `3.14`.
+    pub fn python_version(&self) -> String {
+        format!("{}.{}", self.version.0, self.version.1)
+    }
+
+    /// The interpreter selector uv understands, e.g. `3.14` or `3.14t`.
+    ///
+    /// This is the spelling for `uv venv --python` and `UV_PYTHON`. uv
+    /// resolves it to a system or uv-managed interpreter; when neither exists
+    /// it fails immediately with "No interpreter found for Python X.Y in
+    /// search path or managed installations" unless interpreter downloads are
+    /// enabled, in which case it fetches a managed build first.
+    pub fn uv_selector(&self) -> String {
+        let mut selector = self.python_version();
+        if self.free_threaded {
+            selector.push('t');
+        }
+        selector
     }
 
     /// The interpreter-specific ABI, e.g. `cp312` or `cp314t`.

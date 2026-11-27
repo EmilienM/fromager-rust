@@ -311,6 +311,36 @@ requires = []
     assert_eq!(plan.packages[0].target, None);
 }
 
+#[test]
+fn test_read_plan_with_an_empty_targets_list_defaults_to_the_legacy_target() {
+    // Arrange: a plan written by a fixture that carries an empty target list.
+    // An empty list is as unparseable as no list at all, so it must read as
+    // the legacy single target rather than fail or select no target.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plan.lock");
+    fs::write(
+        &path,
+        r#"variant = "cpu"
+mode = "per-package"
+targets = []
+
+[[packages]]
+name = "flit-core"
+version = "4.2.0"
+sdist_url = "https://files.test/flit_core-4.2.0.tar.gz"
+sdist_sha256 = "00"
+requires = []
+"#,
+    )
+    .unwrap();
+
+    // Act
+    let plan = read_plan(&path).unwrap();
+
+    // Assert
+    assert_eq!(plan.targets, vec![PyTarget::parse("cp312").unwrap()]);
+}
+
 #[tokio::test]
 async fn test_resolve_rejects_pin_violating_constraints() {
     // Arrange
