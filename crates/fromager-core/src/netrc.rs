@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// One `machine` entry, or the `default` entry when `default` is set.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Entry {
     machine: Option<String>,
     default: bool,
@@ -19,10 +19,36 @@ struct Entry {
     password: String,
 }
 
+/// Print an entry without its password.
+///
+/// The derived `Debug` would print credentials in a panic payload or a log
+/// line, so `password` is always redacted.
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Entry")
+            .field("machine", &self.machine)
+            .field("default", &self.default)
+            .field("login", &self.login)
+            .field("password", &"***")
+            .finish()
+    }
+}
+
 /// Credentials read from a `.netrc` file.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Netrc {
     entries: Vec<Entry>,
+}
+
+/// Print the loaded entries; each entry redacts its own password.
+impl std::fmt::Debug for Netrc {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Netrc")
+            .field("entries", &self.entries)
+            .finish()
+    }
 }
 
 impl Netrc {
@@ -120,6 +146,24 @@ fn netrc_path(netrc: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_debug_redacts_passwords() {
+        // Arrange: one entry whose password must never reach a log line or a
+        // panic payload.
+        let netrc = Netrc::parse("machine index.test login alice password s3cret\n");
+
+        // Act
+        let debug = format!("{netrc:?}");
+
+        // Assert: the password is absent and a redaction marker stands in.
+        // The messages stay static so a regression never prints the secret.
+        assert!(!debug.contains("s3cret"), "password leaked in Debug output");
+        assert!(
+            debug.contains("***"),
+            "redaction marker missing in Debug output"
+        );
+    }
 
     #[test]
     fn test_parse_machine_entries() {

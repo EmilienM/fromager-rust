@@ -1464,9 +1464,10 @@ fn why(graph: &BuildGraph, name: &str, version: &Version) -> String {
 
 /// How the source behind a build-order entry was obtained.
 ///
-/// fromager records this legacy classification next to the source URL. M2 has
-/// no prebuilt or override sources, so every entry is [`SourceUrlType::Sdist`],
-/// but the full set is modeled for parity.
+/// fromager records this legacy classification next to the source URL. A
+/// prebuilt entry records [`SourceUrlType::Prebuilt`]; every other entry is
+/// [`SourceUrlType::Sdist`]. [`SourceUrlType::Override`] is modeled for parity
+/// and unused until a source resolver populates it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum SourceUrlType {
@@ -1495,8 +1496,12 @@ struct BuildOrderEntry {
     source_url: String,
     /// How the source was obtained.
     source_url_type: SourceUrlType,
-    /// Provider that produced the source; only written when a source resolver
-    /// is configured, which M2 does not support.
+    /// Provider that produced the source.
+    ///
+    /// M3 configures source providers but leaves this unpopulated: the field
+    /// is reserved for a source resolver that records its provider here.
+    /// `SourceUrlType::Override` is likewise unused until such a resolver
+    /// populates it.
     #[serde(skip_serializing_if = "Option::is_none")]
     source_provider: Option<String>,
     /// Why the package is in the order.

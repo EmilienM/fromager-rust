@@ -196,13 +196,13 @@ pub async fn resolve(
             .await
             .with_context(|| format!("resolving pin {}=={}", pin.name, pin.version))?
         {
-            Some(sub_plan) => sub_plan,
+            Some(sub_plan) => (SubPlanOrigin::Provider, sub_plan),
             None => {
                 if !uv_verified {
                     verify_uv().await?;
                     uv_verified = true;
                 }
-                resolve_pin(
+                let sub_plan = resolve_pin(
                     pin,
                     index,
                     constraints,
@@ -212,7 +212,8 @@ pub async fn resolve(
                     per_package_index,
                 )
                 .await
-                .with_context(|| format!("resolving pin {}=={}", pin.name, pin.version))?
+                .with_context(|| format!("resolving pin {}=={}", pin.name, pin.version))?;
+                (SubPlanOrigin::Uv, sub_plan)
             }
         };
         sub_plans.push(sub_plan);
@@ -534,35 +535,70 @@ async fn resolve_pin(
     retain_reachable(packages, std::slice::from_ref(pin))
 }
 
+/// Which resolution path produced a per-pin sub-plan.
+///
+/// [`merge_packages`] uses this to break a `(name, version)` collision: a
+/// provider entry outranks a `uv`-closure entry because the provider decides
+/// the package's source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubPlanOrigin {
+    /// Resolved by a source provider (`pypi-download` or a git tag profile).
+    Provider,
+    /// Resolved from a `uv.lock` closure.
+    Uv,
+}
+
 /// Merge per-pin sub-plans into one plan.
 ///
-/// The first occurrence of a package keeps its position in plan order; a later
-/// duplicate contributes any requirement the first sub-plan did not request,
-/// because a second pin may ask for a different extra of the same package.
+/// Each sub-plan is paired with its [`SubPlanOrigin`]. The first
+/// occurrence of a package keeps its position in plan order; a later duplicate
+/// contributes any requirement the first sub-plan did not request, because a
+/// second pin may ask for a different extra of the same package. A
+/// provider-resolved entry wins a key collision against a `uv`-closure entry,
+/// whichever sub-plan merged first: the provider decides the source, so a
+/// top-level pin that a second pin's closure also contains must keep the
+/// provider URL, or prepare rejects the plan. Two provider entries, or two
+/// closure entries, keep first-wins.
 /// Each sub-plan's requirements are made exact first, so a bare requirement
 /// cannot become ambiguous once the merged plan holds a second version of its
 /// target.
-fn merge_packages(sub_plans: Vec<Vec<PlanPackage>>) -> Vec<PlanPackage> {
-    let mut merged: Vec<PlanPackage> = Vec::new();
+fn merge_packages(sub_plans: Vec<(SubPlanOrigin, Vec<PlanPackage>)>) -> Vec<PlanPackage> {
+    let mut merged: Vec<(SubPlanOrigin, PlanPackage)> = Vec::new();
     let mut positions: BTreeMap<(String, Version), usize> = BTreeMap::new();
-    for mut sub_plan in sub_plans {
+    for (origin, mut sub_plan) in sub_plans {
         pin_requirements(&mut sub_plan);
         for package in sub_plan {
             let key = (canonicalize(&package.name), package.version.clone());
             if let Some(&position) = positions.get(&key) {
-                let existing = &mut merged[position];
-                for requirement in package.requires {
-                    if !existing.requires.contains(&requirement) {
-                        existing.requires.push(requirement);
+                let (existing_origin, existing) = &mut merged[position];
+                if origin == SubPlanOrigin::Provider && *existing_origin != SubPlanOrigin::Provider
+                {
+                    // The provider entry replaces the closure entry's source
+                    // fields while keeping the position already assigned. Its
+                    // own requirements are empty on the provider paths, so the
+                    // closure's requirements are carried over.
+                    let mut replacement = package;
+                    for requirement in existing.requires.drain(..) {
+                        if !replacement.requires.contains(&requirement) {
+                            replacement.requires.push(requirement);
+                        }
+                    }
+                    *existing = replacement;
+                    *existing_origin = SubPlanOrigin::Provider;
+                } else {
+                    for requirement in package.requires {
+                        if !existing.requires.contains(&requirement) {
+                            existing.requires.push(requirement);
+                        }
                     }
                 }
             } else {
                 positions.insert(key, merged.len());
-                merged.push(package);
+                merged.push((origin, package));
             }
         }
     }
-    merged
+    merged.into_iter().map(|(_, package)| package).collect()
 }
 
 /// Map every canonical package name to the planned versions of that name.
@@ -1111,19 +1147,35 @@ mod tests {
         }
     }
 
+    fn provider_package(name: &str, package_version: &str) -> PlanPackage {
+        PlanPackage {
+            name: name.to_owned(),
+            version: package_version.parse().unwrap(),
+            sdist_url: format!("git+https://git.test/org/{name}@v{package_version}"),
+            sdist_sha256: String::new(),
+            requires: Vec::new(),
+        }
+    }
+
     #[test]
     fn test_merge_sub_plans_dedupes_shared_packages() {
         // Arrange: two per-pin sub-plans that share a closure package and
         // resolve different versions of the same distribution.
         let sub_plans = vec![
-            vec![
-                package_at("stub-pkg", "1.0.0", &[]),
-                package_at("stub-dep", "1.0.0", &[]),
-            ],
-            vec![
-                package_at("stub-pkg", "1.1.0", &[]),
-                package_at("stub-dep", "1.0.0", &[]),
-            ],
+            (
+                SubPlanOrigin::Uv,
+                vec![
+                    package_at("stub-pkg", "1.0.0", &[]),
+                    package_at("stub-dep", "1.0.0", &[]),
+                ],
+            ),
+            (
+                SubPlanOrigin::Uv,
+                vec![
+                    package_at("stub-pkg", "1.1.0", &[]),
+                    package_at("stub-dep", "1.0.0", &[]),
+                ],
+            ),
         ];
 
         // Act
@@ -1146,12 +1198,67 @@ mod tests {
     }
 
     #[test]
+    fn test_merge_prefers_provider_resolved_entry_regardless_of_order() {
+        // Arrange: one pin is provider-configured (an empty digest and a git
+        // URL, the shape the git and download paths emit) while a second pin's
+        // uv closure carries the same package with a PyPI sdist URL.
+        let provider = || {
+            (
+                SubPlanOrigin::Provider,
+                vec![provider_package("shared", "1.0.0")],
+            )
+        };
+        let closure = || {
+            (
+                SubPlanOrigin::Uv,
+                vec![package_at("shared", "1.0.0", &["dep"])],
+            )
+        };
+        let closure_with_extra = || {
+            (
+                SubPlanOrigin::Uv,
+                vec![package_at("shared", "1.0.0", &["dep", "extra"])],
+            )
+        };
+
+        // Act: merge the same two sub-plans in both orders, and then let two
+        // closures accumulate requirements before the provider replaces them.
+        let cases = [
+            (vec![provider(), closure()], vec!["dep"]),
+            (vec![closure(), provider()], vec!["dep"]),
+            (
+                vec![closure(), closure_with_extra(), provider()],
+                vec!["dep", "extra"],
+            ),
+        ];
+
+        // Assert: the provider entry wins every way, and the closure's
+        // requirements are carried over.
+        for (sub_plans, expected_requires) in cases {
+            let merged = merge_packages(sub_plans);
+            assert_eq!(merged.len(), 1);
+            assert_eq!(
+                merged[0].sdist_url,
+                "git+https://git.test/org/shared@v1.0.0"
+            );
+            assert!(merged[0].sdist_sha256.is_empty());
+            assert_eq!(merged[0].requires, expected_requires);
+        }
+    }
+
+    #[test]
     fn test_merge_sub_plans_unions_shared_requirements() {
         // Arrange: the same package resolved by two sub-plans with different
         // extras, so their requirement sets differ.
         let sub_plans = vec![
-            vec![package_at("shared", "1.0.0", &["alpha"])],
-            vec![package_at("shared", "1.0.0", &["beta", "alpha"])],
+            (
+                SubPlanOrigin::Uv,
+                vec![package_at("shared", "1.0.0", &["alpha"])],
+            ),
+            (
+                SubPlanOrigin::Uv,
+                vec![package_at("shared", "1.0.0", &["beta", "alpha"])],
+            ),
         ];
 
         // Act
@@ -1169,14 +1276,20 @@ mod tests {
         // recorded the requirement bare, the shape a uv.lock dependency entry
         // uses when its target has a single candidate.
         let sub_plans = vec![
-            vec![
-                package_at("foo", "1.0.0", &["bar"]),
-                package_at("bar", "1.0.0", &[]),
-            ],
-            vec![
-                package_at("foo", "2.0.0", &["bar"]),
-                package_at("bar", "2.0.0", &[]),
-            ],
+            (
+                SubPlanOrigin::Uv,
+                vec![
+                    package_at("foo", "1.0.0", &["bar"]),
+                    package_at("bar", "1.0.0", &[]),
+                ],
+            ),
+            (
+                SubPlanOrigin::Uv,
+                vec![
+                    package_at("foo", "2.0.0", &["bar"]),
+                    package_at("bar", "2.0.0", &[]),
+                ],
+            ),
         ];
         let plan = Plan {
             variant: "cpu".to_owned(),

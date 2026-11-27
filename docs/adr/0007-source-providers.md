@@ -178,6 +178,13 @@ timestamp on a capable provider, or too new), and `available`.
 
 **Divergences for M3.**
 
+- Provider settings apply to top-level pins and to the provider paths. A
+  provider-configured package that appears only inside another pin's `uv`
+  closure still resolves from that closure, so a `pypi-download` or git
+  profile makes prepare fail loudly ("the download of X is configured as ...,
+  but the plan records ..."); pin it top-level as the workaround. Plan-stage
+  provider awareness for transitive requirements, which also subsumes the
+  legacy `include_sdists`/`include_wheels` inertness, is M4 work.
 - Every CLI pin is a top-level exact `==` pin, so the exemption makes the
   plan-time cooldown `None` for all of them; the provider filters are wired
   and tested with a non-exempt cooldown but are dormant until the CLI accepts

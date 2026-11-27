@@ -705,6 +705,7 @@ impl IndexClient {
     pub fn with_netrc(indexes: Vec<IndexConfig>, netrc: Netrc) -> Self {
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
+            .user_agent(crate::USER_AGENT)
             .build()
             .expect("building an HTTP client cannot fail");
         Self {

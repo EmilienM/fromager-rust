@@ -25,3 +25,9 @@ pub mod unpack;
 pub(crate) mod uv;
 pub mod vendor;
 pub mod wheel;
+
+/// `User-Agent` sent with every outbound HTTP request.
+///
+/// The GitHub API rejects a request that carries no `User-Agent`, so artifact
+/// downloads, tag listing, and index requests all identify the same client.
+pub(crate) const USER_AGENT: &str = concat!("fromager/", env!("CARGO_PKG_VERSION"));

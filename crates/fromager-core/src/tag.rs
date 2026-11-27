@@ -291,7 +291,7 @@ impl TagLister {
         let response = self
             .client
             .get(url)
-            .header("User-Agent", "fromager-rust")
+            .header("User-Agent", crate::USER_AGENT)
             .send()
             .await
             .with_context(|| format!("requesting {url}"))?

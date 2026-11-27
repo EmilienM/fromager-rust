@@ -91,16 +91,10 @@ impl std::fmt::Display for DownloadFailure {
 
 impl std::error::Error for DownloadFailure {}
 
-/// `User-Agent` sent with every artifact download.
-///
-/// The GitHub API rejects a request that carries no `User-Agent`, and a
-/// `github-tag-download` source downloads its archive through these clients.
-const DOWNLOAD_USER_AGENT: &str = concat!("fromager/", env!("CARGO_PKG_VERSION"));
-
 /// Build the HTTP client artifact downloads share.
 fn download_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .user_agent(DOWNLOAD_USER_AGENT)
+        .user_agent(crate::USER_AGENT)
         .build()
         .expect("building a download HTTP client cannot fail")
 }

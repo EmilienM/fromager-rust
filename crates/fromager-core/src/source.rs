@@ -14,7 +14,7 @@ use pep440_rs::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::config::PackageSettings;
-use crate::tag::DEFAULT_GITHUB_API;
+use crate::tag::{DEFAULT_GITHUB_API, percent_encode};
 
 /// Default index consulted by the PyPI profiles.
 pub const DEFAULT_INDEX_URL: &str = "https://pypi.org/simple/";
@@ -841,20 +841,6 @@ fn substitute(template: &str, version: &Version, encode: bool) -> String {
         result = result.replace(placeholder, &value);
     }
     result
-}
-
-/// Percent-encode every byte outside the RFC 3986 unreserved set.
-fn percent_encode(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                encoded.push(byte as char);
-            }
-            _ => encoded.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    encoded
 }
 
 /// What the prepare stage needs to know about a package's effective source.
