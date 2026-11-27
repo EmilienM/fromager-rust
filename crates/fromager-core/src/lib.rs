@@ -5,6 +5,7 @@ pub mod build;
 pub mod config;
 pub mod constraints;
 pub mod cooldown;
+pub mod elfdeps;
 pub mod finish;
 pub mod fndcompat;
 pub mod git;

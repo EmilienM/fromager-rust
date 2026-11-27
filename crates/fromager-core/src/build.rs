@@ -32,6 +32,7 @@ use tar::{Builder, EntryType, Header};
 use crate::config::{
     PackageSettings, Settings, build_tag, load_package_settings, serialize_package_settings,
 };
+use crate::elfdeps::ElfDependencies;
 use crate::fndcompat::WheelCache;
 use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
 use crate::patchops::apply_dist_info_patches;
@@ -785,7 +786,7 @@ pub(crate) async fn build_package(
         fs::remove_dir_all(&unpack_dir)
             .with_context(|| format!("removing {}", unpack_dir.display()))?;
     }
-    let (root, _) = unpack_wheel(&artifact, &unpack_dir)
+    let (root, wheel_file) = unpack_wheel(&artifact, &unpack_dir)
         .with_context(|| format!("unpacking {}", artifact.display()))?;
     // Dist-info-metadata patch operations run on the assembled wheel, before
     // the fromager metadata files are embedded and the wheel is repacked.
@@ -804,6 +805,7 @@ pub(crate) async fn build_package(
         &build_metadata.build_system.requires,
         &backend_requires,
         &sdist_requires,
+        is_platform_tagged(&wheel_file.tags),
     )
     .context("embedding the build metadata")?;
     let tagged = repack_wheel(&root, &staging, &expected_tag)
@@ -1039,11 +1041,23 @@ fn unpacked_dist_info(root: &Path) -> Result<PathBuf> {
     Ok(root.join(format!("{root_name}.dist-info")))
 }
 
+/// Whether the wheel carries a platform tag other than `any`.
+///
+/// Fromager analyzes ELF dependencies only for platform wheels; a pure
+/// `py3-none-any` wheel has no compiled objects to inspect. fromager's
+/// `wheels.py` spells the check as `tag.platform != "all"`, which is always
+/// true for wheel tags, but the intent is to skip purelib wheels.
+fn is_platform_tagged(tags: &[String]) -> bool {
+    tags.get(2).is_some_and(|platform| platform != "any")
+}
+
 /// Write the fromager-compatible metadata files into the unpacked wheel's
 /// `.dist-info` directory.
 ///
 /// `root` is the unpacked wheel root, named `{dist_name}-{version}` exactly as
 /// the wheel's `.dist-info` directory, so appending `.dist-info` finds it.
+/// ELF dependency files are written only for platform wheels on Linux, and
+/// only when the analysis found something to report.
 fn embed_metadata(
     root: &Path,
     canonical: &str,
@@ -1051,6 +1065,7 @@ fn embed_metadata(
     system_requires: &[String],
     backend_requires: &[String],
     sdist_requires: &[String],
+    platform_tagged: bool,
 ) -> Result<()> {
     let root_name = root
         .file_name()
@@ -1069,6 +1084,15 @@ fn embed_metadata(
     ] {
         let contents = render_requirements(requires);
         add_dist_info_file(root, dist_info, name, contents.as_bytes())?;
+    }
+
+    // Mirrors `_extra_metadata_elfdeps()`: shared library analysis runs for
+    // platform wheels on Linux and creates each file only when non-empty.
+    if cfg!(target_os = "linux") && platform_tagged {
+        let dependencies = ElfDependencies::from_dirtree(root);
+        dependencies
+            .write(root, dist_info)
+            .with_context(|| format!("writing the ELF dependencies of {canonical}"))?;
     }
     Ok(())
 }
@@ -1402,5 +1426,82 @@ mod tests {
         assert_eq!(env["SHARED"], "variant");
         assert_eq!(env["PACKAGE_ONLY"], "package");
         assert_eq!(env["VARIANT_ONLY"], "variant");
+    }
+
+    #[test]
+    fn test_is_platform_tagged_rejects_only_any_platform() {
+        // Arrange: pure, compressed pure, and platform tag sets.
+        let pure = ["py3".to_owned(), "none".to_owned(), "any".to_owned()];
+        let compressed = ["py2.py3".to_owned(), "none".to_owned(), "any".to_owned()];
+        let platform = [
+            "cp312".to_owned(),
+            "cp312".to_owned(),
+            "manylinux_2_17_x86_64".to_owned(),
+        ];
+        let abi3 = [
+            "cp312".to_owned(),
+            "abi3".to_owned(),
+            "linux_x86_64".to_owned(),
+        ];
+
+        // Act / Assert
+        assert!(!is_platform_tagged(&pure));
+        assert!(!is_platform_tagged(&compressed));
+        assert!(is_platform_tagged(&platform));
+        assert!(is_platform_tagged(&abi3));
+    }
+
+    /// Stage an unpacked platform wheel with one shared library.
+    #[cfg(target_os = "linux")]
+    fn elf_wheel_root() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("stub-pkg-1.0.0");
+        fs::create_dir_all(root.join("stub-pkg-1.0.0.dist-info")).unwrap();
+        fs::create_dir_all(root.join("stub_pkg")).unwrap();
+        fs::write(
+            root.join("stub_pkg/libfoo.so.1"),
+            crate::elfdeps::fixtures::ElfBuilder::new()
+                .soname("libfoo.so.1")
+                .needed("libc.so.6")
+                .build(),
+        )
+        .unwrap();
+        (dir, root)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_embed_metadata_writes_elf_files_for_platform_wheels() {
+        // Arrange
+        let (_dir, root) = elf_wheel_root();
+        let dist_info = root.join("stub-pkg-1.0.0.dist-info");
+
+        // Act
+        embed_metadata(&root, "stub-pkg", None, &[], &[], &[], true).unwrap();
+
+        // Assert
+        assert_eq!(
+            fs::read_to_string(dist_info.join("fromager-elf-requires.txt")).unwrap(),
+            "libc.so.6()(64bit)\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dist_info.join("fromager-elf-provides.txt")).unwrap(),
+            "libfoo.so.1()(64bit)\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_embed_metadata_skips_elf_files_for_pure_wheels() {
+        // Arrange: a wheel tagged `none-any` never gets the ELF files.
+        let (_dir, root) = elf_wheel_root();
+        let dist_info = root.join("stub-pkg-1.0.0.dist-info");
+
+        // Act
+        embed_metadata(&root, "stub-pkg", None, &[], &[], &[], false).unwrap();
+
+        // Assert
+        assert!(!dist_info.join("fromager-elf-requires.txt").exists());
+        assert!(!dist_info.join("fromager-elf-provides.txt").exists());
     }
 }
