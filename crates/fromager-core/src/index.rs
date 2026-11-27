@@ -85,6 +85,66 @@ pub struct IndexFile {
     pub upload_time: Option<UploadTime>,
 }
 
+/// Which index files a PyPI source provider may select a version from.
+///
+/// This is the legacy `resolver_dist` visibility surface, which fromager's
+/// PyPI provider applies while it resolves versions. Plan-time provider
+/// resolution uses it the same way: a version is a candidate only when at
+/// least one of its files is visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CandidateVisibility {
+    /// Whether source distributions are candidates.
+    pub include_sdists: bool,
+    /// Whether wheels are candidates.
+    pub include_wheels: bool,
+    /// Whether wheels for another platform are candidates.
+    pub ignore_platform: bool,
+}
+
+impl CandidateVisibility {
+    /// Every release is visible whatever its file type, matching an explicit
+    /// `pypi-download` profile (fromager's `include_sdists` +
+    /// `include_wheels` + `ignore_platform`).
+    pub const ALL: Self = Self {
+        include_sdists: true,
+        include_wheels: true,
+        ignore_platform: true,
+    };
+
+    /// Build a visibility from the legacy flags.
+    pub fn new(include_sdists: bool, include_wheels: bool, ignore_platform: bool) -> Self {
+        Self {
+            include_sdists,
+            include_wheels,
+            ignore_platform,
+        }
+    }
+
+    /// Whether `file` is a candidate for `target`.
+    ///
+    /// `target` is `None` when the caller resolves the version independently of
+    /// a Python target; a wheel's platform is then accepted, since there is no
+    /// interpreter to judge it against.
+    fn admits(&self, file: &SimpleFile, target: Option<PyTarget>) -> bool {
+        if is_sdist(file) {
+            return self.include_sdists;
+        }
+        if !file.filename.ends_with(WHEEL_EXTENSION) || !self.include_wheels {
+            return false;
+        }
+        if self.ignore_platform || target.is_none() {
+            return true;
+        }
+        let Ok(parsed) = parse_wheel_filename(Path::new(&file.filename)) else {
+            return false;
+        };
+        let Ok(tags) = WheelTag::from_filename_fields(&parsed.tags) else {
+            return false;
+        };
+        serves(target.expect("checked above"), &tags)
+    }
+}
+
 /// A UTC instant at second precision.
 ///
 /// PEP 691 upload times carry sub-second precision, which neither the minute
@@ -186,10 +246,41 @@ pub struct VersionRow {
 /// wheel, and files whose version is not valid PEP 440 are skipped. A
 /// malformed `upload-time` leaves that file's time unknown.
 pub fn parse_files(body: &str, canonical_name: &str) -> Result<Vec<IndexFile>> {
+    parse_files_with(body, canonical_name, None)
+}
+
+/// Parse the sdist and wheel files of a PEP 691 response that `visibility`
+/// admits for `target`.
+///
+/// This is [`parse_files`] with the legacy candidate-visibility flags applied.
+/// A version is therefore a candidate only when at least one of its files is
+/// visible; a wheel is platform-checked against `target` unless
+/// `ignore_platform` is set. `target` is `None` when no interpreter judges the
+/// wheel's platform.
+pub fn parse_files_visible(
+    body: &str,
+    canonical_name: &str,
+    visibility: CandidateVisibility,
+    target: Option<PyTarget>,
+) -> Result<Vec<IndexFile>> {
+    parse_files_with(body, canonical_name, Some((visibility, target)))
+}
+
+/// Parse a simple index response, optionally filtering by visibility.
+fn parse_files_with(
+    body: &str,
+    canonical_name: &str,
+    visibility: Option<(CandidateVisibility, Option<PyTarget>)>,
+) -> Result<Vec<IndexFile>> {
     let index: SimpleIndex = serde_json::from_str(body)
         .with_context(|| format!("parsing simple index response for {canonical_name}"))?;
     let mut files = Vec::new();
     for file in &index.files {
+        if let Some((visibility, target)) = visibility
+            && !visibility.admits(file, target)
+        {
+            continue;
+        }
         let version = if is_sdist(file) {
             sdist_version(&file.filename, canonical_name)
         } else {

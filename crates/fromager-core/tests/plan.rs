@@ -2,20 +2,23 @@
 
 mod support;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use fromager_core::config::{Settings, load_package_settings};
+use fromager_core::config::{IndexConfig, Settings, load_package_settings};
 use fromager_core::cooldown::Cooldown;
 use fromager_core::index::UploadTime;
 use fromager_core::plan::{
-    Plan, PlanMode, PlanPackage, PlanTarget, parse_uv_lock, parse_uv_lock_with_prebuilt, read_plan,
-    requirements_not_resolved_note, resolve, resolve_provider_pin, write_plan,
+    Plan, PlanMode, PlanPackage, PlanTarget, apply_provider_sources, parse_uv_lock,
+    parse_uv_lock_with_prebuilt, read_plan, requirements_not_resolved_note, resolve,
+    resolve_provider_pin, write_plan,
 };
 use fromager_core::pytarget::PyTarget;
 use fromager_core::requirements::{Constraints, load_constraints, parse_pin};
 use fromager_core::source::{SourceResolver, effective_source};
 use pep440_rs::Version;
+use sha2::{Digest, Sha256};
 use support::MockResponse;
 
 fn version(text: &str) -> Version {
@@ -901,4 +904,508 @@ async fn test_resolve_git_provider_pin_fails_closed_on_a_missing_timestamp() {
         message.contains("7-day release-age cooldown"),
         "got: {message}"
     );
+}
+
+// Provider-aware planning: every package in a target's closure consults its
+// own settings, so a transitive package with a plan-time provider adopts that
+// provider's source instead of the index sdist.
+
+/// A plan package carrying an index sdist URL.
+fn planned(name: &str, version_text: &str, requires: &[&str]) -> PlanPackage {
+    PlanPackage {
+        name: name.to_owned(),
+        version: version(version_text),
+        sdist_url: format!("https://files.test/{name}-{version_text}.tar.gz"),
+        sdist_sha256: "0".repeat(64),
+        requires: requires.iter().map(|spec| (*spec).to_owned()).collect(),
+        target: None,
+    }
+}
+
+/// Write package `name`'s settings file into `dir`.
+fn write_package_settings(dir: &Path, name: &str, yaml: &str) {
+    fs::write(dir.join(format!("{name}.yaml")), yaml).unwrap();
+}
+
+fn target(text: &str) -> PyTarget {
+    PyTarget::parse(text).unwrap()
+}
+
+/// Apply plan-time providers to `packages` with `name`'s settings in `dir`.
+async fn apply_in(
+    dir: &Path,
+    packages: Vec<PlanPackage>,
+    target: PyTarget,
+) -> anyhow::Result<Vec<PlanPackage>> {
+    apply_provider_sources(
+        packages,
+        target,
+        &Settings::default(),
+        Some(dir),
+        UploadTime::now(),
+    )
+    .await
+}
+
+/// The package named `name`, which must be present.
+fn package_named<'a>(packages: &'a [PlanPackage], name: &str) -> &'a PlanPackage {
+    packages
+        .iter()
+        .find(|package| package.name == name)
+        .unwrap_or_else(|| panic!("package {name} is missing from the plan"))
+}
+
+#[tokio::test]
+async fn test_apply_provider_sources_resolves_a_transitive_gitlab_tag_download() {
+    // Arrange: a transitive package whose settings select a GitLab tag
+    // archive, with the tags endpoint served locally.
+    let server = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"[{"name":"v1.2.3","target":"abc","commit":{"id":"abc"}}]"#,
+        )]
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    write_package_settings(
+        dir.path(),
+        "provider-dep",
+        &format!(
+            "source:\n  provider: gitlab-tag-download\n  project_url: https://gitlab.test/group/repo\n  api_url: {}\n",
+            server.url
+        ),
+    );
+    let packages = vec![
+        planned("root", "1.0.0", &["provider-dep==1.2.3"]),
+        planned("provider-dep", "1.2.3", &[]),
+    ];
+
+    // Act
+    let applied = apply_in(dir.path(), packages, target("cp312"))
+        .await
+        .unwrap();
+
+    // Assert: the transitive package carries the provider's archive URL and no
+    // digest, while the ordinary package is untouched.
+    let dep = package_named(&applied, "provider-dep");
+    assert_eq!(
+        dep.sdist_url,
+        "https://gitlab.test/group/repo/-/archive/v1.2.3/repo-v1.2.3.tar.gz"
+    );
+    assert!(dep.sdist_sha256.is_empty());
+    assert_eq!(dep.version, version("1.2.3"));
+    let root = package_named(&applied, "root");
+    assert_eq!(root.sdist_url, "https://files.test/root-1.0.0.tar.gz");
+    assert_eq!(root.sdist_sha256, "0".repeat(64));
+    assert_eq!(
+        root.requires,
+        vec!["provider-dep==1.2.3".to_owned()],
+        "the parent requirement must keep pointing at the planned version"
+    );
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_apply_provider_sources_resolves_a_transitive_pypi_download() {
+    // Arrange: a transitive package that resolves its version on a local index
+    // and downloads from a URL template.
+    let server = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"{"files":[{"filename":"provider-dep-1.2.3.tar.gz","url":"https://files.test/provider-dep-1.2.3.tar.gz","hashes":{"sha256":"00"}}]}"#,
+        )]
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    write_package_settings(
+        dir.path(),
+        "provider-dep",
+        &format!(
+            "source:\n  provider: pypi-download\n  index_url: {}/simple/\n  download_url: https://downloads.test/provider-dep-{{version}}.tar.gz\n  download_kind: sdist\n",
+            server.url
+        ),
+    );
+    let packages = vec![
+        planned("root", "1.0.0", &["provider-dep==1.2.3"]),
+        planned("provider-dep", "1.2.3", &[]),
+    ];
+
+    // Act
+    let applied = apply_in(dir.path(), packages, target("cp312"))
+        .await
+        .unwrap();
+
+    // Assert: the plan carries the substituted template URL, no digest, and
+    // the index was consulted for the version.
+    let dep = package_named(&applied, "provider-dep");
+    assert_eq!(
+        dep.sdist_url,
+        "https://downloads.test/provider-dep-1.2.3.tar.gz"
+    );
+    assert!(dep.sdist_sha256.is_empty());
+    assert!(
+        server.requests.lock().unwrap()[0].contains("/simple/provider-dep/"),
+        "the provider index must be queried"
+    );
+}
+
+/// A legacy settings file with `download_source` and `resolver_dist` flags.
+fn legacy_download_settings(
+    server_url: &str,
+    include_sdists: bool,
+    ignore_platform: bool,
+) -> String {
+    format!(
+        "download_source:\n  url: https://downloads.test/provider-dep-${{version}}.tar.gz\nresolver_dist:\n  sdist_server_url: {server_url}/simple/\n  include_sdists: {include_sdists}\n  include_wheels: true\n  ignore_platform: {ignore_platform}\n"
+    )
+}
+
+#[tokio::test]
+async fn test_apply_provider_sources_hides_an_excluded_file_type_from_candidates() {
+    // Arrange: the release is published only as an sdist, but the legacy
+    // settings ask for wheels only.
+    let server = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"{"files":[{"filename":"provider-dep-1.2.3.tar.gz","url":"https://files.test/provider-dep-1.2.3.tar.gz","hashes":{"sha256":"00"}}]}"#,
+        )]
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    write_package_settings(
+        dir.path(),
+        "provider-dep",
+        &legacy_download_settings(&server.url, false, false),
+    );
+    let packages = vec![planned("provider-dep", "1.2.3", &[])];
+
+    // Act
+    let err = apply_in(dir.path(), packages, target("cp312"))
+        .await
+        .unwrap_err();
+
+    // Assert: no visible candidate exists, so the version is unavailable.
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("no release of provider-dep"),
+        "got: {message}"
+    );
+    assert!(
+        message.contains("available versions: none"),
+        "got: {message}"
+    );
+}
+
+#[tokio::test]
+async fn test_apply_provider_sources_admits_a_visible_wheel_candidate() {
+    // Arrange: the same wheel-only visibility, with a platform-independent
+    // wheel published for the version.
+    let server = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"{"files":[{"filename":"provider_dep-1.2.3-py3-none-any.whl","url":"https://files.test/provider_dep-1.2.3-py3-none-any.whl","hashes":{"sha256":"00"}}]}"#,
+        )]
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    write_package_settings(
+        dir.path(),
+        "provider-dep",
+        &legacy_download_settings(&server.url, false, false),
+    );
+    let packages = vec![planned("provider-dep", "1.2.3", &[])];
+
+    // Act
+    let applied = apply_in(dir.path(), packages, target("cp312"))
+        .await
+        .unwrap();
+
+    // Assert
+    assert_eq!(
+        package_named(&applied, "provider-dep").sdist_url,
+        "https://downloads.test/provider-dep-1.2.3.tar.gz"
+    );
+}
+
+#[tokio::test]
+async fn test_apply_provider_sources_is_target_aware_about_wheel_platforms() {
+    // Arrange: the only file is a CPython 3.12 Linux wheel, so candidate
+    // visibility differs between the cp312 and cp314 targets.
+    let page = r#"{"files":[{"filename":"provider_dep-1.2.3-cp312-cp312-linux_x86_64.whl","url":"https://files.test/provider_dep-1.2.3-cp312-cp312-linux_x86_64.whl","hashes":{"sha256":"00"}}]}"#;
+    let server = support::serve(|_| vec![MockResponse::json(page), MockResponse::json(page)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    write_package_settings(
+        dir.path(),
+        "provider-dep",
+        &legacy_download_settings(&server.url, false, false),
+    );
+    let packages = || vec![planned("provider-dep", "1.2.3", &[])];
+
+    // Act: the wheel serves cp312 but not cp314.
+    let cp312 = apply_in(dir.path(), packages(), target("cp312")).await;
+    let cp314 = apply_in(dir.path(), packages(), target("cp314")).await;
+
+    // Assert: one target resolves the provider, the other cannot.
+    assert!(cp312.is_ok(), "cp312 must see its wheel: {cp312:?}");
+    let message = format!("{:#}", cp314.unwrap_err());
+    assert!(
+        message.contains("no release of provider-dep"),
+        "got: {message}"
+    );
+}
+
+#[tokio::test]
+async fn test_apply_provider_sources_admits_another_platform_when_ignored() {
+    // Arrange: the same cp312 Linux wheel, with ignore_platform set.
+    let server = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"{"files":[{"filename":"provider_dep-1.2.3-cp312-cp312-linux_x86_64.whl","url":"https://files.test/provider_dep-1.2.3-cp312-cp312-linux_x86_64.whl","hashes":{"sha256":"00"}}]}"#,
+        )]
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    write_package_settings(
+        dir.path(),
+        "provider-dep",
+        &legacy_download_settings(&server.url, false, true),
+    );
+    let packages = vec![planned("provider-dep", "1.2.3", &[])];
+
+    // Act: ignore_platform makes the wheel visible whatever the target.
+    let applied = apply_in(dir.path(), packages, target("cp314"))
+        .await
+        .unwrap();
+
+    // Assert
+    assert_eq!(
+        package_named(&applied, "provider-dep").sdist_url,
+        "https://downloads.test/provider-dep-1.2.3.tar.gz"
+    );
+}
+
+#[tokio::test]
+async fn test_apply_provider_sources_prefers_the_variant_source_transitively() {
+    // Arrange: a package-level Python-download source and a variant-level git
+    // source. The active `cpu` variant must win for a transitive package.
+    let package_level = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"[{"name":"v9.9.9","target":"abc","commit":{"id":"abc"}}]"#,
+        )]
+    })
+    .await;
+    let variant_level = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"[{"name":"v1.2.3","target":"abc","commit":{"id":"abc"}}]"#,
+        )]
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    write_package_settings(
+        dir.path(),
+        "provider-dep",
+        &format!(
+            "source:\n  provider: gitlab-tag-git\n  project_url: https://gitlab.test/group/package-level\n  api_url: {}\nvariants:\n  cpu:\n    source:\n      provider: gitlab-tag-git\n      project_url: https://gitlab.test/group/variant\n      api_url: {}\n",
+            package_level.url, variant_level.url
+        ),
+    );
+    let packages = vec![planned("provider-dep", "1.2.3", &[])];
+
+    // Act
+    let applied = apply_in(dir.path(), packages, target("cp312"))
+        .await
+        .unwrap();
+
+    // Assert: the variant's project wins and the package-level host is never
+    // consulted.
+    assert_eq!(
+        package_named(&applied, "provider-dep").sdist_url,
+        "git+https://gitlab.test/group/variant@v1.2.3"
+    );
+    assert!(
+        package_level.requests.lock().unwrap().is_empty(),
+        "the shadowed package-level source must not be queried"
+    );
+}
+
+#[tokio::test]
+async fn test_apply_provider_sources_leaves_uv_resolved_packages_unchanged() {
+    // Arrange: a plain package with no settings, and a wheel-only prebuilt
+    // plan entry. The M3 prebuilt tolerance must not regress.
+    let dir = tempfile::tempdir().unwrap();
+    write_package_settings(
+        dir.path(),
+        "prebuilt",
+        "source:\n  provider: pypi-prebuilt\n  index_url: https://wheels.test/simple/\n",
+    );
+    let prebuilt = PlanPackage {
+        name: "prebuilt".to_owned(),
+        version: version("1.0.0"),
+        sdist_url: "https://wheels.test/prebuilt-1.0.0-py3-none-any.whl".to_owned(),
+        sdist_sha256: String::new(),
+        requires: Vec::new(),
+        target: None,
+    };
+    let packages = vec![planned("plain", "1.0.0", &[]), prebuilt];
+
+    // Act
+    let applied = apply_in(dir.path(), packages.clone(), target("cp312"))
+        .await
+        .unwrap();
+
+    // Assert
+    assert_eq!(applied, packages);
+}
+
+#[tokio::test]
+async fn test_apply_provider_sources_fails_a_transitive_not_available_package() {
+    // Arrange
+    let dir = tempfile::tempdir().unwrap();
+    write_package_settings(
+        dir.path(),
+        "provider-dep",
+        "source:\n  provider: not-available\n",
+    );
+    let packages = vec![planned("provider-dep", "1.2.3", &[])];
+
+    // Act
+    let err = apply_in(dir.path(), packages, target("cp312"))
+        .await
+        .unwrap_err();
+
+    // Assert
+    assert!(
+        format!("{err:#}").contains("package provider-dep is not available"),
+        "got: {err:#}"
+    );
+}
+
+/// Hex-encoded SHA-256 of `bytes`.
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[tokio::test]
+async fn test_resolve_applies_a_transitive_provider_end_to_end() {
+    // Arrange: a hermetic index holding `root`, which depends on
+    // `provider-dep`, and a tag provider for `provider-dep`. `uv` resolves the
+    // closure from the index; the plan must then adopt the provider's archive
+    // for the transitive package.
+    let root_wheel = support::wheel_with_requires("root", "1.0.0", &["provider-dep==1.2.3"]);
+    let dep_wheel = support::wheel_with_requires("provider-dep", "1.2.3", &[]);
+    let root_sdist = support::sdist_tar_gz("root", "1.0.0");
+    let dep_sdist = support::sdist_tar_gz("provider-dep", "1.2.3");
+    let base = support::serve_routes(|base| {
+        let root_wheel_name = "root-1.0.0-py3-none-any.whl".to_owned();
+        let root_sdist_name = "root-1.0.0.tar.gz".to_owned();
+        let dep_wheel_name = "provider_dep-1.2.3-py3-none-any.whl".to_owned();
+        let dep_sdist_name = "provider_dep-1.2.3.tar.gz".to_owned();
+        let root_page = support::simple_page(
+            "root",
+            &[
+                (
+                    root_wheel_name.clone(),
+                    format!("{base}/files/{root_wheel_name}"),
+                    sha256_hex(&root_wheel),
+                ),
+                (
+                    root_sdist_name.clone(),
+                    format!("{base}/files/{root_sdist_name}"),
+                    sha256_hex(&root_sdist),
+                ),
+            ],
+        );
+        let dep_page = support::simple_page(
+            "provider-dep",
+            &[
+                (
+                    dep_wheel_name.clone(),
+                    format!("{base}/files/{dep_wheel_name}"),
+                    sha256_hex(&dep_wheel),
+                ),
+                (
+                    dep_sdist_name.clone(),
+                    format!("{base}/files/{dep_sdist_name}"),
+                    sha256_hex(&dep_sdist),
+                ),
+            ],
+        );
+        let empty = serde_json::json!({"meta": {"api-version": "1.0"}, "files": []}).to_string();
+        let mut routes = BTreeMap::new();
+        routes.insert("/simple/".to_owned(), support::Route::json(empty.clone()));
+        routes.insert("/simple".to_owned(), support::Route::json(empty));
+        for prefix in ["/simple/root", "/simple/root/"] {
+            routes.insert(prefix.to_owned(), support::Route::json(root_page.clone()));
+        }
+        for prefix in ["/simple/provider-dep", "/simple/provider-dep/"] {
+            routes.insert(prefix.to_owned(), support::Route::json(dep_page.clone()));
+        }
+        routes.insert(
+            format!("/files/{root_wheel_name}"),
+            support::Route::bytes(root_wheel),
+        );
+        routes.insert(
+            format!("/files/{root_sdist_name}"),
+            support::Route::bytes(root_sdist),
+        );
+        routes.insert(
+            format!("/files/{dep_wheel_name}"),
+            support::Route::bytes(dep_wheel),
+        );
+        routes.insert(
+            format!("/files/{dep_sdist_name}"),
+            support::Route::bytes(dep_sdist),
+        );
+        routes
+    });
+    let tags = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"[{"name":"v1.2.3","target":"abc","commit":{"id":"abc"}}]"#,
+        )]
+    })
+    .await;
+    let settings_dir = tempfile::tempdir().unwrap();
+    write_package_settings(
+        settings_dir.path(),
+        "provider-dep",
+        &format!(
+            "source:\n  provider: gitlab-tag-download\n  project_url: https://gitlab.test/group/repo\n  api_url: {}\n",
+            tags.url
+        ),
+    );
+    let settings = Settings {
+        indexes: vec![IndexConfig {
+            name: "local".to_owned(),
+            url: format!("{base}/simple/"),
+        }],
+        python: "3.12".to_owned(),
+        ..Settings::default()
+    };
+    let work = tempfile::tempdir().unwrap();
+
+    // Act
+    let plan = resolve(
+        &[parse_pin("root==1.0.0").unwrap()],
+        &Constraints::default(),
+        &settings,
+        Some(settings_dir.path()),
+        work.path(),
+    )
+    .await
+    .expect("the transitive provider must be applied at plan time");
+
+    // Assert: the closure is planned from the index, but the transitive
+    // package's source comes from its provider.
+    let dep = package_named(&plan.packages, "provider-dep");
+    assert_eq!(dep.version, version("1.2.3"));
+    assert_eq!(
+        dep.sdist_url,
+        "https://gitlab.test/group/repo/-/archive/v1.2.3/repo-v1.2.3.tar.gz"
+    );
+    assert!(dep.sdist_sha256.is_empty());
+    let root = package_named(&plan.packages, "root");
+    assert_eq!(
+        root.sdist_url,
+        format!("{base}/files/root-1.0.0.tar.gz"),
+        "a package without provider settings keeps its index sdist"
+    );
+    assert_eq!(tags.requests.lock().unwrap().len(), 1);
 }

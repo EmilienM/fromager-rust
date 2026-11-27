@@ -16,7 +16,7 @@ use crate::config::{PackageSettings, Settings, load_package_settings, parse_targ
 use crate::cooldown::{
     self, Cooldown, CooldownContext, CooldownWarnings, ProviderKind, effective_cooldown,
 };
-use crate::index::{IndexClient, UploadTime, parse_files};
+use crate::index::{CandidateVisibility, IndexClient, UploadTime, parse_files_visible};
 use crate::pytarget::PyTarget;
 use crate::requirements::{Constraints, Pin, canonicalize};
 use crate::source::{
@@ -435,6 +435,18 @@ impl TargetSet {
 /// prebuilt may be wheel-only in `uv.lock`; see
 /// [`parse_uv_lock_with_prebuilt`].
 ///
+/// Every package a target's `uv.lock` closure contains also consults its own
+/// per-package settings. A transitive requirement whose package selects its
+/// source at plan time (`pypi-download` or a git tag profile) resolves through
+/// that provider for the target, so the plan carries the provider's
+/// self-contained URL instead of the index sdist; a `not-available` package
+/// fails. The legacy `resolver_dist` include flags decide which index files
+/// are candidates, so a platform-specific wheel may be visible for one target
+/// and not another. The package's `uv`-resolved requirements are kept: the
+/// provider chooses the source, not the dependency set. A package that merely
+/// overrides its index (`pypi-sdist`, `pypi-prebuilt`) still resolves from the
+/// closure, since `uv` continues to own that choice.
+///
 /// Resolution runs once per `(pin, target)`. The ephemeral solver project pins
 /// `requires-python` to the target's `X.Y` version, so uv's universal lock
 /// holds only the packages valid for that interpreter range, and `UV_PYTHON`
@@ -559,6 +571,8 @@ pub async fn resolve(
                 settings_dir.as_deref(),
                 &work_dir,
                 per_package_index,
+                bootstrap_time,
+                &mut warnings,
             )
             .await
             .with_context(|| {
@@ -725,6 +739,32 @@ async fn resolve_download_pin(
     cooldown: Option<Cooldown>,
     warnings: &mut CooldownWarnings,
 ) -> Result<Vec<PlanPackage>> {
+    resolve_download_pin_with_visibility(
+        pin,
+        source,
+        cooldown,
+        warnings,
+        CandidateVisibility::ALL,
+        None,
+    )
+    .await
+}
+
+/// [`resolve_download_pin`] with explicit candidate visibility.
+///
+/// A plan-time transitive resolution passes the package's legacy
+/// `resolver_dist` flags and the Python target, so a version whose files are
+/// all invisible (an excluded file type, or a wheel for another platform) is
+/// not a candidate. The top-level provider path passes [`CandidateVisibility::ALL`]
+/// and no target, keeping its documented "every release visible" behavior.
+async fn resolve_download_pin_with_visibility(
+    pin: &Pin,
+    source: &SourceResolver,
+    cooldown: Option<Cooldown>,
+    warnings: &mut CooldownWarnings,
+    visibility: CandidateVisibility,
+    target: Option<PyTarget>,
+) -> Result<Vec<PlanPackage>> {
     let index_url = source
         .index_url()
         .expect("a pypi-download profile carries an index_url");
@@ -734,7 +774,7 @@ async fn resolve_download_pin(
         .fetch_project_page(index_url, &canonical)
         .await?
         .with_context(|| format!("project {canonical} was not found on {index_url}"))?;
-    let files = parse_files(&body, &canonical)?;
+    let files = parse_files_visible(&body, &canonical, visibility, target)?;
     if !files.iter().any(|file| file.version == pin.version) {
         let mut versions: Vec<Version> = files.iter().map(|file| file.version.clone()).collect();
         versions.sort();
@@ -899,6 +939,10 @@ async fn resolve_git_pin(
 /// `multi_target` only name the solver directory. `settings_dir` and the active
 /// variant decide which lock packages are prebuilt and may therefore be
 /// wheel-only.
+///
+/// After the target's reachable closure is known, each package consults its own
+/// settings through [`apply_provider_sources_with`], so a transitive package
+/// with a plan-time provider adopts that provider's source URL.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_pin(
     pin: &Pin,
@@ -910,6 +954,8 @@ async fn resolve_pin(
     settings_dir: Option<&Path>,
     work_dir: &Path,
     per_package_index: Option<&str>,
+    bootstrap_time: UploadTime,
+    warnings: &mut CooldownWarnings,
 ) -> Result<Vec<PlanPackage>> {
     let dir_name = if multi_target {
         format!("{index}-{}-{}-{}", pin.name, pin.version, target)
@@ -935,7 +981,181 @@ async fn resolve_pin(
         .with_context(|| format!("reading {}", lock_path.display()))?;
     let prebuilt = prebuilt_packages(&lock_text, settings_dir, &settings.variant)?;
     let packages = lock_packages_for_target(&lock_text, target, &prebuilt)?;
-    retain_reachable(packages, std::slice::from_ref(pin))
+    let packages = retain_reachable(packages, std::slice::from_ref(pin))?;
+    apply_provider_sources_with(
+        packages,
+        target,
+        settings,
+        settings_dir,
+        bootstrap_time,
+        warnings,
+    )
+    .await
+}
+
+/// Resolve the plan-time source provider of every package in `packages`.
+///
+/// This is the seam [`resolve`] uses after a target's `uv` closure is known,
+/// and it is public so the provider paths can be exercised without running
+/// `uv`. A package whose effective source selects its own version
+/// (`pypi-download` or a git tag profile) adopts the provider's
+/// self-contained URL and empty digest; a `not-available` package fails. A
+/// package that resolves through `uv` (`pypi-sdist`, `pypi-prebuilt`, or the
+/// default) is returned unchanged.
+///
+/// The version is the one `uv` resolved: `uv` owns version selection in this
+/// architecture, so the provider validates that version against its own
+/// candidates and supplies the source. The legacy `resolver_dist` include flags
+/// decide which index files are candidates for `target`, so the same package
+/// can resolve differently per target. The package's `requires` are kept
+/// because `uv` resolved them from the closure, not from the provider's tree.
+pub async fn apply_provider_sources(
+    packages: Vec<PlanPackage>,
+    target: PyTarget,
+    settings: &Settings,
+    settings_dir: Option<&Path>,
+    bootstrap_time: UploadTime,
+) -> Result<Vec<PlanPackage>> {
+    let mut warnings = CooldownWarnings::default();
+    apply_provider_sources_with(
+        packages,
+        target,
+        settings,
+        settings_dir,
+        bootstrap_time,
+        &mut warnings,
+    )
+    .await
+}
+
+/// Shared implementation of [`apply_provider_sources`] with run-scoped
+/// warnings.
+async fn apply_provider_sources_with(
+    packages: Vec<PlanPackage>,
+    target: PyTarget,
+    settings: &Settings,
+    settings_dir: Option<&Path>,
+    bootstrap_time: UploadTime,
+    warnings: &mut CooldownWarnings,
+) -> Result<Vec<PlanPackage>> {
+    let mut resolved = Vec::with_capacity(packages.len());
+    for package in packages {
+        let canonical = canonicalize(&package.name);
+        let package_settings = match settings_dir {
+            Some(dir) => load_package_settings(dir, &canonical)?,
+            None => PackageSettings::default(),
+        };
+        let source = effective_source(&package_settings, &settings.variant);
+        source
+            .ensure_available(&canonical)
+            .with_context(|| format!("resolving the source of {canonical}"))?;
+        let provider = match &source {
+            SourceResolver::PypiDownload { .. }
+            | SourceResolver::GithubTagGit { .. }
+            | SourceResolver::GithubTagDownload { .. }
+            | SourceResolver::GitlabTagGit { .. }
+            | SourceResolver::GitlabTagDownload { .. } => Some(
+                resolve_package_provider(
+                    &package,
+                    &source,
+                    &package_settings,
+                    target,
+                    settings,
+                    bootstrap_time,
+                    warnings,
+                )
+                .await
+                .with_context(|| {
+                    format!("resolving the source of {canonical} for target {target}")
+                })?,
+            ),
+            SourceResolver::PypiSdist { .. }
+            | SourceResolver::PypiPrebuilt { .. }
+            | SourceResolver::NotAvailable {} => None,
+        };
+        match provider {
+            Some((url, sha256)) => resolved.push(PlanPackage {
+                // The plan keeps uv's version and requirements: the provider
+                // chose the source, not the dependency set.
+                sdist_url: url,
+                sdist_sha256: sha256,
+                ..package
+            }),
+            None => resolved.push(package),
+        }
+    }
+    Ok(resolved)
+}
+
+/// Resolve one package through its plan-time provider.
+///
+/// Returns the provider's self-contained download URL and digest (empty for
+/// every plan-time provider, since neither a tag API nor a URL template
+/// publishes one).
+async fn resolve_package_provider(
+    package: &PlanPackage,
+    source: &SourceResolver,
+    package_settings: &PackageSettings,
+    target: PyTarget,
+    settings: &Settings,
+    bootstrap_time: UploadTime,
+    warnings: &mut CooldownWarnings,
+) -> Result<(String, String)> {
+    let canonical = canonicalize(&package.name);
+    let pin = Pin {
+        name: canonical.clone(),
+        version: package.version.clone(),
+    };
+    // A transitive requirement is never exempt from the cooldown, unlike a
+    // top-level exact `==` pin.
+    let requirement = pin_requirement(&pin)?;
+    let cooldown = effective_cooldown(
+        &requirement,
+        false,
+        settings.min_release_age,
+        bootstrap_time,
+        package_settings,
+        &settings.variant,
+    );
+    let sub_plan = if matches!(source, SourceResolver::PypiDownload { .. }) {
+        let visibility = candidate_visibility(package_settings);
+        resolve_download_pin_with_visibility(
+            &pin,
+            source,
+            cooldown,
+            warnings,
+            visibility,
+            Some(target),
+        )
+        .await?
+    } else {
+        let lister = TagLister::for_resolver(source)
+            .with_context(|| format!("configuring the tag lister for {canonical}"))?
+            .with_context(|| format!("provider `{}` is not a tag provider", source.provider()))?;
+        resolve_git_pin(&pin, source, &lister, cooldown, warnings).await?
+    };
+    let resolved = sub_plan
+        .into_iter()
+        .next()
+        .with_context(|| format!("the provider of {canonical} resolved no package"))?;
+    Ok((resolved.sdist_url, resolved.sdist_sha256))
+}
+
+/// The candidate visibility a package's legacy `resolver_dist` requests.
+///
+/// An explicit provider profile carries no legacy flags and sees every release,
+/// matching the `pypi-download` profile's documented behavior. A package with a
+/// `resolver_dist` uses its include flags, so a legacy `download_source` and
+/// `resolver_dist` pair resolves the same versions fromager would.
+fn candidate_visibility(package: &PackageSettings) -> CandidateVisibility {
+    match &package.resolver_dist {
+        Some(resolver) => CandidateVisibility::new(
+            resolver.include_sdists,
+            resolver.include_wheels,
+            resolver.ignore_platform,
+        ),
+        None => CandidateVisibility::ALL,
+    }
 }
 
 /// Convert a `uv.lock` into plan packages evaluated for one Python target.
@@ -2172,6 +2392,51 @@ sdist = { url = "https://files.test/bar-1.0.tar.gz", hash = "sha256:cc" }
                 ("root".to_owned(), "1.0".to_owned(), Some(target("cp314"))),
                 ("foo".to_owned(), "1.0".to_owned(), Some(target("cp312"))),
                 ("bar".to_owned(), "1.0".to_owned(), Some(target("cp314"))),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_merge_targets_marks_provider_versions_divergent_per_target() {
+        // Arrange: `uv` picks a different version of a provider-resolved
+        // package per target (a marker-dependent requirement), and the
+        // provider yields the matching archive URL for each.
+        let provider_entry = |package_version: &str, target_tag: &str| PlanPackage {
+            name: "provider-dep".to_owned(),
+            version: package_version.parse().unwrap(),
+            sdist_url: format!(
+                "https://gitlab.test/group/repo/-/archive/v{package_version}/repo-v{package_version}.tar.gz@{target_tag}"
+            ),
+            sdist_sha256: String::new(),
+            requires: Vec::new(),
+            target: None,
+        };
+        let per_target = vec![
+            (target("cp312"), vec![provider_entry("1.2.3", "cp312")]),
+            (target("cp314"), vec![provider_entry("1.3.0", "cp314")]),
+        ];
+
+        // Act
+        let merged = merge_targets(per_target);
+
+        // Assert: each target keeps its own provider entry, keyed with the
+        // target like any other divergent package.
+        assert_eq!(merged.len(), 2);
+        let entries: Vec<(Option<PyTarget>, &str)> = merged
+            .iter()
+            .map(|package| (package.target, package.sdist_url.as_str()))
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                (
+                    Some(target("cp312")),
+                    "https://gitlab.test/group/repo/-/archive/v1.2.3/repo-v1.2.3.tar.gz@cp312"
+                ),
+                (
+                    Some(target("cp314")),
+                    "https://gitlab.test/group/repo/-/archive/v1.3.0/repo-v1.3.0.tar.gz@cp314"
+                ),
             ]
         );
     }

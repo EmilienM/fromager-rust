@@ -5,9 +5,9 @@ use std::fs;
 use std::path::Path;
 
 use fromager_core::index::{
-    IndexFile, UploadTime, VersionRow, parse_files, rows_to_json, select_cached_wheel,
-    select_prebuilt_wheel, select_prebuilt_wheel_for_target, select_prebuilt_wheel_with_cooldown,
-    select_sdist, version_rows, version_rows_with_cooldown,
+    CandidateVisibility, IndexFile, UploadTime, VersionRow, parse_files, parse_files_visible,
+    rows_to_json, select_cached_wheel, select_prebuilt_wheel, select_prebuilt_wheel_for_target,
+    select_prebuilt_wheel_with_cooldown, select_sdist, version_rows, version_rows_with_cooldown,
 };
 use fromager_core::pytarget::PyTarget;
 use fromager_core::requirements::canonicalize;
@@ -1010,4 +1010,50 @@ fn test_select_cached_wheel_accepts_a_pure_wheel_for_a_later_target() {
             .filename,
         "stub_pkg-1.0.0-0-py3-none-any.whl"
     );
+}
+
+#[test]
+fn test_parse_files_visible_filters_by_file_type_and_platform() {
+    // Arrange: one version published as an sdist and as an interpreter- and
+    // platform-specific wheel.
+    let body = serde_json::json!({
+        "meta": {"api-version": "1.0"},
+        "files": [
+            {"filename": "demo-1.0.0.tar.gz", "url": "https://files.test/demo-1.0.0.tar.gz", "hashes": {"sha256": "aa"}},
+            {"filename": "demo-1.0.0-cp312-cp312-linux_x86_64.whl", "url": "https://files.test/demo-1.0.0-cp312-cp312-linux_x86_64.whl", "hashes": {"sha256": "bb"}},
+        ],
+    })
+    .to_string();
+
+    // Act: wheels only, platform-checked for cp312 and cp314.
+    let wheels_for = |target| {
+        parse_files_visible(
+            &body,
+            "demo",
+            CandidateVisibility::new(false, true, false),
+            Some(target),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|file| file.filename)
+        .collect::<Vec<String>>()
+    };
+    let cp312 = wheels_for(cp312());
+    let cp314 = wheels_for(PyTarget::parse("cp314").unwrap());
+
+    // Assert: the sdist is excluded, and only cp312 sees its wheel.
+    assert_eq!(cp312, vec!["demo-1.0.0-cp312-cp312-linux_x86_64.whl"]);
+    assert!(cp314.is_empty());
+
+    // Act: ignoring the platform admits the same wheel for cp314.
+    let ignored = parse_files_visible(
+        &body,
+        "demo",
+        CandidateVisibility::new(false, true, true),
+        Some(PyTarget::parse("cp314").unwrap()),
+    )
+    .unwrap();
+
+    // Assert
+    assert_eq!(ignored.len(), 1);
 }

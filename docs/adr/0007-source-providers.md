@@ -97,6 +97,23 @@ package-level `source:`; with neither set, the legacy settings map onto a
 provider; with no legacy source settings, behavior is the default
 `pypi-sdist`.
 
+**Plan-time provider awareness.** Every package in a target's `uv` closure
+consults its own per-package settings, not just top-level pins. A transitive
+package whose effective source selects its own version (`pypi-download` or a
+git tag profile) adopts that provider's self-contained URL and empty digest; a
+`not-available` package fails at plan time. `uv` still chooses the version, so
+the provider validates the version `uv` resolved against its own candidates and
+supplies the source, and the package keeps the requirements `uv` resolved for
+it. The legacy `resolver_dist` `include_sdists`/`include_wheels`/
+`ignore_platform` flags decide which index files are candidates, so a
+platform-specific wheel can be visible for one target and not another; an
+explicit provider profile carries no legacy flags and sees every release, as
+before. A package that only overrides its index (`pypi-sdist`, `pypi-prebuilt`)
+is unchanged, because `uv` still owns that choice. Resolution runs per target,
+so a package that resolves differently per target (a marker-selected version,
+or a platform-dependent candidate) becomes a divergent
+`name==version@target` entry like any other.
+
 **Legacy surface.** The fondue corpus is entirely legacy, so the adapter
 parses `download_source {url, destination_filename}`, `resolver_dist
 {sdist_server_url, include_sdists, include_wheels, ignore_platform,
@@ -107,9 +124,11 @@ and `variants.<name>.env`. `download_source.url` maps to `pypi-download`
 `pypi-sdist` with its index and cooldown overrides. An explicit `source:` is
 mutually exclusive with the legacy source fields at either level, and the
 conflict fails at load time. A legacy `download_source.url` maps onto
-`pypi-download`, so it resolves on its index with every release visible; the
-`include_sdists`/`include_wheels`/`ignore_platform` flags are carried for the
-other PyPI profiles, which still resolve versions with `uv`.
+`pypi-download`, so it resolves on its index with every release visible when no
+`resolver_dist` is present; for a transitive package, a present
+`resolver_dist`'s `include_sdists`/`include_wheels`/`ignore_platform` flags
+decide which index files are candidates. A top-level provider pin keeps
+resolving with every release visible, as in M3.
 
 **Corpus compatibility.** Beyond the source fields, the fondue corpus uses
 four settings the M3 model accepts explicitly:
@@ -133,9 +152,9 @@ four settings the M3 model accepts explicitly:
 
 A `destination_filename` template may download an archive under another
 distribution's name (the tensorflow/`tensorflow_cpu` shape); prepare records
-the actual file name in `build-meta`, and finish collects it. A git or
-`pypi-download` pin still resolves without its transitive requirements, and
-now logs `requirements of <name> are not resolved from its source; its
+the actual file name in `build-meta`, and finish collects it. A top-level git
+or `pypi-download` pin still resolves without its transitive requirements, and
+logs `requirements of <name> are not resolved from its source; its
 dependencies must be planned separately` so the gap is visible in the run
 log.
 
@@ -176,23 +195,33 @@ reference time is the command-run instant, and its statuses are `""` (no
 cooldown), `skipped` (provider cannot report timestamps), `blocked` (missing
 timestamp on a capable provider, or too new), and `available`.
 
-**Divergences for M3.**
+**Divergences and remaining scope (M3-M4).**
 
-- Provider settings apply to top-level pins and to the provider paths. A
-  provider-configured package that appears only inside another pin's `uv`
-  closure still resolves from that closure, so a `pypi-download` or git
-  profile makes prepare fail loudly ("the download of X is configured as ...,
-  but the plan records ..."); pin it top-level as the workaround. Plan-stage
-  provider awareness for transitive requirements, which also subsumes the
-  legacy `include_sdists`/`include_wheels` inertness, is M4 work.
+- The pre-M4 top-level workaround is gone: a provider-configured package that
+  appears only inside another pin's `uv` closure now resolves through its
+  provider at plan time, so prepare no longer rejects a plan that records the
+  index URL for it.
+- Provider-package transitive-OUT remains out of scope. A top-level git or
+  `pypi-download` pin still bypasses `uv` and carries no resolved
+  requirements, so its own dependencies must be planned separately. M4's
+  plan-time awareness covers transitive-INTO-provider (a dependency whose own
+  settings select a provider); it does not resolve the requirements of a
+  provider-sourced package.
+- A transitive package that only overrides its index (legacy
+  `resolver_dist.sdist_server_url` with `pypi-sdist`, or a prebuilt private
+  `wheel_server_url`) still resolves from the `uv` closure, because `uv`
+  continues to own version selection. Only version-selecting providers
+  (`pypi-download`, git tags) are applied at plan time for a transitive
+  package.
 - Every CLI pin is a top-level exact `==` pin, so the exemption makes the
-  plan-time cooldown `None` for all of them; the provider filters are wired
-  and tested with a non-exempt cooldown but are dormant until the CLI accepts
-  ranges or provider resolution reaches a transitive requirement.
-- Transitive versions that `uv` resolves are not cooldown-checked: `uv lock`
-  exposes the chosen version, not per-candidate upload times. fromager applies
-  the check inside its resolver provider, which owns candidate selection; our
-  architecture gives that role to `uv`. This is the explicit M3 gap.
+  plan-time cooldown `None` for all of them. Transitive provider resolution is
+  not exempt: the effective cooldown is applied to the provider's candidates.
+- Transitive versions that `uv` resolves for packages without a provider are
+  not cooldown-checked: `uv lock` exposes the chosen version, not per-candidate
+  upload times. fromager applies the check inside its resolver provider, which
+  owns candidate selection; our architecture gives that role to `uv`. This is
+  the explicit M3 gap; a provider-resolved transitive package is checked
+  against that provider's candidates.
 - A prebuilt wheel is staged at prepare time from the plan's version, which
   came from an exempt top-level pin; prepare passes no cooldown. The
   cooldown-aware selector is in place for a future non-exempt requirement.

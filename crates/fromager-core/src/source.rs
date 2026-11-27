@@ -735,8 +735,9 @@ pub fn effective_source(package: &PackageSettings, variant: &str) -> SourceResol
 /// - a `resolver_dist` that only overrides the index or the cooldown becomes
 ///   the default `pypi-sdist` with those overrides.
 ///
-/// `include_sdists` and `include_wheels` are carried for corpus compatibility;
-/// M3 resolves versions with `uv`, so they do not select a provider here.
+/// `include_sdists`, `include_wheels`, and `ignore_platform` do not select a
+/// provider here; plan-time provider resolution reads them from the package's
+/// `resolver_dist` to decide which index files are candidates.
 fn legacy_source(package: &PackageSettings, variant: &str) -> Option<SourceResolver> {
     let variant_settings = package.variants.get(variant);
     let pre_built = variant_settings

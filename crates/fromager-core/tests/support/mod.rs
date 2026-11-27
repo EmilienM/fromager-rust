@@ -5,10 +5,13 @@
 
 #![allow(dead_code)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener as SyncTcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -245,4 +248,158 @@ pub fn seeded_repo_with_submodule(root: &Path, tag: &str) -> PathBuf {
     git(&seed, &["tag", tag]);
     git(&seed, &["push", "origin", "main", "--tags"]);
     bare
+}
+
+/// One route of the path-mapped hermetic index.
+pub struct Route {
+    /// Content type the response declares.
+    pub content_type: &'static str,
+    /// Response body.
+    pub body: Vec<u8>,
+}
+
+impl Route {
+    /// A JSON route, used for PEP 691 simple pages.
+    pub fn json(body: impl Into<String>) -> Self {
+        Self {
+            content_type: "application/vnd.pypi.simple.v1+json",
+            body: body.into().into_bytes(),
+        }
+    }
+
+    /// A binary route, used for distribution files.
+    pub fn bytes(body: Vec<u8>) -> Self {
+        Self {
+            content_type: "application/octet-stream",
+            body,
+        }
+    }
+}
+
+/// Serve `routes` on a synchronous, threaded loopback server.
+///
+/// Unlike [`serve`], the response is keyed by request path rather than consumed
+/// in request order, so a client such as `uv` may request pages and files in
+/// any order. Returns the base URL, without a trailing slash.
+pub fn serve_routes<F>(build: F) -> String
+where
+    F: FnOnce(&str) -> BTreeMap<String, Route>,
+{
+    let listener = SyncTcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let routes = build(&base);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            handle_route(stream, &routes);
+        }
+    });
+    base
+}
+
+/// Answer one request from `routes`, ignoring the method.
+fn handle_route(mut stream: TcpStream, routes: &BTreeMap<String, Route>) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() {
+        return;
+    }
+    loop {
+        let mut header = String::new();
+        match reader.read_line(&mut header) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if header == "\r\n" => break,
+            Ok(_) => {}
+        }
+    }
+    let target = request_line.split_whitespace().nth(1).unwrap_or("/");
+    let path = target.split('?').next().unwrap_or("/");
+    let (status, content_type, body) = match routes.get(path) {
+        Some(route) => ("200 OK", route.content_type, route.body.clone()),
+        None => ("404 Not Found", "text/plain", b"not found".to_vec()),
+    };
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&body);
+    let _ = stream.flush();
+}
+
+/// Render a PEP 691 simple page from `(filename, url, sha256)` triples.
+pub fn simple_page(name: &str, files: &[(String, String, String)]) -> String {
+    let files: Vec<serde_json::Value> = files
+        .iter()
+        .map(|(filename, url, sha256)| {
+            serde_json::json!({
+                "filename": filename,
+                "url": url,
+                "hashes": {"sha256": sha256},
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "meta": {"api-version": "1.0"},
+        "name": name,
+        "files": files,
+    })
+    .to_string()
+}
+
+/// Build minimal wheel bytes for `name` at `version` with `Requires-Dist`
+/// entries.
+pub fn wheel_with_requires(name: &str, version: &str, requires: &[&str]) -> Vec<u8> {
+    let module = name.replace('-', "_");
+    let dist_info = format!("{module}-{version}.dist-info");
+    let mut buffer = Vec::new();
+    {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buffer));
+        let options = zip::write::SimpleFileOptions::default();
+        writer
+            .start_file(format!("{module}/__init__.py"), options)
+            .unwrap();
+        writer.write_all(b"").unwrap();
+        writer
+            .start_file(format!("{dist_info}/METADATA"), options)
+            .unwrap();
+        let mut metadata = format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n");
+        for requirement in requires {
+            metadata.push_str(&format!("Requires-Dist: {requirement}\n"));
+        }
+        writer.write_all(metadata.as_bytes()).unwrap();
+        writer
+            .start_file(format!("{dist_info}/WHEEL"), options)
+            .unwrap();
+        writer
+            .write_all(b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+            .unwrap();
+        writer
+            .start_file(format!("{dist_info}/RECORD"), options)
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    buffer
+}
+
+/// Build a minimal gzipped source archive carrying only a `pyproject.toml`.
+pub fn sdist_tar_gz(name: &str, version: &str) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    let module = name.replace('-', "_");
+    let contents = format!("[project]\nname = \"{name}\"\nversion = \"{version}\"\n");
+    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    let mut header = tar::Header::new_gnu();
+    header.set_size(contents.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder
+        .append_data(
+            &mut header,
+            format!("{module}-{version}/pyproject.toml"),
+            contents.as_bytes(),
+        )
+        .unwrap();
+    builder.into_inner().unwrap().finish().unwrap()
 }

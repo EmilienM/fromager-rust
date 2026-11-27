@@ -194,8 +194,10 @@ impl DownloadSource {
 /// Legacy `resolver_dist` settings controlling which index versions resolve
 /// from.
 ///
-/// The inclusion and platform flags are modeled for corpus compatibility; M3
-/// version resolution is driven by `uv`, so they are not applied yet.
+/// The inclusion and platform flags decide which index files are candidates
+/// when plan-time provider resolution selects a version; `uv`-resolved
+/// versions (the default `pypi-sdist` and `pypi-prebuilt`) are not filtered by
+/// them.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ResolverDist {
