@@ -13,7 +13,7 @@ use fromager_core::finish::finish;
 use fromager_core::fndcompat::{WHEELS_DOWNLOADS_DIR, WheelCache, finish_fromager_layout};
 use fromager_core::graph::{BuildGraph, GRAPH_FILE};
 use fromager_core::index::{IndexClient, UploadTime, VersionRow, rows_to_json, version_rows};
-use fromager_core::plan::{Plan, resolve, verify_uv, write_plan};
+use fromager_core::plan::{Plan, resolve, write_plan};
 use fromager_core::prepare::{prepare, prepare_with_cache};
 use fromager_core::requirements::{Constraints, Pin, canonicalize, load_constraints, parse_pin};
 
@@ -394,7 +394,14 @@ async fn run_plan(args: PlanArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
     let constraints = load_constraints(&global.constraints(&args.constraints))?;
     let pins = parse_pins(&args.pins)?;
 
-    let plan = plan_stage(&pins, &constraints, &settings, &args.work_dir).await?;
+    let plan = plan_stage(
+        &pins,
+        &constraints,
+        &settings,
+        settings_dir.as_deref(),
+        &args.work_dir,
+    )
+    .await?;
     for package in &plan.packages {
         println!("{}=={}", package.name, package.version);
     }
@@ -504,7 +511,14 @@ async fn run_pipeline(args: RunArgs, global: &GlobalArgs) -> Result<BuildOutcome
     let constraints = load_constraints(&global.constraints(&args.constraints))?;
     let pins = parse_pins(&args.pins)?;
 
-    let plan = plan_stage(&pins, &constraints, &settings, &args.work_dir).await?;
+    let plan = plan_stage(
+        &pins,
+        &constraints,
+        &settings,
+        settings_dir.as_deref(),
+        &args.work_dir,
+    )
+    .await?;
     println!("plan: {} packages", plan.packages.len());
 
     prepare(
@@ -562,7 +576,14 @@ async fn run_bootstrap(args: BootstrapArgs, global: &GlobalArgs) -> Result<Build
     let constraints = load_constraints(&global.constraints_files)?;
     let pins = parse_pins(&args.pins)?;
 
-    let plan = plan_stage(&pins, &constraints, &settings, &args.work_dir).await?;
+    let plan = plan_stage(
+        &pins,
+        &constraints,
+        &settings,
+        settings_dir.as_deref(),
+        &args.work_dir,
+    )
+    .await?;
     println!("plan: {} packages", plan.packages.len());
 
     prepare_with_cache(
@@ -609,10 +630,10 @@ async fn plan_stage(
     pins: &[Pin],
     constraints: &Constraints,
     settings: &Settings,
+    settings_dir: Option<&Path>,
     work_dir: &Path,
 ) -> Result<Plan> {
-    verify_uv().await?;
-    let plan = resolve(pins, constraints, settings, work_dir).await?;
+    let plan = resolve(pins, constraints, settings, settings_dir, work_dir).await?;
     write_plan(&plan, &work_dir.join("plan.lock"))?;
     BuildGraph::from_plan_with_pins(&plan, pins)?.write_graph(&work_dir.join(GRAPH_FILE))?;
     Ok(plan)

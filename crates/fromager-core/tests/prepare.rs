@@ -193,14 +193,17 @@ fn archive_request() -> SourceRequest {
         index_url: None,
         download_url: None,
         destination_filename: None,
+        git_project_url: None,
+        unverified_download: false,
+        download_host: None,
     }
 }
 
 #[tokio::test]
-async fn test_stage_source_reports_git_checkout_not_implemented() {
-    // Arrange: a self-contained git URL.
+async fn test_stage_source_rejects_a_git_url_without_a_tag() {
+    // Arrange: a git URL whose tag is missing fails before any clone.
     let work = tempfile::tempdir().unwrap();
-    let package = planned_package("git+https://github.com/org/repo@refs/tags/v1.0.0");
+    let package = planned_package("git+https://github.com/org/repo");
     let source_dir = work.path().join("sources/demo-1.0.0");
     let request = SourceRequest {
         kind: SourceKind::GitCheckout,
@@ -210,14 +213,10 @@ async fn test_stage_source_reports_git_checkout_not_implemented() {
     // Act
     let err = stage_source(work.path(), &package, &source_dir, &request)
         .await
-        .expect_err("git checkouts land in a later task");
+        .expect_err("a git URL without a tag must be rejected");
 
-    // Assert: the error is actionable and names the unsupported kind.
-    let message = format!("{err:#}");
-    assert!(
-        message.contains("git checkout") && message.contains("not implemented"),
-        "got: {message}"
-    );
+    // Assert
+    assert!(format!("{err:#}").contains("tag"), "got: {err:#}");
 }
 
 #[tokio::test]
@@ -555,4 +554,144 @@ async fn test_prepare_keeps_an_existing_wheel_when_the_refresh_fails() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(leftovers, vec![std::ffi::OsString::from(filename)]);
+}
+
+/// Build a gzip-compressed tar archive with one top-level directory.
+fn tar_gz_tree(root: &str, files: &[(&str, &str)]) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    for (name, contents) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(contents.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, format!("{root}/{name}"), contents.as_bytes())
+            .unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+#[tokio::test]
+async fn test_stage_tag_archive_saves_a_canonical_file_name() {
+    // Arrange: a GitHub-style tarball URL without an archive extension.
+    let dir = tempfile::tempdir().unwrap();
+    let archive = tar_gz_tree(
+        "demo-1.0.0",
+        &[("pyproject.toml", "[build-system]\nrequires = []\n")],
+    );
+    let base = serve_base(archive).await;
+    let host = base.strip_prefix("http://").unwrap().to_owned();
+    let package = PlanPackage {
+        name: "demo".to_owned(),
+        version: "1.0.0".parse().unwrap(),
+        sdist_url: format!("{base}/repos/org/repo/tarball/v1.0.0"),
+        sdist_sha256: String::new(),
+        requires: Vec::new(),
+    };
+    let request = SourceRequest {
+        kind: SourceKind::Tarball,
+        index_url: None,
+        download_url: None,
+        destination_filename: None,
+        git_project_url: None,
+        unverified_download: true,
+        download_host: Some(host),
+    };
+    let source_dir = dir.path().join("sources/demo-1.0.0");
+    fs::create_dir_all(source_dir.parent().unwrap()).unwrap();
+
+    // Act
+    let downloaded = stage_source(dir.path(), &package, &source_dir, &request)
+        .await
+        .unwrap();
+
+    // Assert: the file name is derived from the plan, never from the URL, and
+    // the archive is unpacked.
+    assert_eq!(downloaded.path, dir.path().join("sdists/demo-1.0.0.tar.gz"));
+    assert!(downloaded.path.exists());
+    assert_eq!(downloaded.kind, SourceKind::Tarball);
+    assert!(source_dir.join("pyproject.toml").exists());
+}
+
+#[tokio::test]
+async fn test_stage_tag_archive_rejects_a_foreign_host() {
+    // Arrange: a tampered plan names another host for an unverified archive.
+    let dir = tempfile::tempdir().unwrap();
+    let package = PlanPackage {
+        name: "demo".to_owned(),
+        version: "1.0.0".parse().unwrap(),
+        sdist_url: "https://evil.test/repos/org/repo/tarball/v1.0.0".to_owned(),
+        sdist_sha256: String::new(),
+        requires: Vec::new(),
+    };
+    let request = SourceRequest {
+        kind: SourceKind::Tarball,
+        index_url: None,
+        download_url: None,
+        destination_filename: None,
+        git_project_url: None,
+        unverified_download: true,
+        download_host: Some("api.github.com".to_owned()),
+    };
+
+    // Act
+    let err = stage_source(dir.path(), &package, &dir.path().join("source"), &request)
+        .await
+        .unwrap_err();
+
+    // Assert: the host is rejected before any download.
+    let message = format!("{err:#}");
+    assert!(message.contains("evil.test"), "got: {message}");
+    assert!(message.contains("api.github.com"), "got: {message}");
+    assert!(
+        !dir.path().join("sdists/demo-1.0.0.tar.gz").exists(),
+        "nothing may be downloaded"
+    );
+}
+
+#[tokio::test]
+async fn test_prepare_rejects_a_tampered_tag_archive_host() {
+    // Arrange: a settings file selecting a GitLab tag download, and a plan
+    // whose no-digest URL points at a foreign host.
+    let work = tempfile::tempdir().unwrap();
+    let settings_dir = tempfile::tempdir().unwrap();
+    let plan = Plan {
+        variant: "cpu".to_owned(),
+        mode: PlanMode::PerPackage,
+        packages: vec![PlanPackage {
+            name: "demo".to_owned(),
+            version: "1.0.0".parse::<Version>().unwrap(),
+            sdist_url: "https://evil.test/archive.tar.gz".to_owned(),
+            sdist_sha256: String::new(),
+            requires: Vec::new(),
+        }],
+    };
+    write_plan(&plan, &work.path().join("plan.lock")).unwrap();
+    fs::write(
+        settings_dir.path().join("demo.yaml"),
+        "source:\n  provider: gitlab-tag-download\n  project_url: https://gitlab.test/group/repo\n",
+    )
+    .unwrap();
+
+    // Act
+    let err = prepare(
+        work.path(),
+        &Settings::default(),
+        Some(settings_dir.path()),
+        None,
+    )
+    .await
+    .unwrap_err();
+
+    // Assert: the provider host check rejects the plan before downloading.
+    let message = format!("{err:#}");
+    assert!(message.contains("evil.test"), "got: {message}");
+    assert!(message.contains("gitlab.test"), "got: {message}");
+    assert!(
+        !work.path().join("sdists/demo-1.0.0.tar.gz").exists(),
+        "nothing may be downloaded"
+    );
 }

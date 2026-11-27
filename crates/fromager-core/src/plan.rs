@@ -12,8 +12,10 @@ use pep508_rs::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::config::Settings;
+use crate::config::{PackageSettings, Settings, load_package_settings};
 use crate::requirements::{Constraints, Pin, canonicalize};
+use crate::source::{SourceResolver, effective_source};
+use crate::tag::{TagLister, candidate_for_version, gitlab_archive_url, validate_tag_name};
 use crate::uv::{UV_CACHE_DIR, filtered_parent_env, uv_env};
 
 /// uv.lock format version this build understands.
@@ -95,14 +97,28 @@ pub fn read_plan(path: &Path) -> Result<Plan> {
 /// merged: packages are keyed by canonical name and version, so a shared
 /// closure package appears once while two pinned versions of one distribution
 /// both survive.
+///
+/// A pin whose effective source is a git tag profile bypasses uv: its version
+/// is matched against the provider's tag list and the plan carries the
+/// self-contained `git+...@{tag}` or archive URL. Such a package has no
+/// resolved requirements of its own; a transitive dependency of a git-sourced
+/// package is not planned here.
 pub async fn resolve(
     pins: &[Pin],
     constraints: &Constraints,
     settings: &Settings,
+    settings_dir: Option<&Path>,
     work_dir: &Path,
 ) -> Result<Plan> {
     let work_dir = std::path::absolute(work_dir)
         .with_context(|| format!("resolving work directory {}", work_dir.display()))?;
+    let settings_dir = match settings_dir {
+        Some(dir) => Some(
+            std::path::absolute(dir)
+                .with_context(|| format!("resolving settings directory {}", dir.display()))?,
+        ),
+        None => None,
+    };
     for pin in pins {
         ensure!(
             constraints.allows(&pin.name, &pin.version),
@@ -111,16 +127,34 @@ pub async fn resolve(
             pin.version
         );
     }
-    verify_uv().await?;
 
     let cache_dir = work_dir.join(UV_CACHE_DIR);
     fs::create_dir_all(&cache_dir)
         .with_context(|| format!("creating uv cache directory {}", cache_dir.display()))?;
+    let mut uv_verified = false;
     let mut sub_plans = Vec::with_capacity(pins.len());
     for (index, pin) in pins.iter().enumerate() {
-        let sub_plan = resolve_pin(pin, index, constraints, settings, &work_dir)
-            .await
-            .with_context(|| format!("resolving pin {}=={}", pin.name, pin.version))?;
+        let canonical = canonicalize(&pin.name);
+        let package_settings = match &settings_dir {
+            Some(dir) => load_package_settings(dir, &canonical)?,
+            None => PackageSettings::default(),
+        };
+        let source = effective_source(&package_settings, &settings.variant);
+        let lister = TagLister::for_resolver(&source)
+            .with_context(|| format!("configuring the tag lister for {canonical}"))?;
+        let sub_plan = if let Some(lister) = lister {
+            resolve_git_pin(pin, &source, &lister)
+                .await
+                .with_context(|| format!("resolving git pin {}=={}", pin.name, pin.version))?
+        } else {
+            if !uv_verified {
+                verify_uv().await?;
+                uv_verified = true;
+            }
+            resolve_pin(pin, index, constraints, settings, &work_dir)
+                .await
+                .with_context(|| format!("resolving pin {}=={}", pin.name, pin.version))?
+        };
         sub_plans.push(sub_plan);
     }
 
@@ -129,6 +163,79 @@ pub async fn resolve(
         mode: PlanMode::PerPackage,
         packages: merge_packages(sub_plans),
     })
+}
+
+/// Resolve a pin against a git tag provider's tag list.
+///
+/// The tag whose matcher-derived version equals the pin is chosen. A
+/// `*-tag-git` profile records a self-contained `git+{project_url}@{tag}` URL;
+/// a `*-tag-download` profile records the archive URL. Neither has a published
+/// digest, so `sdist_sha256` is empty and prepare downloads or clones
+/// accordingly.
+async fn resolve_git_pin(
+    pin: &Pin,
+    source: &SourceResolver,
+    lister: &TagLister,
+) -> Result<Vec<PlanPackage>> {
+    let project = source.project_url().unwrap_or("the project");
+    let candidates = lister
+        .candidates()
+        .await
+        .with_context(|| format!("listing tags of {project}"))?;
+    let Some(candidate) = candidate_for_version(&candidates, &pin.version) else {
+        let mut versions: Vec<Version> = candidates
+            .iter()
+            .map(|candidate| candidate.version.clone())
+            .collect();
+        versions.sort();
+        versions.dedup();
+        let available = if versions.is_empty() {
+            "none".to_owned()
+        } else {
+            versions
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        bail!(
+            "no tag of {project} matches {}=={}; available versions: {available}",
+            pin.name,
+            pin.version
+        );
+    };
+    validate_tag_name(&candidate.tag)?;
+    let url = match source {
+        SourceResolver::GithubTagGit { project_url, .. }
+        | SourceResolver::GitlabTagGit { project_url, .. } => {
+            format!("git+{project_url}@{}", candidate.tag)
+        }
+        SourceResolver::GithubTagDownload { .. } => {
+            candidate.tarball_url.clone().with_context(|| {
+                format!(
+                    "the GitHub tags response for tag `{}` has no tarball_url",
+                    candidate.tag
+                )
+            })?
+        }
+        SourceResolver::GitlabTagDownload { project_url, .. } => {
+            gitlab_archive_url(project_url, &candidate.tag)?
+        }
+        _ => bail!(
+            "the source provider `{}` is not a git tag provider",
+            source.provider()
+        ),
+    };
+    Ok(vec![PlanPackage {
+        name: canonicalize(&pin.name),
+        // The pin's spelling is authoritative: the plan node must key exactly
+        // as the pin does, even when the tag spells the version differently
+        // (`v1.0.0` for a `==1.0` pin).
+        version: pin.version.clone(),
+        sdist_url: url,
+        sdist_sha256: String::new(),
+        requires: Vec::new(),
+    }])
 }
 
 /// Resolve one pin into its own closure.

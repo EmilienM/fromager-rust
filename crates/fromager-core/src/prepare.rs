@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::config::{PackageSettings, Settings, is_plain_file_name, load_package_settings};
+use crate::git;
 use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
 use crate::index::{IndexClient, select_prebuilt_wheel};
 use crate::plan::{Plan, PlanPackage, read_plan, resolved_versions, verify_uv};
@@ -429,8 +430,9 @@ fn apply_patch(patch: &Path, source_dir: &Path, package: &str, version: &Version
 /// authoritative instead of being inferred from the URL: a
 /// `github-tag-download` archive stays a tarball even though its URL looks like
 /// an sdist. A URL-template source downloads from its substituted template; an
-/// index source reuses the digest-verified plan archive. Git checkouts land in
-/// a later task, and prebuilt wheels are staged by [`stage_prebuilt_wheel`].
+/// index source reuses the digest-verified plan archive; a git tag source is
+/// either cloned at its tag or downloaded as an archive with no published
+/// digest. Prebuilt wheels are staged by [`stage_prebuilt_wheel`].
 pub async fn stage_source(
     work_dir: &Path,
     package: &PlanPackage,
@@ -441,21 +443,78 @@ pub async fn stage_source(
         SourceKind::Sdist | SourceKind::Tarball => {
             if source.download_url.is_some() {
                 stage_download(work_dir, package, source_dir, source).await
+            } else if source.unverified_download {
+                // A tag archive has no published digest; the observed one is
+                // logged by `download_unverified`. The flag comes from the
+                // settings-derived profile, never from the plan's hash.
+                stage_tag_archive(work_dir, package, source_dir, source).await
             } else {
                 stage_archive(work_dir, package, source_dir, source.kind).await
             }
         }
-        SourceKind::GitCheckout => bail!(
-            "git checkout sources are not implemented yet: cannot stage {} {}",
-            package.name,
-            package.version
-        ),
+        SourceKind::GitCheckout => {
+            let (project_url, tag) = git::parse_git_url(&package.sdist_url)?;
+            let expected = source.git_project_url.as_deref().with_context(|| {
+                format!(
+                    "the git source of {} {} carries no configured project_url",
+                    package.name, package.version
+                )
+            })?;
+            ensure!(
+                project_url == expected,
+                "the git source URL names {project_url}, but the configured project_url is {expected}"
+            );
+            git::stage_checkout(project_url, tag, source_dir).await?;
+            Ok(DownloadedSource {
+                path: source_dir.to_path_buf(),
+                kind: SourceKind::GitCheckout,
+            })
+        }
         SourceKind::PrebuiltWheel => bail!(
             "prebuilt wheels are staged by stage_prebuilt_wheel, not stage_source: cannot stage {} {}",
             package.name,
             package.version
         ),
     }
+}
+
+/// Download a git tag archive and unpack it into `source_dir`.
+///
+/// GitHub's `tarball_url` and GitLab's archive URL publish no digest, so the
+/// download is unverified and its observed sha256 is logged. The plan URL must
+/// name the configured provider host, so a tampered `plan.lock` cannot redirect
+/// an unverified download. The file is always named
+/// `{canonical_name}-{version}.tar.gz`; the URL's own filename is never
+/// trusted, because GitHub's tarball URL does not even carry one.
+async fn stage_tag_archive(
+    work_dir: &Path,
+    package: &PlanPackage,
+    source_dir: &Path,
+    source: &SourceRequest,
+) -> Result<DownloadedSource> {
+    let expected_host = source.download_host.as_deref().with_context(|| {
+        format!(
+            "the unverified source of {} {} carries no configured provider host",
+            package.name, package.version
+        )
+    })?;
+    let host = crate::source::http_host(&package.sdist_url)?;
+    ensure!(
+        host.eq_ignore_ascii_case(expected_host),
+        "the tag archive URL names host {host}, but the configured provider host is {expected_host}"
+    );
+    let file_name = format!("{}-{}.tar.gz", package.name, package.version);
+    ensure!(
+        is_plain_file_name(&file_name),
+        "the tag archive destination `{file_name}` must be a plain file name"
+    );
+    let archive = work_dir.join(SDISTS_DIR).join(&file_name);
+    download_unverified(&package.sdist_url, &archive).await?;
+    unpack_into_source(work_dir, package, &archive, source_dir)?;
+    Ok(DownloadedSource {
+        path: archive,
+        kind: SourceKind::Tarball,
+    })
 }
 
 /// Download, verify, and unpack an archive source into `source_dir`.

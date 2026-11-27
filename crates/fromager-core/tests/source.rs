@@ -702,3 +702,95 @@ fn test_source_request_validates_the_effective_legacy_source() {
     let message = format!("{err:#}");
     assert!(message.contains("placeholder"), "got: {message}");
 }
+
+#[test]
+fn test_gitlab_project_url_requires_at_least_two_segments() {
+    // Arrange: a single-segment GitLab path is not a project namespace.
+    let yaml = "source:\n  provider: gitlab-tag-git\n  project_url: https://gitlab.test/repo\n";
+
+    // Act
+    let err = try_load(yaml).expect_err("a single-segment GitLab path must be rejected");
+
+    // Assert
+    assert!(format!("{err:#}").contains("at least two"), "got: {err:#}");
+}
+
+#[test]
+fn test_github_api_url_is_validated() {
+    // Arrange: a non-http scheme cannot be an API base.
+    let yaml = "source:\n  provider: github-tag-git\n  project_url: https://github.com/org/repo\n  api_url: ftp://api.test\n";
+
+    // Act
+    let err = try_load(yaml).expect_err("a non-http API base must be rejected");
+
+    // Assert
+    assert!(format!("{err:#}").contains("api_url"), "got: {err:#}");
+}
+
+#[test]
+fn test_source_request_carries_the_git_project_url() {
+    // Arrange
+    let settings =
+        load("source:\n  provider: github-tag-git\n  project_url: https://github.com/org/repo\n");
+    let version: Version = "1.0.0".parse().unwrap();
+
+    // Act
+    let request = SourceRequest::for_package(&settings, "cpu", &version).unwrap();
+
+    // Assert: prepare can check the plan URL against this configured value.
+    assert_eq!(request.kind, SourceKind::GitCheckout);
+    assert!(request.download_url.is_none());
+    assert_eq!(
+        request.git_project_url.as_deref(),
+        Some("https://github.com/org/repo")
+    );
+}
+
+#[test]
+fn test_source_request_marks_tag_downloads_unverified_and_binds_the_host() {
+    // Arrange: both download providers, with and without an API override.
+    let github = load(
+        "source:\n  provider: github-tag-download\n  project_url: https://github.com/org/repo\n  api_url: http://api.test\n",
+    );
+    let gitlab = load(
+        "source:\n  provider: gitlab-tag-download\n  project_url: https://gitlab.test/group/repo\n",
+    );
+    let version: Version = "1.0.0".parse().unwrap();
+
+    // Act
+    let github_request = SourceRequest::for_package(&github, "cpu", &version).unwrap();
+    let gitlab_request = SourceRequest::for_package(&gitlab, "cpu", &version).unwrap();
+
+    // Assert: the flag comes from the profile and the host is the provider's.
+    assert!(github_request.unverified_download);
+    assert_eq!(github_request.download_host.as_deref(), Some("api.test"));
+    assert!(gitlab_request.unverified_download);
+    assert_eq!(gitlab_request.download_host.as_deref(), Some("gitlab.test"));
+}
+
+#[test]
+fn test_source_request_does_not_mark_git_checkouts_unverified() {
+    // Arrange
+    let settings =
+        load("source:\n  provider: github-tag-git\n  project_url: https://github.com/org/repo\n");
+    let version: Version = "1.0.0".parse().unwrap();
+
+    // Act
+    let request = SourceRequest::for_package(&settings, "cpu", &version).unwrap();
+
+    // Assert
+    assert!(!request.unverified_download);
+    assert!(request.download_host.is_none());
+}
+
+#[test]
+fn test_gitlab_api_url_is_validated() {
+    // Arrange: a non-http API base must be rejected for GitLab too.
+    let yaml = "source:\n  provider: gitlab-tag-download\n  project_url: https://gitlab.test/group/repo\n  api_url: ftp://api.test\n";
+
+    // Act
+    let err = try_load(yaml).expect_err("a non-http GitLab API base must be rejected");
+
+    // Assert
+    assert!(format!("{err:#}").contains("api_url"), "got: {err:#}");
+}

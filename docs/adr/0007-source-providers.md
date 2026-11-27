@@ -31,8 +31,8 @@ and a self-contained download URL cross between them (`ResolvedSource`).
 prepare receives the effective resolver's `SourceKind` (`sdist`, `tarball`,
 `prebuilt_wheel`, `git_checkout`) as a stage-time parameter (`SourceRequest`)
 instead of re-deriving it from the URL, so a tag-download tarball stays a
-tarball and a prebuilt wheel stays a prebuilt wheel. Archives unpack; the
-git-checkout arm fails until Task 3 fills it; a prebuilt wheel is resolved,
+tarball and a prebuilt wheel stays a prebuilt wheel. Archives unpack; a git
+checkout is cloned and checked out at its tag; a prebuilt wheel is resolved,
 digest-verified, METADATA-validated, and staged into the flat index by
 prepare, and the build stage only records it.
 
@@ -42,14 +42,37 @@ profiles that never build from source) and `min_release_age` (`None`
 inherits the global value, `0` disables it). PyPI profiles carry `index_url`
 (default `https://pypi.org/simple/`). Git profiles require `project_url`
 (https, host and path, no `.git` suffix; GitHub is exactly `org/repo`,
-GitLab allows any depth) and `matcher`. `pypi-download` requires
-`download_url` containing `{version}` and `download_kind`.
+GitLab requires at least `group/repo`) and `matcher`. Both hosts accept an
+optional `api_url`: GitHub's defaults to `https://api.github.com` and GitLab's
+to the project URL's scheme and host, for Enterprise, reverse proxies, and
+hermetic tests. `pypi-download` requires `download_url` containing
+`{version}` and `download_kind`.
 
 **Matcher divergence.** fromager's `matcher_factory` is a Python
 `ImportString` returning a compiled pattern. Ours is a regex string with
 exactly one capture group, default `^(v?\d.*)$`: config-driven, no arbitrary
-imported code. Task 1 validates the capture-group count without compiling
-the regex.
+imported code. The pattern is compiled with the `regex` crate when a tag list
+is first needed, so a syntax error surfaces at use; Python's `re.match`
+anchoring is emulated by requiring the match to start at position 0.
+
+**Tag providers.** Resolution lists the provider's tags, follows the `Link:
+rel="next"` header, matches each tag name with the compiled matcher, and
+selects the candidate whose PEP 440 version equals the pin. A git-sourced pin
+bypasses `uv` and contributes one plan package with no resolved requirements.
+The plan's `sdist_url` is self-contained: `git+{project_url}@{tag}` for
+`*-tag-git`, GitHub's `tarball_url` or GitLab's
+`{server}/{path}/-/archive/{tag}/{name}-{tag}.tar.gz` for `*-tag-download`.
+Neither API publishes a digest, so `sdist_sha256` is empty: prepare clones the
+checkout, or downloads the archive unverified (logging the observed sha256)
+and saves it as `{canonical_name}-{version}.tar.gz`. The unverified path is
+selected by a flag derived from the settings profile, never by an empty plan
+hash, and the plan URL must name the configured provider host; the
+digest-verifying path would otherwise reject any content against the empty
+expected value. Checkouts are reused only
+when origin, commit, and a submodule-aware clean status match. Tag names are
+validated against a conservative charset before entering git argv or a URL,
+GitLab paths are percent-encoded, and the plan URL's project must equal the
+configured `project_url`.
 
 **Precedence.** A package's `variants.<name>.source` wins over its
 package-level `source:`; with neither set, the legacy settings map onto a

@@ -482,6 +482,7 @@ dependencies = [
  "flate2",
  "pep440_rs",
  "pep508_rs",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

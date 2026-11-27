@@ -14,6 +14,7 @@ use pep440_rs::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::config::PackageSettings;
+use crate::tag::DEFAULT_GITHUB_API;
 
 /// Default index consulted by the PyPI profiles.
 pub const DEFAULT_INDEX_URL: &str = "https://pypi.org/simple/";
@@ -171,6 +172,12 @@ pub enum SourceResolver {
         min_release_age: Option<u32>,
         /// Project URL, `https://github.com/org/repo`.
         project_url: String,
+        /// GitHub API base URL; defaults to `https://api.github.com`.
+        ///
+        /// The override exists for GitHub Enterprise and hermetic tests. The
+        /// default is used when the field is absent.
+        #[serde(default)]
+        api_url: Option<String>,
         /// Tag matcher with exactly one capture group.
         #[serde(default = "default_matcher")]
         matcher: String,
@@ -185,6 +192,9 @@ pub enum SourceResolver {
         min_release_age: Option<u32>,
         /// Project URL, `https://github.com/org/repo`.
         project_url: String,
+        /// GitHub API base URL; defaults to `https://api.github.com`.
+        #[serde(default)]
+        api_url: Option<String>,
         /// Tag matcher with exactly one capture group.
         #[serde(default = "default_matcher")]
         matcher: String,
@@ -199,6 +209,12 @@ pub enum SourceResolver {
         min_release_age: Option<u32>,
         /// Project URL; the path may be nested under groups.
         project_url: String,
+        /// GitLab API base URL; defaults to the project URL's scheme and host.
+        ///
+        /// The override exists for reverse-proxy deployments and hermetic
+        /// tests.
+        #[serde(default)]
+        api_url: Option<String>,
         /// Tag matcher with exactly one capture group.
         #[serde(default = "default_matcher")]
         matcher: String,
@@ -213,6 +229,9 @@ pub enum SourceResolver {
         min_release_age: Option<u32>,
         /// Project URL; the path may be nested under groups.
         project_url: String,
+        /// GitLab API base URL; defaults to the project URL's scheme and host.
+        #[serde(default)]
+        api_url: Option<String>,
         /// Tag matcher with exactly one capture group.
         #[serde(default = "default_matcher")]
         matcher: String,
@@ -329,6 +348,31 @@ impl SourceResolver {
         }
     }
 
+    /// The git project URL of a git tag profile.
+    pub fn project_url(&self) -> Option<&str> {
+        match self {
+            Self::GithubTagGit { project_url, .. }
+            | Self::GithubTagDownload { project_url, .. }
+            | Self::GitlabTagGit { project_url, .. }
+            | Self::GitlabTagDownload { project_url, .. } => Some(project_url),
+            _ => None,
+        }
+    }
+
+    /// Whether the provider can report candidate upload times.
+    ///
+    /// GitLab tags carry the commit's `created_at`; the GitHub tags API carries
+    /// no date. A PEP 691 index reports `upload-time` when its server chooses
+    /// to, so the host-dependent policy is applied by the cooldown stage.
+    pub fn supports_upload_time(&self) -> bool {
+        match self {
+            Self::GithubTagGit { .. } | Self::GithubTagDownload { .. } => false,
+            Self::GitlabTagGit { .. } | Self::GitlabTagDownload { .. } => true,
+            Self::PypiSdist { .. } | Self::PypiPrebuilt { .. } | Self::PypiDownload { .. } => true,
+            Self::NotAvailable {} => false,
+        }
+    }
+
     /// Validate the profile against the fields it requires.
     pub fn validate(&self) -> Result<()> {
         match self {
@@ -343,28 +387,38 @@ impl SourceResolver {
             }
             Self::GithubTagGit {
                 project_url,
+                api_url,
                 matcher,
                 ..
             }
             | Self::GithubTagDownload {
                 project_url,
+                api_url,
                 matcher,
                 ..
             } => {
                 validate_project_url(project_url, ProjectHost::Github)?;
+                if let Some(api_url) = api_url {
+                    validate_api_url(api_url)?;
+                }
                 validate_matcher(matcher)
             }
             Self::GitlabTagGit {
                 project_url,
+                api_url,
                 matcher,
                 ..
             }
             | Self::GitlabTagDownload {
                 project_url,
+                api_url,
                 matcher,
                 ..
             } => {
                 validate_project_url(project_url, ProjectHost::Gitlab)?;
+                if let Some(api_url) = api_url {
+                    validate_api_url(api_url)?;
+                }
                 validate_matcher(matcher)
             }
             Self::NotAvailable {} => Ok(()),
@@ -377,45 +431,149 @@ impl SourceResolver {
 enum ProjectHost {
     /// `github.com` with exactly `org/repo`.
     Github,
-    /// Any host, with any path depth.
+    /// Any host with at least two path segments.
     Gitlab,
+}
+
+/// A parsed, validated https git project URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectUrl {
+    /// Scheme and host, such as `https://gitlab.example`.
+    server: String,
+    /// Host without the scheme.
+    host: String,
+    /// Path segments, such as `["group", "repo"]`.
+    segments: Vec<String>,
+}
+
+impl ProjectUrl {
+    /// Parse a project URL that uses https with a host and a project path.
+    ///
+    /// A query, fragment, empty segment, `.`/`..` segment, or `.git` suffix is
+    /// rejected, so the URL is safe to turn into API and archive URLs.
+    pub fn parse(project_url: &str) -> Result<Self> {
+        let Some(rest) = project_url.strip_prefix("https://") else {
+            bail!("project_url `{project_url}` must use the https scheme");
+        };
+        if rest.contains('?') || rest.contains('#') {
+            bail!("project_url `{project_url}` must not carry a query or fragment");
+        }
+        let mut segments = rest.split('/');
+        let host = segments.next().unwrap_or_default();
+        if host.is_empty() || host.contains('@') || host.contains(char::is_whitespace) {
+            bail!("project_url `{project_url}` must name a host");
+        }
+        let path: Vec<&str> = segments.collect();
+        if path.is_empty() || path.iter().any(|segment| segment.is_empty()) {
+            bail!("project_url `{project_url}` must name a project path");
+        }
+        if path.last().is_some_and(|segment| segment.ends_with(".git")) {
+            bail!("project_url `{project_url}` must not end with .git");
+        }
+        if path.iter().any(|segment| matches!(*segment, "." | "..")) {
+            bail!("project_url `{project_url}` must not contain `.` or `..` segments");
+        }
+        Ok(Self {
+            server: format!("https://{host}"),
+            host: host.to_owned(),
+            segments: path.into_iter().map(ToOwned::to_owned).collect(),
+        })
+    }
+
+    /// Scheme and host, such as `https://gitlab.example`.
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
+    /// Host without the scheme.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Path segments, such as `["group", "repo"]`.
+    pub fn segments(&self) -> &[String] {
+        &self.segments
+    }
+
+    /// The path joined with `/`, such as `group/repo`.
+    pub fn path(&self) -> String {
+        self.segments.join("/")
+    }
+
+    /// The last path segment, which names the repository.
+    pub fn repo_name(&self) -> &str {
+        self.segments.last().map(String::as_str).unwrap_or_default()
+    }
+
+    /// How many path segments the project path has.
+    pub fn depth(&self) -> usize {
+        self.segments.len()
+    }
 }
 
 /// Validate a git profile's `project_url`.
 ///
-/// The URL must use https, name a host and a path, and not end in `.git`.
-/// GitHub projects must be exactly `org/repo`.
+/// The URL must use https, name a host and a project path, and not end in
+/// `.git`. GitHub projects must be exactly `org/repo`; GitLab projects must be
+/// nested under at least one group (`group/repo`), matching GitLab's project
+/// namespace model.
 fn validate_project_url(project_url: &str, rules: ProjectHost) -> Result<()> {
-    let Some(rest) = project_url.strip_prefix("https://") else {
-        bail!("project_url `{project_url}` must use the https scheme");
-    };
-    if rest.contains('?') || rest.contains('#') {
-        bail!("project_url `{project_url}` must not carry a query or fragment");
-    }
-    let mut segments = rest.split('/');
-    let host = segments.next().unwrap_or_default();
-    if host.is_empty() || host.contains('@') || host.contains(char::is_whitespace) {
-        bail!("project_url `{project_url}` must name a host");
-    }
-    let path: Vec<&str> = segments.collect();
-    if path.is_empty() || path.iter().any(|segment| segment.is_empty()) {
-        bail!("project_url `{project_url}` must name a project path");
-    }
-    if path.last().is_some_and(|segment| segment.ends_with(".git")) {
-        bail!("project_url `{project_url}` must not end with .git");
-    }
+    let parsed = ProjectUrl::parse(project_url)?;
     match rules {
         ProjectHost::Github => {
-            if !host.eq_ignore_ascii_case("github.com") {
+            if !parsed.host().eq_ignore_ascii_case("github.com") {
                 bail!("github project_url `{project_url}` must be on github.com");
             }
-            if path.len() != 2 {
+            if parsed.depth() != 2 {
                 bail!("github project_url `{project_url}` must name exactly org/repo");
             }
         }
-        ProjectHost::Gitlab => {}
+        ProjectHost::Gitlab => {
+            if parsed.depth() < 2 {
+                bail!(
+                    "gitlab project_url `{project_url}` must name at least two path segments, such as group/repo"
+                );
+            }
+        }
     }
     Ok(())
+}
+
+/// Validate a GitHub API base URL.
+///
+/// http is accepted alongside https so a local mock can stand in for the API in
+/// hermetic tests; production deployments use `https://api.github.com`.
+fn validate_api_url(api_url: &str) -> Result<()> {
+    let rest = api_url
+        .strip_prefix("https://")
+        .or_else(|| api_url.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        bail!("api_url `{api_url}` must use the http or https scheme");
+    };
+    if rest.is_empty() || rest.contains(char::is_whitespace) {
+        bail!("api_url `{api_url}` must name a host");
+    }
+    if api_url.contains('?') || api_url.contains('#') {
+        bail!("api_url `{api_url}` must not carry a query or fragment");
+    }
+    Ok(())
+}
+
+/// The host (including any port) of an absolute http(s) URL.
+///
+/// Userinfo is stripped, so `https://user@host/path` names `host`. The helper
+/// is used to bind a plan's archive URL to the configured provider host.
+pub(crate) fn http_host(url: &str) -> Result<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .with_context(|| format!("URL `{url}` must use the http or https scheme"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    if host.is_empty() {
+        bail!("URL `{url}` must name a host");
+    }
+    Ok(host)
 }
 
 /// Validate that `matcher` is a pattern with exactly one capture group.
@@ -591,6 +749,25 @@ pub struct SourceRequest {
     pub download_url: Option<String>,
     /// Concrete destination file name of a URL-template download.
     pub destination_filename: Option<String>,
+    /// Project URL a git-checkout source must name.
+    ///
+    /// The plan carries `git+{project_url}@{tag}`; prepare checks the parsed
+    /// project against this configured value so a tampered plan cannot
+    /// redirect the clone.
+    pub git_project_url: Option<String>,
+    /// Whether the provider publishes no digest for its archive.
+    ///
+    /// A git tag archive has no digest in either API, so prepare downloads it
+    /// unverified. The flag comes from the settings-derived profile, never from
+    /// an empty hash in the plan, so a tampered `plan.lock` cannot opt an
+    /// ordinary source into the unverified path.
+    pub unverified_download: bool,
+    /// Host an unverified archive URL must name.
+    ///
+    /// It binds the plan URL to the configured provider: GitHub's API host for
+    /// `github-tag-download`, or the project server for `gitlab-tag-download`.
+    /// A mismatched host is rejected before downloading.
+    pub download_host: Option<String>,
 }
 
 impl SourceRequest {
@@ -623,11 +800,27 @@ impl SourceRequest {
                 .map(|template| substitute_version(template, version)),
             _ => None,
         };
+        let unverified_download = matches!(
+            source,
+            SourceResolver::GithubTagDownload { .. } | SourceResolver::GitlabTagDownload { .. }
+        );
+        let download_host = match &source {
+            SourceResolver::GithubTagDownload { api_url, .. } => {
+                Some(http_host(api_url.as_deref().unwrap_or(DEFAULT_GITHUB_API))?.to_owned())
+            }
+            SourceResolver::GitlabTagDownload { project_url, .. } => {
+                Some(ProjectUrl::parse(project_url)?.host().to_owned())
+            }
+            _ => None,
+        };
         Ok(Self {
             kind,
             index_url: source.index_url().map(str::to_owned),
             download_url,
             destination_filename,
+            git_project_url: source.project_url().map(str::to_owned),
+            unverified_download,
+            download_host,
         })
     }
 }

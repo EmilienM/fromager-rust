@@ -1,5 +1,7 @@
 //! Tests for uv.lock parsing, plan.lock I/O, and resolution guards.
 
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -7,8 +9,9 @@ use fromager_core::config::Settings;
 use fromager_core::plan::{
     Plan, PlanMode, PlanPackage, parse_uv_lock, read_plan, resolve, write_plan,
 };
-use fromager_core::requirements::{load_constraints, parse_pin};
+use fromager_core::requirements::{Constraints, load_constraints, parse_pin};
 use pep440_rs::Version;
+use support::MockResponse;
 
 fn version(text: &str) -> Version {
     text.parse().unwrap()
@@ -210,7 +213,7 @@ async fn test_resolve_rejects_pin_violating_constraints() {
     let work = tempfile::tempdir().unwrap();
 
     // Act
-    let err = resolve(&pins, &constraints, &Settings::default(), work.path())
+    let err = resolve(&pins, &constraints, &Settings::default(), None, work.path())
         .await
         .unwrap_err();
 
@@ -227,5 +230,212 @@ async fn test_resolve_rejects_pin_violating_constraints() {
     assert!(
         !work.path().join("uv-src").exists(),
         "pins must be validated against constraints before uv runs"
+    );
+}
+
+// Git tag providers resolve a pin against the tag list instead of uv.
+
+/// Write package `demo`'s settings file into `dir`.
+fn write_demo_settings(dir: &Path, source: &str) {
+    fs::write(dir.join("demo.yaml"), source).unwrap();
+}
+
+/// Resolve `pin` with `settings` written for package `demo`.
+async fn resolve_git_pin_in(source: &str, pin: &str) -> anyhow::Result<Plan> {
+    let settings_dir = tempfile::tempdir().unwrap();
+    write_demo_settings(settings_dir.path(), source);
+    let work = tempfile::tempdir().unwrap();
+    resolve(
+        &[parse_pin(pin).unwrap()],
+        &Constraints::default(),
+        &Settings::default(),
+        Some(settings_dir.path()),
+        work.path(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_resolve_github_tag_git_pin_records_a_self_contained_url() {
+    // Arrange: a GitHub tags response for the pinned version.
+    let server = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"[{"name":"v1.2.3","commit":{"sha":"abc"},"tarball_url":"https://api.test/tarball/v1.2.3"}]"#,
+        )]
+    })
+    .await;
+    let source = format!(
+        "source:\n  provider: github-tag-git\n  project_url: https://github.com/org/repo\n  api_url: {}\n",
+        server.url
+    );
+
+    // Act
+    let plan = resolve_git_pin_in(&source, "demo==1.2.3").await.unwrap();
+
+    // Assert: the plan carries a self-contained checkout URL and no digest.
+    assert_eq!(plan.packages.len(), 1);
+    assert_eq!(plan.packages[0].name, "demo");
+    assert_eq!(plan.packages[0].version, version("1.2.3"));
+    assert_eq!(
+        plan.packages[0].sdist_url,
+        "git+https://github.com/org/repo@v1.2.3"
+    );
+    assert!(plan.packages[0].sdist_sha256.is_empty());
+    assert!(plan.packages[0].requires.is_empty());
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_resolve_github_tag_download_pin_uses_the_api_tarball_url() {
+    // Arrange
+    let server = support::serve(|base| {
+        vec![MockResponse::json(format!(
+            r#"[{{"name":"v1.2.3","commit":{{"sha":"abc"}},"tarball_url":"{base}/repos/org/repo/tarball/v1.2.3"}}]"#
+        ))]
+    })
+    .await;
+    let source = format!(
+        "source:\n  provider: github-tag-download\n  project_url: https://github.com/org/repo\n  api_url: {}\n",
+        server.url
+    );
+
+    // Act
+    let plan = resolve_git_pin_in(&source, "demo==1.2.3").await.unwrap();
+
+    // Assert: the archive URL comes from the API, not from a filename guess.
+    assert_eq!(
+        plan.packages[0].sdist_url,
+        format!("{}/repos/org/repo/tarball/v1.2.3", server.url)
+    );
+    assert!(plan.packages[0].sdist_sha256.is_empty());
+}
+
+#[tokio::test]
+async fn test_resolve_git_tag_pin_reports_available_versions() {
+    // Arrange: the pinned version is not tagged.
+    let server = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"[{"name":"v1.0.0","commit":{"sha":"a"}},{"name":"v2.0.0","commit":{"sha":"b"}}]"#,
+        )]
+    })
+    .await;
+    let source = format!(
+        "source:\n  provider: github-tag-git\n  project_url: https://github.com/org/repo\n  api_url: {}\n",
+        server.url
+    );
+
+    // Act
+    let err = resolve_git_pin_in(&source, "demo==3.0.0")
+        .await
+        .unwrap_err();
+
+    // Assert
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("available versions: 1.0.0, 2.0.0"),
+        "got: {message}"
+    );
+}
+
+#[tokio::test]
+async fn test_resolve_git_tag_pin_honours_the_matcher() {
+    // Arrange: a custom matcher selects the `release-` tags only.
+    let server = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"[{"name":"v9.9.9","commit":{"sha":"a"}},{"name":"release-1.0.0","commit":{"sha":"b"}}]"#,
+        )]
+    })
+    .await;
+    let source = format!(
+        "source:\n  provider: github-tag-git\n  project_url: https://github.com/org/repo\n  api_url: {}\n  matcher: '^release-(\\d.*)$'\n",
+        server.url
+    );
+
+    // Act
+    let plan = resolve_git_pin_in(&source, "demo==1.0.0").await.unwrap();
+
+    // Assert
+    assert_eq!(
+        plan.packages[0].sdist_url,
+        "git+https://github.com/org/repo@release-1.0.0"
+    );
+}
+
+#[tokio::test]
+async fn test_resolve_gitlab_tag_git_pin_uses_the_configured_api_base() {
+    // Arrange: the GitLab API base override points at the mock.
+    let server = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"[{"name":"v1.2.3","target":"abc","commit":{"id":"abc"}}]"#,
+        )]
+    })
+    .await;
+    let source = format!(
+        "source:\n  provider: gitlab-tag-git\n  project_url: https://gitlab.test/group/repo\n  api_url: {}\n",
+        server.url
+    );
+
+    // Act
+    let plan = resolve_git_pin_in(&source, "demo==1.2.3").await.unwrap();
+
+    // Assert: the project URL stays the configured GitLab host.
+    assert_eq!(
+        plan.packages[0].sdist_url,
+        "git+https://gitlab.test/group/repo@v1.2.3"
+    );
+    assert!(
+        server.requests.lock().unwrap()[0]
+            .contains("/api/v4/projects/group%2Frepo/repository/tags")
+    );
+}
+
+#[tokio::test]
+async fn test_resolve_gitlab_tag_download_pin_builds_the_archive_url() {
+    // Arrange
+    let server = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"[{"name":"v1.2.3","target":"abc","commit":{"id":"abc"}}]"#,
+        )]
+    })
+    .await;
+    let source = format!(
+        "source:\n  provider: gitlab-tag-download\n  project_url: https://gitlab.test/group/repo\n  api_url: {}\n",
+        server.url
+    );
+
+    // Act
+    let plan = resolve_git_pin_in(&source, "demo==1.2.3").await.unwrap();
+
+    // Assert
+    assert_eq!(
+        plan.packages[0].sdist_url,
+        "https://gitlab.test/group/repo/-/archive/v1.2.3/repo-v1.2.3.tar.gz"
+    );
+    assert!(plan.packages[0].sdist_sha256.is_empty());
+}
+
+#[tokio::test]
+async fn test_resolve_git_pin_keeps_the_pin_version_spelling() {
+    // Arrange: the tag spells the version as `v1.0.0`, the pin as `1.0`.
+    let server = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"[{"name":"v1.0.0","commit":{"sha":"abc"}}]"#,
+        )]
+    })
+    .await;
+    let source = format!(
+        "source:\n  provider: github-tag-git\n  project_url: https://github.com/org/repo\n  api_url: {}\n",
+        server.url
+    );
+
+    // Act
+    let plan = resolve_git_pin_in(&source, "demo==1.0").await.unwrap();
+
+    // Assert: the plan node keys exactly as the pin, so the graph stage finds it.
+    assert_eq!(plan.packages[0].version, version("1.0"));
+    assert_eq!(plan.packages[0].version.to_string(), "1.0");
+    assert_eq!(
+        plan.packages[0].sdist_url,
+        "git+https://github.com/org/repo@v1.0.0"
     );
 }
