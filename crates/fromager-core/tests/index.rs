@@ -389,6 +389,21 @@ fn test_select_cached_wheel_requires_a_sha256_digest() {
 }
 
 #[test]
+fn test_select_cached_wheel_rejects_a_filename_with_a_path() {
+    // Arrange: a cache entry whose filename would escape the flat index.
+    let body = cache_body(&[("../x-1.0.0-0-py3-none-any.whl", "aa")]);
+
+    // Act
+    let wheel = select_cached_wheel(&body, &canonicalize("x"), &version("1.0.0"), "0").unwrap();
+
+    // Assert: a published cache filename is a bare file name, never a path.
+    assert!(
+        wheel.is_none(),
+        "a cache filename with a path separator must be skipped"
+    );
+}
+
+#[test]
 fn test_select_cached_wheel_skips_malformed_file_names() {
     // Arrange: a malformed wheel name precedes the matching wheel.
     let body = cache_body(&[

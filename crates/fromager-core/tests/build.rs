@@ -2,7 +2,7 @@
 //! mode, and the incremental `build-order.json` output.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,9 +16,11 @@ use fromager_core::build::{
 };
 use fromager_core::config::Settings;
 use fromager_core::finish::finish;
+use fromager_core::fndcompat::WheelCache;
 use fromager_core::graph::{BuildGraph, ReqType, read_graph};
+use fromager_core::netrc::Netrc;
 use fromager_core::plan::{Plan, PlanMode, PlanPackage, read_plan, resolved_versions, write_plan};
-use fromager_core::requirements::load_constraints;
+use fromager_core::requirements::{Constraints, load_constraints};
 use pep440_rs::Version;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -1907,6 +1909,100 @@ async fn test_build_prebuilt_wheel_skips_the_build() {
     assert!(
         graph.node(key).unwrap().pre_built,
         "the graph node must record the prebuilt wheel"
+    );
+}
+
+/// Serve a PEP 691 page for `name` and a wheel payload for the cache gate.
+///
+/// The cache URL is also layered onto build-requirement installs as an extra
+/// index, so every other path answers 404 with a content type uv accepts.
+fn serve_wheel_cache(name: &str, page: String, payload: Vec<u8>) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let page_path = format!("/{name}/");
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                continue;
+            }
+            loop {
+                let mut header = String::new();
+                match reader.read_line(&mut header) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if header == "\r\n" => break,
+                    Ok(_) => {}
+                }
+            }
+            let target = request_line.split_whitespace().nth(1).unwrap_or("/");
+            let path = target.split('?').next().unwrap_or("/");
+            let (status, content_type, body): (&str, &str, &[u8]) = if path == page_path {
+                (
+                    "200 OK",
+                    "application/vnd.pypi.simple.v1+json",
+                    page.as_bytes(),
+                )
+            } else if path.starts_with("/files/") {
+                ("200 OK", "application/octet-stream", &payload)
+            } else {
+                ("404 Not Found", "text/plain", b"not found")
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+    format!("http://{address}")
+}
+
+#[tokio::test]
+async fn test_build_cache_gate_ignores_a_filename_with_a_path() {
+    // Arrange: a cache page publishing a wheel under a traversing filename.
+    // Adopting it would write the wheel beside the flat index, not inside it.
+    let fixture = setup(&[PackageSpec {
+        name: "stub-pkg",
+        project_name: "stub-pkg",
+        requires: &[],
+    }]);
+    let work = fixture.work();
+    let payload = b"cached wheel bytes".to_vec();
+    let digest = sha256_hex(&payload);
+    let page = format!(
+        "{{\"meta\": {{\"api-version\": \"1.0\"}}, \"name\": \"stub-pkg\", \"files\": [{{\"filename\": \"../stub_pkg-1.0.0-0-py3-none-any.whl\", \"url\": \"https://cache.test/files/stub_pkg-1.0.0-0-py3-none-any.whl\", \"hashes\": {{\"sha256\": \"{digest}\"}}}}]}}"
+    );
+    let cache = WheelCache::with_netrc(
+        serve_wheel_cache("stub-pkg", page, payload),
+        Netrc::default(),
+    );
+
+    // Act
+    let outcome = build_with_cache(
+        work,
+        &hermetic_settings(),
+        None,
+        false,
+        &options(1),
+        Some(cache),
+        &Constraints::default(),
+    )
+    .await
+    .unwrap();
+
+    // Assert: the malicious entry is ignored, the build runs from source, and
+    // nothing lands outside the flat index.
+    assert_eq!(outcome, BuildOutcome::Complete);
+    assert!(
+        !work.join("stub_pkg-1.0.0-0-py3-none-any.whl").exists(),
+        "a cache filename must never place a wheel outside the flat index"
+    );
+    assert!(
+        work.join("index/stub_pkg-1.0.0-0-py3-none-any.whl")
+            .is_file(),
+        "the build must publish the wheel into the flat index"
     );
 }
 

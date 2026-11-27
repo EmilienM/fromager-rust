@@ -10,8 +10,9 @@ use reqwest::StatusCode;
 use reqwest::header::ACCEPT;
 use serde::{Deserialize, Serialize};
 
-use crate::config::IndexConfig;
+use crate::config::{IndexConfig, is_plain_file_name};
 use crate::cooldown::{self, Cooldown};
+use crate::netrc::Netrc;
 use crate::requirements::canonicalize;
 use crate::wheel::parse_wheel_filename;
 
@@ -308,6 +309,11 @@ pub fn select_cached_wheel(
         .with_context(|| format!("parsing simple index response for {canonical_name}"))?;
     for file in &index.files {
         if !file.filename.ends_with(WHEEL_EXTENSION) {
+            continue;
+        }
+        // A cache publishes bare file names. A path would let an entry write
+        // outside the flat index, so it is skipped like a malformed name.
+        if !is_plain_file_name(&file.filename) {
             continue;
         }
         let Ok(parsed) = parse_wheel_filename(Path::new(&file.filename)) else {
@@ -680,16 +686,32 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 pub struct IndexClient {
     client: reqwest::Client,
     indexes: Vec<IndexConfig>,
+    /// Credentials sent to a project page whose host matches a netrc entry.
+    netrc: Netrc,
 }
 
 impl IndexClient {
     /// Build a client for `indexes`, consulted in order.
+    ///
+    /// Project-page requests use the credentials of the `NETRC` file, when it
+    /// names the request's host.
     pub fn new(indexes: Vec<IndexConfig>) -> Self {
+        Self::with_netrc(indexes, Netrc::load())
+    }
+
+    /// Build a client for `indexes` with explicit netrc credentials.
+    ///
+    /// Used by tests and by a caller that already holds a loaded [`Netrc`].
+    pub fn with_netrc(indexes: Vec<IndexConfig>, netrc: Netrc) -> Self {
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
             .expect("building an HTTP client cannot fail");
-        Self { client, indexes }
+        Self {
+            client,
+            indexes,
+            netrc,
+        }
     }
 
     /// Find the sdist for `canonical_name` at `version`.
@@ -746,9 +768,11 @@ impl IndexClient {
 
     /// Fetch the PEP 691 page for `canonical_name` from `base_url`.
     ///
-    /// Used for a single, arbitrary index such as the remote wheel cache.
-    /// Returns `Ok(None)` when the index answers 404, which is a cache miss
-    /// rather than an error, and an error for any other failure.
+    /// Used for a single, arbitrary index such as the remote wheel cache. When
+    /// the netrc file carries credentials for the index's host, they are sent
+    /// as HTTP basic auth. Returns `Ok(None)` when the index answers 404, which
+    /// is a cache miss rather than an error, and an error for any other
+    /// failure.
     pub async fn fetch_project_page(
         &self,
         base_url: &str,
@@ -772,10 +796,11 @@ impl IndexClient {
 
     /// Perform one request, mapping a 404 to `Ok(None)`.
     async fn request_optional(&self, url: &str) -> Result<Option<String>> {
-        let response = self
-            .client
-            .get(url)
-            .header(ACCEPT, SIMPLE_JSON_MEDIA_TYPE)
+        let mut request = self.client.get(url).header(ACCEPT, SIMPLE_JSON_MEDIA_TYPE);
+        if let Some((login, password)) = self.credentials_for(url) {
+            request = request.basic_auth(login, Some(password));
+        }
+        let response = request
             .send()
             .await
             .with_context(|| format!("requesting {url}"))?;
@@ -790,6 +815,12 @@ impl IndexClient {
             .await
             .with_context(|| format!("reading response from {url}"))?;
         Ok(Some(body))
+    }
+
+    /// The netrc credentials matching `url`'s host, when it has any.
+    fn credentials_for<'a>(&'a self, url: &str) -> Option<(&'a str, &'a str)> {
+        let host = reqwest::Url::parse(url).ok()?.host_str()?.to_owned();
+        self.netrc.credentials(&host)
     }
 
     /// GET `url` as PEP 691 JSON, retrying once.

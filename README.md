@@ -35,7 +35,7 @@ cargo run -p fromager-cli -- run flit_core==4.2.0
 cargo run -p fromager-cli -- run --settings-dir overrides/settings maturin==1.16.0
 ```
 
-Both flows are exercised by the e2e suite (`cargo test -p fromager-cli --features e2e`), online and with an offline build phase.
+Both flows are exercised by the e2e suite (`cargo test -p fromager-cli --features e2e`), online and with an offline build phase. The maturin flow needs about 5 GB of temporary space; when `/tmp` is a small tmpfs, point `TMPDIR` at a larger filesystem first, for example `TMPDIR=$HOME/tmp cargo test -p fromager-cli --features e2e`.
 
 ## What is proven so far
 

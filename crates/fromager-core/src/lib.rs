@@ -11,6 +11,7 @@ pub mod fndcompat;
 pub mod git;
 pub mod graph;
 pub mod index;
+pub mod netrc;
 pub mod patchops;
 pub mod plan;
 pub mod prepare;

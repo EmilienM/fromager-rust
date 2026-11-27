@@ -568,6 +568,27 @@ pub async fn build_with_cache(
     crate::scheduler::run(state, &plan, context).await
 }
 
+/// Planned packages a build environment installed at another version.
+///
+/// The install resolves against the flat index and the configured indexes, so
+/// on a first run a planned dependency whose wheel is not in the flat index yet
+/// can resolve to a version an index publishes. Each tuple is the canonical
+/// name, the planned version, and the installed version.
+fn version_skews<'a>(
+    installed: &'a BTreeMap<String, String>,
+    planned: &'a BTreeMap<String, String>,
+) -> Vec<(&'a str, &'a str, &'a str)> {
+    installed
+        .iter()
+        .filter_map(|(name, installed)| {
+            planned
+                .get(name)
+                .filter(|planned| *planned != installed)
+                .map(|planned| (name.as_str(), planned.as_str(), installed.as_str()))
+        })
+        .collect()
+}
+
 /// Build one package: discover requirements, install them, build the sdist and
 /// wheel, publish the wheel, and record the package in the build order.
 ///
@@ -684,7 +705,12 @@ pub(crate) async fn build_package(
             .await?
     {
         remove_stale_wheels(&index, &canonical, &package.version)?;
-        let destination = index.join(&cached.filename);
+        // The cache publishes bare file names; joining only the file name keeps
+        // a hostile entry from writing outside the flat index.
+        let cached_name = Path::new(&cached.filename)
+            .file_name()
+            .with_context(|| format!("cached wheel {} has no file name", cached.filename))?;
+        let destination = index.join(cached_name);
         match download_checked(&cached.url, &cached.sha256, &destination).await {
             Ok(_) => {
                 println!(
@@ -810,6 +836,12 @@ pub(crate) async fn build_package(
         // The versions the install resolved are the real targets of these
         // edges; planned packages are a fallback for anything not listed.
         let mut resolved = installed_versions(&venv_python, work_dir, settings).await?;
+        for (name, planned, installed) in version_skews(&resolved, &context.plan_versions) {
+            eprintln!(
+                "warning: the build environment for {canonical} {} installed {name} {installed}, but the plan pins {name} {planned}; on a first run the planned wheel may not be in the flat index yet",
+                package.version
+            );
+        }
         for (name, version) in &context.plan_versions {
             resolved
                 .entry(name.clone())
@@ -1577,6 +1609,29 @@ mod tests {
         assert_eq!(env["SHARED"], "variant");
         assert_eq!(env["PACKAGE_ONLY"], "package");
         assert_eq!(env["VARIANT_ONLY"], "variant");
+    }
+
+    #[test]
+    fn test_version_skews_names_planned_packages_resolved_elsewhere() {
+        // Arrange: one planned package installed at another version, one
+        // installed as planned, one planned but absent, and one unplanned.
+        let planned = BTreeMap::from([
+            ("stub-dep".to_owned(), "2.0.0".to_owned()),
+            ("stub-pkg".to_owned(), "1.0.0".to_owned()),
+            ("unbuilt".to_owned(), "3.0.0".to_owned()),
+        ]);
+        let installed = BTreeMap::from([
+            ("stub-dep".to_owned(), "1.0.0".to_owned()),
+            ("stub-pkg".to_owned(), "1.0.0".to_owned()),
+            ("requests".to_owned(), "2.0.0".to_owned()),
+        ]);
+
+        // Act
+        let skews = version_skews(&installed, &planned);
+
+        // Assert: only the divergence is named, with the planned and installed
+        // versions.
+        assert_eq!(skews, vec![("stub-dep", "2.0.0", "1.0.0")]);
     }
 
     #[test]

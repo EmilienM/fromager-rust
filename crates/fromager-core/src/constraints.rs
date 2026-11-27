@@ -38,7 +38,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use pep440_rs::{Version, VersionSpecifiers};
+use pep440_rs::{Operator, Version, VersionSpecifiers};
 use pep508_rs::{Requirement, VerbatimUrl, VersionOrUrl};
 
 use crate::graph::{BuildGraph, ReqType};
@@ -186,7 +186,10 @@ pub fn write_constraints_file(graph: &BuildGraph, path: &Path) -> Result<bool> {
                                 continue;
                             }
                             for candidate in &dep_versions {
-                                if consumer.specifier.contains(candidate) {
+                                if consumer.specifier.contains(candidate)
+                                    && (allows_prereleases(&consumer.specifier)
+                                        || !candidate.any_prerelease())
+                                {
                                     usable
                                         .entry(candidate.clone())
                                         .or_default()
@@ -249,6 +252,22 @@ pub fn write_constraints_file(graph: &BuildGraph, path: &Path) -> Result<bool> {
         );
     }
     Ok(conflicts.is_empty())
+}
+
+/// Whether a specifier set accepts prerelease candidates.
+///
+/// Mirrors packaging's `SpecifierSet.prereleases`: a set allows prereleases
+/// when one of its specifiers names a prerelease version, except for `!=`
+/// (which excludes a version rather than selecting one) and a `==X.*` wildcard
+/// (which never selects prereleases). A prerelease candidate is otherwise
+/// unusable, so `>=1.0` never pulls in `1.1a1`.
+fn allows_prereleases(specifier: &VersionSpecifiers) -> bool {
+    specifier.iter().any(|specifier| {
+        !matches!(
+            specifier.operator(),
+            Operator::NotEqual | Operator::NotEqualStar | Operator::EqualStar
+        ) && specifier.any_prerelease()
+    })
 }
 
 /// The node keys reachable from the root through top-level and install edges.

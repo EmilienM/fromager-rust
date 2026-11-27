@@ -20,6 +20,7 @@ use reqwest::StatusCode;
 
 use crate::finish::finish_into;
 use crate::index::{CachedWheel, IndexClient, select_cached_wheel};
+use crate::netrc::Netrc;
 
 /// Directory, relative to the output root, receiving the built wheels.
 pub const WHEELS_DOWNLOADS_DIR: &str = "wheels-repo/downloads";
@@ -41,8 +42,9 @@ pub async fn finish_fromager_layout(work_dir: &Path, output_root: &Path) -> Resu
 ///
 /// The cache is a PEP 691 simple index. Looking a package up is best effort:
 /// a 404 is a miss, and a network or parse failure is reported and treated as
-/// a miss so a cache outage never prevents a build. A real hit is downloaded
-/// with its published SHA-256 digest and skips the build.
+/// a miss so a cache outage never prevents a build. When the netrc file carries
+/// credentials for the cache's host, they are sent as HTTP basic auth. A real
+/// hit is downloaded with its published SHA-256 digest and skips the build.
 pub struct WheelCache {
     client: IndexClient,
     base_url: String,
@@ -51,8 +53,15 @@ pub struct WheelCache {
 impl WheelCache {
     /// Build a cache client for the simple index rooted at `base_url`.
     pub fn new(base_url: String) -> Self {
+        Self::with_netrc(base_url, Netrc::load())
+    }
+
+    /// Build a cache client with explicit netrc credentials.
+    ///
+    /// Used by tests and by a caller that already holds a loaded [`Netrc`].
+    pub fn with_netrc(base_url: String, netrc: Netrc) -> Self {
         Self {
-            client: IndexClient::new(Vec::new()),
+            client: IndexClient::with_netrc(Vec::new(), netrc),
             base_url,
         }
     }
@@ -84,7 +93,7 @@ impl WheelCache {
             Err(err) => {
                 if is_auth_failure(&err) {
                     eprintln!(
-                        "warning: the remote wheel cache for {canonical_name} requires authentication, which fromager-rust does not support in M2 (NETRC reaches uv installs only); the cache is disabled for {canonical_name} and the package will be rebuilt"
+                        "warning: the remote wheel cache for {canonical_name} rejected the requests as unauthenticated; add credentials for its host to NETRC, the cache is disabled for {canonical_name} and the package will be rebuilt"
                     );
                 } else {
                     eprintln!(
@@ -108,8 +117,9 @@ impl WheelCache {
 
 /// Whether `error` came from an HTTP 401 or 403 response.
 ///
-/// The cache gate does not authenticate in M2, so this case gets a dedicated,
-/// actionable warning instead of a generic query failure.
+/// The gate authenticates with the netrc credentials of the cache's host, so
+/// this case gets a dedicated, actionable warning instead of a generic query
+/// failure.
 fn is_auth_failure(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause

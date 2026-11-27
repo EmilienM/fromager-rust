@@ -245,6 +245,127 @@ fn test_consumer_edges_evaluated_per_parent_version() {
 }
 
 #[test]
+fn test_constraints_exclude_prereleases_without_a_prerelease_specifier() {
+    // Arrange: stub-pkg has a prerelease and a final candidate. Both consumers
+    // accept either version by range, so packaging's SpecifierSet.filter would
+    // drop the prerelease and select the final one.
+    let mut graph = BuildGraph::new();
+    for version in ["1.0a1", "0.9.0"] {
+        graph.add_node(node("stub-pkg", version));
+    }
+    for name in ["stub-a", "stub-b"] {
+        graph.add_node(node(name, "1.0.0"));
+        pin(&mut graph, name, "1.0.0");
+    }
+    install(&mut graph, "stub-a", "stub-pkg==1.0a1", "stub-pkg>=0.5");
+    install(&mut graph, "stub-b", "stub-pkg==0.9.0", "stub-pkg>=0.5");
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("constraints.txt");
+
+    // Act
+    let resolved = write_constraints_file(&graph, &path).unwrap();
+
+    // Assert: the final release wins; the prerelease cannot satisfy >=0.5.
+    assert!(resolved);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "stub-a==1.0.0\nstub-b==1.0.0\n\
+         # NOTE: fromager selected stub-pkg==0.9.0 from: ['0.9.0', '1.0a1']\n\
+         stub-pkg==0.9.0\n"
+    );
+}
+
+#[test]
+fn test_constraints_allow_prereleases_when_the_specifier_names_one() {
+    // Arrange: the consumer asks for a prerelease explicitly, so the
+    // prerelease candidate may satisfy it.
+    let mut graph = BuildGraph::new();
+    for version in ["1.0a1", "0.9.0"] {
+        graph.add_node(node("stub-pkg", version));
+    }
+    for name in ["stub-a", "stub-b"] {
+        graph.add_node(node(name, "1.0.0"));
+        pin(&mut graph, name, "1.0.0");
+    }
+    install(&mut graph, "stub-a", "stub-pkg==1.0a1", "stub-pkg>=1.0a1");
+    install(&mut graph, "stub-b", "stub-pkg==0.9.0", "stub-pkg>=1.0a1");
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("constraints.txt");
+
+    // Act
+    let resolved = write_constraints_file(&graph, &path).unwrap();
+
+    // Assert: only the prerelease satisfies >=1.0a1.
+    assert!(resolved);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "stub-a==1.0.0\nstub-b==1.0.0\n\
+         # NOTE: fromager selected stub-pkg==1.0a1 from: ['0.9.0', '1.0a1']\n\
+         stub-pkg==1.0a1\n"
+    );
+}
+
+#[test]
+fn test_constraints_exclude_dev_releases_from_final_specifiers() {
+    // Arrange: a development release outranks the final candidate but must not
+    // satisfy a specifier that names no prerelease.
+    let mut graph = BuildGraph::new();
+    for version in ["2.0.dev1", "1.5.0"] {
+        graph.add_node(node("stub-pkg", version));
+    }
+    for name in ["stub-a", "stub-b"] {
+        graph.add_node(node(name, "1.0.0"));
+        pin(&mut graph, name, "1.0.0");
+    }
+    install(&mut graph, "stub-a", "stub-pkg==2.0.dev1", "stub-pkg>=1.0");
+    install(&mut graph, "stub-b", "stub-pkg==1.5.0", "stub-pkg>=1.0");
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("constraints.txt");
+
+    // Act
+    let resolved = write_constraints_file(&graph, &path).unwrap();
+
+    // Assert: the dev release is not usable, so the final release is selected.
+    assert!(resolved);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "stub-a==1.0.0\nstub-b==1.0.0\n\
+         # NOTE: fromager selected stub-pkg==1.5.0 from: ['1.5.0', '2.0.dev1']\n\
+         stub-pkg==1.5.0\n"
+    );
+}
+
+#[test]
+fn test_constraints_not_equal_prerelease_does_not_enable_prereleases() {
+    // Arrange: `!=` never enables prereleases in packaging, even when the
+    // excluded version is itself a prerelease.
+    let mut graph = BuildGraph::new();
+    for version in ["1.0a1", "0.9.0"] {
+        graph.add_node(node("stub-pkg", version));
+    }
+    for name in ["stub-a", "stub-b"] {
+        graph.add_node(node(name, "1.0.0"));
+        pin(&mut graph, name, "1.0.0");
+    }
+    install(&mut graph, "stub-a", "stub-pkg==1.0a1", "stub-pkg!=1.0a2");
+    install(&mut graph, "stub-b", "stub-pkg==0.9.0", "stub-pkg!=1.0a2");
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("constraints.txt");
+
+    // Act
+    let resolved = write_constraints_file(&graph, &path).unwrap();
+
+    // Assert: the prerelease is still excluded, leaving the final release.
+    assert!(resolved);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "stub-a==1.0.0\nstub-b==1.0.0\n\
+         # NOTE: fromager selected stub-pkg==0.9.0 from: ['0.9.0', '1.0a1']\n\
+         stub-pkg==0.9.0\n"
+    );
+}
+
+#[test]
 fn test_constraints_closure_excludes_build_dependencies() {
     // Arrange: build-tool is only a build dependency of root-pkg, and its own
     // install dependency is not part of the root-reachable install closure.

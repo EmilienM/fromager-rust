@@ -352,6 +352,8 @@ fn run(root: &Path, args: &[&str]) -> Output {
         .args(args)
         .current_dir(root)
         .env("UV_PYTHON_DOWNLOADS", "never")
+        // Keep the gate hermetic: never pick up the developer's netrc.
+        .env("NETRC", "/nonexistent/netrc")
         .env_remove("VIRTUAL_ENV")
         .env_remove("UV_OFFLINE")
         .output()
@@ -575,8 +577,8 @@ fn test_fnd_cache_download_failure_rebuilds() {
 
 #[test]
 fn test_fnd_cache_auth_failure_rebuilds() {
-    // Arrange: the cache index requires authentication. The gate does not
-    // authenticate in M2, so the cache must be skipped, not fatal.
+    // Arrange: the cache index requires authentication and no netrc entry
+    // matches its host, so the cache must be skipped, not fatal.
     let root = TempDir::new().unwrap();
     let index = main_index(root.path());
     let settings = write_settings(root.path(), &index);
@@ -588,19 +590,19 @@ fn test_fnd_cache_auth_failure_rebuilds() {
     let output = run(root.path(), &fnd_args(settings, Some(&cache_url), PIN));
     assert_success(&output);
 
-    // Assert: the warning names the limitation and the package is rebuilt.
+    // Assert: the warning names the auth failure and the package is rebuilt.
     let log = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        log.contains("requires authentication"),
+        log.contains("rejected the requests as unauthenticated"),
         "the warning must name the auth failure, got:\n{log}"
     );
     assert!(
-        log.contains("does not support in M2"),
-        "the warning must name the M2 limitation, got:\n{log}"
+        log.contains("NETRC"),
+        "the warning must point at NETRC, got:\n{log}"
     );
     let wheel = root.path().join("wheels-repo/downloads").join(WHEEL);
     assert!(wheel.is_file(), "missing {}", wheel.display());
