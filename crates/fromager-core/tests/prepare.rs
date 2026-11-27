@@ -280,13 +280,23 @@ fn wheel_bytes(name: &str, version: &str, with_metadata: bool) -> Vec<u8> {
 
 /// Write `plan.lock` for one package whose plan URL does not matter.
 fn write_plan_for(work: &Path, name: &str, package_version: &str) {
+    write_plan_with_url(
+        work,
+        name,
+        package_version,
+        &format!("https://files.test/{name}-{package_version}.tar.gz"),
+    );
+}
+
+/// Write a one-package plan whose source URL is `sdist_url`.
+fn write_plan_with_url(work: &Path, name: &str, package_version: &str, sdist_url: &str) {
     let plan = Plan {
         variant: "cpu".to_owned(),
         mode: PlanMode::PerPackage,
         packages: vec![PlanPackage {
             name: name.to_owned(),
             version: package_version.parse::<Version>().unwrap(),
-            sdist_url: format!("https://files.test/{name}-{package_version}.tar.gz"),
+            sdist_url: sdist_url.to_owned(),
             sdist_sha256: "0".repeat(64),
             requires: Vec::new(),
         }],
@@ -476,12 +486,14 @@ async fn test_prepare_rejects_an_incompatible_prebuilt_wheel() {
 #[tokio::test]
 async fn test_prepare_downloads_a_legacy_download_source_from_its_template() {
     // Arrange: a legacy download_source template served by a local mirror and
-    // a custom destination filename.
+    // a custom destination filename. The plan records the template URL, as the
+    // pypi-download plan stage produces it.
     let work = tempfile::tempdir().unwrap();
     let settings_dir = tempfile::tempdir().unwrap();
-    write_plan_for(work.path(), "sample", "1.0.0");
     let archive = fs::read(fixture("sample-1.0.0.tar.gz")).unwrap();
     let mirror = serve_base(archive).await;
+    let expected_url = format!("{mirror}/mirror/v1.0.0/sample-1.0.0.tar.gz");
+    write_plan_with_url(work.path(), "sample", "1.0.0", &expected_url);
     fs::write(
         settings_dir.path().join("sample.yaml"),
         format!(
@@ -502,7 +514,6 @@ async fn test_prepare_downloads_a_legacy_download_source_from_its_template() {
 
     // Assert: the template was substituted, the destination filename honored,
     // and the graph records the URL that was actually downloaded.
-    let expected_url = format!("{mirror}/mirror/v1.0.0/sample-1.0.0.tar.gz");
     let archive = work.path().join("sdists/custom_sample-1.0.0.tar.gz");
     assert!(archive.is_file(), "the template download must be saved");
     assert!(
@@ -694,4 +705,126 @@ async fn test_prepare_rejects_a_tampered_tag_archive_host() {
         !work.path().join("sdists/demo-1.0.0.tar.gz").exists(),
         "nothing may be downloaded"
     );
+}
+
+// pypi-download binds the plan URL to the settings template, and
+// not-available fails at prepare time too.
+
+#[tokio::test]
+async fn test_prepare_rejects_a_tampered_download_url() {
+    // Arrange: the settings template and a plan naming a different host and
+    // path. A URL-template download has no published digest, so the settings
+    // template is the trust anchor.
+    let work = tempfile::tempdir().unwrap();
+    let settings_dir = tempfile::tempdir().unwrap();
+    write_plan_with_url(
+        work.path(),
+        "sample",
+        "1.0.0",
+        "https://evil.test/sample-1.0.0.tar.gz",
+    );
+    fs::write(
+        settings_dir.path().join("sample.yaml"),
+        "source:\n  provider: pypi-download\n  download_url: https://files.test/sample-{version}.tar.gz\n  download_kind: tarball\n",
+    )
+    .unwrap();
+
+    // Act
+    let err = prepare(
+        work.path(),
+        &Settings::default(),
+        Some(settings_dir.path()),
+        None,
+    )
+    .await
+    .unwrap_err();
+
+    // Assert: both URLs are reported, and nothing is downloaded.
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("https://files.test/sample-1.0.0.tar.gz"),
+        "got: {message}"
+    );
+    assert!(
+        message.contains("https://evil.test/sample-1.0.0.tar.gz"),
+        "got: {message}"
+    );
+    assert!(
+        !work.path().join("sdists/sample-1.0.0.tar.gz").exists(),
+        "nothing may be downloaded"
+    );
+}
+
+#[tokio::test]
+async fn test_prepare_not_available_errors_at_prepare_time() {
+    // Arrange
+    let work = tempfile::tempdir().unwrap();
+    let settings_dir = tempfile::tempdir().unwrap();
+    write_plan_for(work.path(), "sample", "1.0.0");
+    fs::write(
+        settings_dir.path().join("sample.yaml"),
+        "source:\n  provider: not-available\n",
+    )
+    .unwrap();
+
+    // Act
+    let err = prepare(
+        work.path(),
+        &Settings::default(),
+        Some(settings_dir.path()),
+        None,
+    )
+    .await
+    .unwrap_err();
+
+    // Assert
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("package sample is not available"),
+        "got: {message}"
+    );
+}
+
+#[tokio::test]
+async fn test_stage_source_stages_both_download_kinds() {
+    // Arrange: the same template download staged as an sdist and as a tarball.
+    // The empty digest proves neither enters the digest-verified path.
+    let archive = fs::read(fixture("sample-1.0.0.tar.gz")).unwrap();
+    let mirror = serve_base(archive).await;
+    let url = format!("{mirror}/mirror/sample-1.0.0.tar.gz");
+
+    for kind in [SourceKind::Sdist, SourceKind::Tarball] {
+        let work = tempfile::tempdir().unwrap();
+        // The prepare stage creates these directories before staging.
+        fs::create_dir_all(work.path().join("sdists")).unwrap();
+        fs::create_dir_all(work.path().join("sources")).unwrap();
+        let package = PlanPackage {
+            name: "sample".to_owned(),
+            version: "1.0.0".parse().unwrap(),
+            sdist_url: url.clone(),
+            sdist_sha256: String::new(),
+            requires: Vec::new(),
+        };
+        let source = SourceRequest {
+            kind,
+            index_url: None,
+            download_url: Some(url.clone()),
+            destination_filename: None,
+            git_project_url: None,
+            unverified_download: true,
+            download_host: None,
+        };
+        let source_dir = work.path().join("sources/sample-1.0.0");
+
+        // Act
+        let downloaded = stage_source(work.path(), &package, &source_dir, &source)
+            .await
+            .unwrap();
+
+        // Assert: the staged kind follows the request, so a tarball is never
+        // reported as an installable sdist.
+        assert_eq!(downloaded.kind, kind);
+        assert!(downloaded.path.is_file());
+        assert!(source_dir.join("MODULE.txt").is_file());
+    }
 }

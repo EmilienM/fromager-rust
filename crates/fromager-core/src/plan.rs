@@ -13,6 +13,7 @@ use pep508_rs::{
 use serde::{Deserialize, Serialize};
 
 use crate::config::{PackageSettings, Settings, load_package_settings};
+use crate::index::{IndexClient, parse_files};
 use crate::requirements::{Constraints, Pin, canonicalize};
 use crate::source::{SourceResolver, effective_source};
 use crate::tag::{TagLister, candidate_for_version, gitlab_archive_url, validate_tag_name};
@@ -103,6 +104,13 @@ pub fn read_plan(path: &Path) -> Result<Plan> {
 /// self-contained `git+...@{tag}` or archive URL. Such a package has no
 /// resolved requirements of its own; a transitive dependency of a git-sourced
 /// package is not planned here.
+///
+/// A `pypi-download` pin also bypasses uv: its version is looked up on the
+/// profile's index, where every release counts regardless of file type
+/// (fromager's `include_sdists` + `include_wheels` + `ignore_platform`), and
+/// the plan carries the substituted URL template with no digest. Like a git
+/// pin, it contributes no resolved requirements of its own. A `not-available`
+/// package fails here, naming the package.
 pub async fn resolve(
     pins: &[Pin],
     constraints: &Constraints,
@@ -140,20 +148,29 @@ pub async fn resolve(
             None => PackageSettings::default(),
         };
         let source = effective_source(&package_settings, &settings.variant);
-        let lister = TagLister::for_resolver(&source)
-            .with_context(|| format!("configuring the tag lister for {canonical}"))?;
-        let sub_plan = if let Some(lister) = lister {
-            resolve_git_pin(pin, &source, &lister)
+        source
+            .ensure_available(&canonical)
+            .with_context(|| format!("resolving pin {}=={}", pin.name, pin.version))?;
+        let sub_plan = if matches!(source, SourceResolver::PypiDownload { .. }) {
+            resolve_download_pin(pin, &source)
                 .await
-                .with_context(|| format!("resolving git pin {}=={}", pin.name, pin.version))?
+                .with_context(|| format!("resolving download pin {}=={}", pin.name, pin.version))?
         } else {
-            if !uv_verified {
-                verify_uv().await?;
-                uv_verified = true;
+            let lister = TagLister::for_resolver(&source)
+                .with_context(|| format!("configuring the tag lister for {canonical}"))?;
+            if let Some(lister) = lister {
+                resolve_git_pin(pin, &source, &lister)
+                    .await
+                    .with_context(|| format!("resolving git pin {}=={}", pin.name, pin.version))?
+            } else {
+                if !uv_verified {
+                    verify_uv().await?;
+                    uv_verified = true;
+                }
+                resolve_pin(pin, index, constraints, settings, &work_dir)
+                    .await
+                    .with_context(|| format!("resolving pin {}=={}", pin.name, pin.version))?
             }
-            resolve_pin(pin, index, constraints, settings, &work_dir)
-                .await
-                .with_context(|| format!("resolving pin {}=={}", pin.name, pin.version))?
         };
         sub_plans.push(sub_plan);
     }
@@ -163,6 +180,55 @@ pub async fn resolve(
         mode: PlanMode::PerPackage,
         packages: merge_packages(sub_plans),
     })
+}
+
+/// Resolve a `pypi-download` pin against its configured index.
+///
+/// Every release on the index is visible, whatever its file type: a version
+/// published only as an incompatible wheel still resolves, because the
+/// provider downloads from its own URL template rather than from the index.
+/// The plan records the substituted template URL and leaves `sdist_sha256`
+/// empty, since the template artifact has no published digest.
+async fn resolve_download_pin(pin: &Pin, source: &SourceResolver) -> Result<Vec<PlanPackage>> {
+    let index_url = source
+        .index_url()
+        .expect("a pypi-download profile carries an index_url");
+    let canonical = canonicalize(&pin.name);
+    let client = IndexClient::new(Vec::new());
+    let body = client
+        .fetch_project_page(index_url, &canonical)
+        .await?
+        .with_context(|| format!("project {canonical} was not found on {index_url}"))?;
+    let files = parse_files(&body, &canonical)?;
+    if !files.iter().any(|file| file.version == pin.version) {
+        let mut versions: Vec<Version> = files.iter().map(|file| file.version.clone()).collect();
+        versions.sort();
+        versions.dedup();
+        let available = if versions.is_empty() {
+            "none".to_owned()
+        } else {
+            versions
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        bail!(
+            "no release of {canonical} on {index_url} matches {}=={}; available versions: {available}",
+            pin.name,
+            pin.version
+        );
+    }
+    let url = source
+        .substituted_download_url(&pin.version)
+        .expect("a validated pypi-download profile has a template");
+    Ok(vec![PlanPackage {
+        name: canonical,
+        version: pin.version.clone(),
+        sdist_url: url,
+        sdist_sha256: String::new(),
+        requires: Vec::new(),
+    }])
 }
 
 /// Resolve a pin against a git tag provider's tag list.

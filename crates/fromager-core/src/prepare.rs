@@ -16,7 +16,7 @@ use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
 use crate::index::{IndexClient, select_prebuilt_wheel};
 use crate::plan::{Plan, PlanPackage, read_plan, resolved_versions, verify_uv};
 use crate::requirements::canonicalize;
-use crate::source::{DownloadedSource, SourceKind, SourceRequest};
+use crate::source::{DownloadedSource, SourceKind, SourceRequest, effective_source};
 use crate::unpack::unpack_archive;
 use crate::uv::{
     UV_CACHE_DIR, filtered_parent_env, index_args_with_cache, installed_versions, uv_env,
@@ -539,7 +539,10 @@ async fn stage_archive(
 ///
 /// The template download is not the index sdist, so it has no published digest
 /// to verify; [`download_unverified`] streams it to disk and the safeness of
-/// the extraction is enforced by [`unpack_archive`].
+/// the extraction is enforced by [`unpack_archive`]. The settings-derived
+/// template is the trust anchor for this digest-less download, so the plan's
+/// URL must equal it exactly: a tampered `plan.lock` cannot redirect the
+/// download to another host or path.
 async fn stage_download(
     work_dir: &Path,
     package: &PlanPackage,
@@ -550,6 +553,13 @@ async fn stage_download(
         .download_url
         .as_deref()
         .expect("a download request carries its URL");
+    ensure!(
+        package.sdist_url.as_str() == url,
+        "the download of {} {} is configured as {url}, but the plan records {}",
+        package.name,
+        package.version,
+        package.sdist_url
+    );
     let file_name = match &source.destination_filename {
         Some(name) => name.clone(),
         None => format!(
@@ -709,6 +719,10 @@ async fn prepare_package(
         Some(dir) => load_package_settings(dir, &canonical)?,
         None => PackageSettings::default(),
     };
+    let resolver = effective_source(&package_settings, &context.settings.variant);
+    resolver
+        .ensure_available(&canonical)
+        .with_context(|| format!("resolving the source of {canonical}"))?;
     let source = SourceRequest::for_package(
         &package_settings,
         &context.settings.variant,

@@ -439,3 +439,111 @@ async fn test_resolve_git_pin_keeps_the_pin_version_spelling() {
         "git+https://github.com/org/repo@v1.0.0"
     );
 }
+
+// pypi-download resolves its version on the configured index and downloads
+// from a URL template; not-available fails at plan time.
+
+#[tokio::test]
+async fn test_resolve_pypi_download_pin_accepts_a_wheel_only_release() {
+    // Arrange: the index publishes 1.2.3 only as a wheel, with no sdist. The
+    // pypi-download profile considers all releases, like fromager's
+    // include_sdists + include_wheels + ignore_platform resolver.
+    let server = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"{"files":[{"filename":"demo-1.2.3-py3-none-any.whl","url":"https://files.test/demo-1.2.3-py3-none-any.whl","hashes":{"sha256":"00"}}]}"#,
+        )]
+    })
+    .await;
+    let source = format!(
+        "source:\n  provider: pypi-download\n  index_url: {}/simple/\n  download_url: https://downloads.test/demo-{{version}}.tar.gz\n  download_kind: tarball\n",
+        server.url
+    );
+
+    // Act
+    let plan = resolve_git_pin_in(&source, "demo==1.2.3").await.unwrap();
+
+    // Assert: the plan carries the substituted template URL and no digest.
+    assert_eq!(plan.packages.len(), 1);
+    assert_eq!(plan.packages[0].name, "demo");
+    assert_eq!(plan.packages[0].version, version("1.2.3"));
+    assert_eq!(
+        plan.packages[0].sdist_url,
+        "https://downloads.test/demo-1.2.3.tar.gz"
+    );
+    assert!(plan.packages[0].sdist_sha256.is_empty());
+    assert!(plan.packages[0].requires.is_empty());
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    assert!(
+        server.requests.lock().unwrap()[0].contains("/simple/demo/"),
+        "the configured index must be queried"
+    );
+}
+
+#[tokio::test]
+async fn test_resolve_pypi_download_pin_encodes_the_version_in_the_url() {
+    // Arrange: a local version's `+` must not change the URL's meaning.
+    let server = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"{"files":[{"filename":"demo-1.0+cu118.tar.gz","url":"https://files.test/demo-1.0+cu118.tar.gz","hashes":{"sha256":"00"}}]}"#,
+        )]
+    })
+    .await;
+    let source = format!(
+        "source:\n  provider: pypi-download\n  index_url: {}/simple/\n  download_url: https://downloads.test/demo-{{version}}.tar.gz\n  download_kind: sdist\n",
+        server.url
+    );
+
+    // Act
+    let plan = resolve_git_pin_in(&source, "demo==1.0+cu118")
+        .await
+        .unwrap();
+
+    // Assert
+    assert_eq!(
+        plan.packages[0].sdist_url,
+        "https://downloads.test/demo-1.0%2Bcu118.tar.gz"
+    );
+}
+
+#[tokio::test]
+async fn test_resolve_pypi_download_pin_reports_available_versions() {
+    // Arrange: the pinned version is not published on the index.
+    let server = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"{"files":[{"filename":"demo-1.0.0.tar.gz","url":"https://files.test/demo-1.0.0.tar.gz","hashes":{"sha256":"00"}}]}"#,
+        )]
+    })
+    .await;
+    let source = format!(
+        "source:\n  provider: pypi-download\n  index_url: {}/simple/\n  download_url: https://downloads.test/demo-{{version}}.tar.gz\n  download_kind: tarball\n",
+        server.url
+    );
+
+    // Act
+    let err = resolve_git_pin_in(&source, "demo==2.0.0")
+        .await
+        .unwrap_err();
+
+    // Assert
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("available versions: 1.0.0"),
+        "got: {message}"
+    );
+}
+
+#[tokio::test]
+async fn test_resolve_not_available_pin_errors_at_plan_time() {
+    // Arrange: a package marked unavailable needs no index or uv.
+    // Act
+    let err = resolve_git_pin_in("source:\n  provider: not-available\n", "demo==1.0.0")
+        .await
+        .unwrap_err();
+
+    // Assert: the error names the package, as fromager's resolver_provider does.
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("package demo is not available"),
+        "got: {message}"
+    );
+}

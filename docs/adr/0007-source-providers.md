@@ -46,7 +46,11 @@ GitLab requires at least `group/repo`) and `matcher`. Both hosts accept an
 optional `api_url`: GitHub's defaults to `https://api.github.com` and GitLab's
 to the project URL's scheme and host, for Enterprise, reverse proxies, and
 hermetic tests. `pypi-download` requires `download_url` containing
-`{version}` and `download_kind`.
+`{version}` and `download_kind`. The template also understands the f-string
+component forms `{version.major}`, `{version.minor}`, and `{version.patch}`
+(and `{version.micro}`), as fromager's provider templates do; the substituted
+value is percent-encoded for a URL so a local version such as `1.0+cu118` or
+an epoch such as `1!2.0` reaches the server literally.
 
 **Matcher divergence.** fromager's `matcher_factory` is a Python
 `ImportString` returning a compiled pattern. Ours is a regex string with
@@ -74,6 +78,20 @@ validated against a conservative charset before entering git argv or a URL,
 GitLab paths are percent-encoded, and the plan URL's project must equal the
 configured `project_url`.
 
+**Download providers.** A `pypi-download` pin bypasses `uv` and resolves its
+version on the profile's `index_url`, where every release is visible whatever
+its file type: a version published only as a wheel still resolves, matching
+fromager's `include_sdists` + `include_wheels` + `ignore_platform`. The plan
+carries the substituted URL template and an empty `sdist_sha256`. The template
+artifact has no published digest, so prepare downloads it unverified (logging
+the observed sha256), and the settings-derived template is the trust anchor:
+the plan URL must equal the substituted template exactly, so a tampered
+`plan.lock` cannot redirect the download to another host or path (the tag
+providers instead bind the URL's host to the configured provider).
+`download_kind` selects the staged kind, so a `tarball` stays a tarball.
+`not-available` fails at both plan and prepare time with
+`package <name> is not available`.
+
 **Precedence.** A package's `variants.<name>.source` wins over its
 package-level `source:`; with neither set, the legacy settings map onto a
 provider; with no legacy source settings, behavior is the default
@@ -88,8 +106,10 @@ and `variants.<name>.env`. `download_source.url` maps to `pypi-download`
 `wheel_server_url` maps to `pypi-prebuilt`, and a lone `resolver_dist` keeps
 `pypi-sdist` with its index and cooldown overrides. An explicit `source:` is
 mutually exclusive with the legacy source fields at either level, and the
-conflict fails at load time. M3 resolves versions with `uv`, so the inclusion
-flags are carried but not yet applied.
+conflict fails at load time. A legacy `download_source.url` maps onto
+`pypi-download`, so it resolves on its index with every release visible; the
+`include_sdists`/`include_wheels`/`ignore_platform` flags are carried for the
+other PyPI profiles, which still resolve versions with `uv`.
 
 ## Consequences
 

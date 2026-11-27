@@ -407,7 +407,9 @@ fn test_source_kind_from_url() {
 // The legacy settings surface: shapes taken from the fondue corpus, the
 // legacy-to-provider mapping, and the exclusivity rules.
 
-use fromager_core::source::{DEFAULT_INDEX_URL, SourceRequest, substitute_version};
+use fromager_core::source::{
+    DEFAULT_INDEX_URL, SourceRequest, substitute_url_version, substitute_version,
+};
 use pep440_rs::Version;
 
 #[test]
@@ -486,6 +488,94 @@ fn test_substitute_version_handles_both_template_forms() {
         substitute_version("https://host/demo-{version}.tar.gz", &version),
         "https://host/demo-14.1.1.tar.gz"
     );
+}
+
+#[test]
+fn test_substitute_version_supports_fstring_component_forms() {
+    // Arrange: fromager's provider templates support f-string expressions
+    // such as `{version.major}`.
+    let version: Version = "1.2.3".parse().unwrap();
+    let short: Version = "2".parse().unwrap();
+
+    // Act and assert
+    assert_eq!(
+        substitute_version(
+            "https://host/v{version}/pkg-{version.major}.{version.minor}.{version.patch}.tar.gz",
+            &version
+        ),
+        "https://host/v1.2.3/pkg-1.2.3.tar.gz"
+    );
+    // Missing release components substitute as 0, matching packaging.
+    assert_eq!(
+        substitute_version("{version.major}.{version.minor}.{version.patch}", &short),
+        "2.0.0"
+    );
+}
+
+#[test]
+fn test_substitute_url_version_percent_encodes_special_characters() {
+    // Arrange: a local version uses `+`, which is ambiguous in a URL path, and
+    // an epoch uses `!`.
+    let local: Version = "1.0+cu118".parse().unwrap();
+    let epoch: Version = "1!2.0".parse().unwrap();
+    let plain: Version = "1.2.3".parse().unwrap();
+
+    // Act and assert: reserved characters are encoded, ordinary version
+    // characters stay readable.
+    assert_eq!(
+        substitute_url_version("https://files.test/demo-{version}.tar.gz", &local),
+        "https://files.test/demo-1.0%2Bcu118.tar.gz"
+    );
+    assert_eq!(
+        substitute_url_version("https://files.test/v{version}/demo.tar.gz", &epoch),
+        "https://files.test/v1%212.0/demo.tar.gz"
+    );
+    assert_eq!(
+        substitute_url_version(
+            "https://files.test/demo-{version.major}.{version.minor}.tar.gz",
+            &plain
+        ),
+        "https://files.test/demo-1.2.tar.gz"
+    );
+}
+
+#[test]
+fn test_source_request_marks_pypi_download_unverified_and_encodes_the_url() {
+    // Arrange: a URL-template download has no published digest, and its
+    // version goes into the URL.
+    let settings = load(
+        "source:\n  provider: pypi-download\n  download_url: https://files.test/demo-{version}.tar.gz\n  download_kind: tarball\n",
+    );
+    let version: Version = "1.0+cu118".parse().unwrap();
+
+    // Act
+    let request = SourceRequest::for_package(&settings, "cpu", &version).unwrap();
+
+    // Assert
+    assert_eq!(request.kind, SourceKind::Tarball);
+    assert!(request.unverified_download);
+    assert_eq!(
+        request.download_url.as_deref(),
+        Some("https://files.test/demo-1.0%2Bcu118.tar.gz")
+    );
+    assert!(request.download_host.is_none());
+}
+
+#[test]
+fn test_not_available_names_the_package() {
+    // Arrange
+    let settings = load("source:\n  provider: not-available\n");
+    let source = settings.source.unwrap();
+
+    // Act
+    let err = source.ensure_available("demo").unwrap_err();
+
+    // Assert: the message is actionable and names the package.
+    assert!(
+        format!("{err}").contains("package demo is not available"),
+        "got: {err}"
+    );
+    assert!(SourceResolver::default().ensure_available("demo").is_ok());
 }
 
 #[test]

@@ -348,6 +348,26 @@ impl SourceResolver {
         }
     }
 
+    /// The concrete URL a `pypi-download` template produces for `version`.
+    ///
+    /// The substituted version is URL-encoded, so a local version such as
+    /// `1.0+cu118` cannot change the URL's meaning.
+    pub fn substituted_download_url(&self, version: &Version) -> Option<String> {
+        self.download_url()
+            .map(|template| substitute_url_version(template, version))
+    }
+
+    /// Fail when the profile declares the package unavailable.
+    ///
+    /// The message names `package`, so a `not-available` package fails clearly
+    /// at both plan and prepare time, matching fromager's resolver.
+    pub fn ensure_available(&self, package: &str) -> Result<()> {
+        if matches!(self, Self::NotAvailable {}) {
+            bail!("package {package} is not available");
+        }
+        Ok(())
+    }
+
     /// The git project URL of a git tag profile.
     pub fn project_url(&self) -> Option<&str> {
         match self {
@@ -723,12 +743,68 @@ fn normalize_template(template: &str) -> String {
 /// Substitute the resolved version into a URL or file-name template.
 ///
 /// Both the legacy `${version}` form and the provider `{version}` form are
-/// understood.
+/// understood, along with the f-string component forms `{version.major}`,
+/// `{version.minor}`, and `{version.patch}` (and `{version.micro}`, Python
+/// packaging's name for the patch component). A missing release component
+/// substitutes as `0`, matching packaging. The substituted text is not
+/// URL-encoded; use [`substitute_url_version`] for a URL template.
 pub fn substitute_version(template: &str, version: &Version) -> String {
-    let version = version.to_string();
-    template
-        .replace("${version}", &version)
-        .replace("{version}", &version)
+    substitute(template, version, false)
+}
+
+/// Substitute the resolved version into a URL template, percent-encoding the
+/// substituted values.
+///
+/// A PEP 440 version can contain characters that are unsafe or ambiguous in a
+/// URL path, such as `+` in a local version (`1.0+cu118`) and `!` in an epoch
+/// (`1!2.0`). Those characters are percent-encoded so the server receives the
+/// literal version; unreserved characters (letters, digits, `.`, `-`, `_`, `~`)
+/// are left as-is.
+pub fn substitute_url_version(template: &str, version: &Version) -> String {
+    substitute(template, version, true)
+}
+
+/// Replace every supported version placeholder in `template`.
+fn substitute(template: &str, version: &Version, encode: bool) -> String {
+    let release = version.release();
+    let component = |index: usize| release.get(index).copied().unwrap_or(0).to_string();
+    let full = version.to_string();
+    let substitutions = [
+        ("{version.major}", component(0)),
+        ("{version.minor}", component(1)),
+        ("{version.patch}", component(2)),
+        ("{version.micro}", component(2)),
+        ("${version}", full.clone()),
+        ("{version}", full),
+    ];
+    let mut result = template.to_owned();
+    // Attribute forms come first: `{version}` is a prefix of
+    // `{version.major}`, so replacing the plain form first would leave a
+    // dangling `.major}` behind. `${version}` precedes `{version}` for the
+    // same reason.
+    for (placeholder, value) in substitutions {
+        let value = if encode {
+            percent_encode(&value)
+        } else {
+            value
+        };
+        result = result.replace(placeholder, &value);
+    }
+    result
+}
+
+/// Percent-encode every byte outside the RFC 3986 unreserved set.
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
 }
 
 /// What the prepare stage needs to know about a package's effective source.
@@ -755,18 +831,23 @@ pub struct SourceRequest {
     /// project against this configured value so a tampered plan cannot
     /// redirect the clone.
     pub git_project_url: Option<String>,
-    /// Whether the provider publishes no digest for its archive.
+    /// Whether the provider publishes no digest for its artifact.
     ///
-    /// A git tag archive has no digest in either API, so prepare downloads it
-    /// unverified. The flag comes from the settings-derived profile, never from
-    /// an empty hash in the plan, so a tampered `plan.lock` cannot opt an
-    /// ordinary source into the unverified path.
+    /// A git tag archive has no digest in either API, and a `pypi-download`
+    /// template names an arbitrary artifact rather than the index sdist, so
+    /// neither has a published digest. The flag comes from the
+    /// settings-derived profile, never from an empty hash in the plan, so a
+    /// tampered `plan.lock` cannot opt an ordinary source into the unverified
+    /// path.
     pub unverified_download: bool,
     /// Host an unverified archive URL must name.
     ///
     /// It binds the plan URL to the configured provider: GitHub's API host for
     /// `github-tag-download`, or the project server for `gitlab-tag-download`.
-    /// A mismatched host is rejected before downloading.
+    /// A mismatched host is rejected before downloading. A `pypi-download`
+    /// template names an arbitrary host chosen in settings, so it is bound by
+    /// exact URL instead (see [`download_url`](Self::download_url)); this field
+    /// stays `None` there.
     pub download_host: Option<String>,
 }
 
@@ -789,9 +870,7 @@ impl SourceRequest {
                 source.provider()
             )
         })?;
-        let download_url = source
-            .download_url()
-            .map(|template| substitute_version(template, version));
+        let download_url = source.substituted_download_url(version);
         let destination_filename = match &source {
             SourceResolver::PypiDownload { .. } => package
                 .download_source
@@ -802,7 +881,9 @@ impl SourceRequest {
         };
         let unverified_download = matches!(
             source,
-            SourceResolver::GithubTagDownload { .. } | SourceResolver::GitlabTagDownload { .. }
+            SourceResolver::PypiDownload { .. }
+                | SourceResolver::GithubTagDownload { .. }
+                | SourceResolver::GitlabTagDownload { .. }
         );
         let download_host = match &source {
             SourceResolver::GithubTagDownload { api_url, .. } => {
