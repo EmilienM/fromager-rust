@@ -1639,6 +1639,7 @@ fn multi_target_sbom_settings() -> Settings {
             creators: Vec::new(),
             purl_type: "pypi".to_owned(),
             repository_url: None,
+            filename: "fromager.spdx.json".to_owned(),
         }),
         ..Settings::default()
     }
@@ -1920,6 +1921,7 @@ async fn test_single_target_run_records_the_target_without_changing_shared_entri
             creators: Vec::new(),
             purl_type: "pypi".to_owned(),
             repository_url: None,
+            filename: "fromager.spdx.json".to_owned(),
         }),
         ..Settings::default()
     };

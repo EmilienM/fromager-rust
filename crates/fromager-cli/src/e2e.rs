@@ -16,7 +16,9 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
     use std::thread;
+    use std::time::{Duration, Instant};
 
+    use fromager_core::artifact::find_oras;
     use fromager_core::migrate::{MigrateOptions, migrate};
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
@@ -875,6 +877,245 @@ mod tests {
             snapshot(&copied),
             after_first,
             "the second run must leave every file byte-identical"
+        );
+    }
+
+    /// SPDX document embedded in the e2e wheel; its package entry carries a
+    /// `pkg:pypi/` PURL, which the release contract asserts.
+    const ARTIFACT_SBOM: &str = r#"{
+  "spdxVersion": "SPDX-2.3",
+  "dataLicense": "CC0-1.0",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "name": "demo-1.0.0",
+  "documentNamespace": "https://spdx.test/demo-1.0.0",
+  "creationInfo": {
+    "created": "2026-01-01T00:00:00Z",
+    "creators": ["Tool: fromager-e2e"]
+  },
+  "packages": [
+    {
+      "SPDXID": "SPDXRef-wheel-demo-1.0.0",
+      "name": "demo",
+      "versionInfo": "1.0.0",
+      "downloadLocation": "NOASSERTION",
+      "supplier": "NOASSERTION",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:pypi/demo@1.0.0"
+        }
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-wheel-demo-1.0.0"
+    }
+  ]
+}
+"#;
+
+    /// Write `demo-1.0.0-py3-none-any.whl` with a contract-satisfying SBOM.
+    fn write_artifact_wheel(dir: &Path) {
+        let file = fs::File::create(dir.join("demo-1.0.0-py3-none-any.whl")).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        let mut add = |name: &str, contents: &str| {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(contents.as_bytes()).unwrap();
+        };
+        add(
+            "demo-1.0.0.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: demo\nVersion: 1.0.0\nLicense: MIT\n",
+        );
+        add(
+            "demo-1.0.0.dist-info/sboms/fromager.spdx.json",
+            ARTIFACT_SBOM,
+        );
+        writer.finish().unwrap();
+    }
+
+    /// Whether `name` resolves to a file on `PATH`.
+    fn command_exists(name: &str) -> bool {
+        std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path)
+                .map(|directory| directory.join(name))
+                .any(|candidate| candidate.is_file())
+        })
+    }
+
+    /// An unused local port, released immediately after discovery.
+    fn free_port() -> Option<u16> {
+        let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+        listener.local_addr().ok().map(|address| address.port())
+    }
+
+    /// Wait until `address` (host:port) accepts TCP connections.
+    fn wait_for_port(address: &str, timeout: Duration) -> bool {
+        use std::net::ToSocketAddrs;
+
+        let Ok(mut addresses) = address.to_socket_addrs() else {
+            return false;
+        };
+        let Some(address) = addresses.next() else {
+            return false;
+        };
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
+    /// A local OCI registry for the artifact e2e, removed on drop.
+    struct LocalRegistry {
+        /// Container engine that started the registry, if this test owns it.
+        engine: Option<String>,
+        /// Container name, if this test owns the registry.
+        container: Option<String>,
+        /// `host:port` of the registry.
+        address: String,
+    }
+
+    impl LocalRegistry {
+        /// Use `FROMAGER_E2E_REGISTRY`, else start `registry:2` with podman or
+        /// docker; return `None` when neither is available.
+        fn start() -> Option<Self> {
+            if let Ok(address) = std::env::var("FROMAGER_E2E_REGISTRY") {
+                return Some(Self {
+                    engine: None,
+                    container: None,
+                    address,
+                });
+            }
+            let engine = ["podman", "docker"]
+                .into_iter()
+                .find(|engine| command_exists(engine))?;
+            let port = free_port()?;
+            let container = format!("fromager-e2e-registry-{}", std::process::id());
+            let status = Command::new(engine)
+                .args([
+                    "run",
+                    "-d",
+                    "--rm",
+                    "--name",
+                    &container,
+                    "-p",
+                    &format!("127.0.0.1:{port}:5000"),
+                    "registry:2",
+                ])
+                .status()
+                .ok()?;
+            if !status.success() {
+                return None;
+            }
+            let address = format!("127.0.0.1:{port}");
+            if !wait_for_port(&address, Duration::from_secs(10)) {
+                let _ = Command::new(engine).args(["rm", "-f", &container]).status();
+                return None;
+            }
+            Some(Self {
+                engine: Some(engine.to_owned()),
+                container: Some(container),
+                address,
+            })
+        }
+    }
+
+    impl Drop for LocalRegistry {
+        fn drop(&mut self) {
+            if let (Some(engine), Some(container)) = (&self.engine, &self.container) {
+                let _ = Command::new(engine).args(["rm", "-f", container]).status();
+            }
+        }
+    }
+
+    /// Push a finished artifact to a local registry and pull it back.
+    ///
+    /// Run with `cargo test -p fromager-cli --features e2e artifact_oras --
+    /// --nocapture`. The test starts `registry:2` through podman or docker, or
+    /// uses the registry named by `FROMAGER_E2E_REGISTRY` (a `host:port`
+    /// without a scheme). It skips with a notice when `oras` or a registry is
+    /// unavailable.
+    #[test]
+    fn test_artifact_oras_round_trip_against_a_local_registry() {
+        // Arrange: both the oras CLI and a local registry are optional.
+        if find_oras().is_none() {
+            eprintln!("skipping the artifact oras e2e: oras is not on PATH");
+            return;
+        }
+        let Some(registry) = LocalRegistry::start() else {
+            eprintln!(
+                "skipping the artifact oras e2e: no local registry (set FROMAGER_E2E_REGISTRY or install podman/docker)"
+            );
+            return;
+        };
+        let root = TempDir::new().unwrap();
+        let artifact = root.path().join("artifact");
+        fs::create_dir_all(&artifact).unwrap();
+        write_artifact_wheel(&artifact);
+        fs::write(artifact.join("demo-1.0.0.tar.gz"), b"source distribution").unwrap();
+
+        // Act: the CLI verifies the SBOM contract and pushes the artifact.
+        let reference = format!("{}/fromager/e2e:test", registry.address);
+        let output = run_cli(
+            root.path(),
+            &[
+                "artifact",
+                "--artifact-dir",
+                artifact.to_str().unwrap(),
+                "--push",
+                &reference,
+                "--plain-http",
+            ],
+            "artifact-push.log",
+        );
+        assert_success(&output, root.path(), "artifact-push.log");
+        let log = fs::read_to_string(root.path().join("artifact-push.log")).unwrap();
+        assert!(log.contains("artifact: pushed"), "the push must run: {log}");
+
+        // Pull the tree back and re-verify the same file digests.
+        let pulled = root.path().join("pulled");
+        fs::create_dir_all(&pulled).unwrap();
+        let status = Command::new("oras")
+            .args([
+                "pull",
+                "--plain-http",
+                "-o",
+                pulled.to_str().unwrap(),
+                &reference,
+            ])
+            .status()
+            .expect("running oras pull");
+        assert!(status.success(), "oras pull failed");
+        for name in ["demo-1.0.0-py3-none-any.whl", "demo-1.0.0.tar.gz"] {
+            assert_eq!(
+                sha256(&pulled.join(name)),
+                sha256(&artifact.join(name)),
+                "{name} changed in the round trip"
+            );
+        }
+
+        // The manifest carries the wheel artifact type.
+        let output = Command::new("oras")
+            .args(["manifest", "fetch", "--plain-http", &reference])
+            .output()
+            .expect("running oras manifest fetch");
+        assert!(
+            output.status.success(),
+            "oras manifest fetch failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let manifest = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            manifest.contains("\"artifactType\":\"application/vnd.python.wheels\""),
+            "unexpected manifest: {manifest}"
         );
     }
 }

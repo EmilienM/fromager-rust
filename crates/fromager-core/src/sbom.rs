@@ -4,7 +4,8 @@
 //! wheel, the upstream source it was generated from, and the components of
 //! any pre-existing CycloneDX SBOMs (for example maturin's
 //! `rust.cyclonedx.json`). The document is written to
-//! `.dist-info/sboms/fromager.spdx.json`.
+//! `.dist-info/sboms/fromager.spdx.json` by default; the `sbom.filename`
+//! setting can rename it.
 //!
 //! The wheel package entry carries an `OTHER` SPDX annotation naming the
 //! Python target the wheel was built for, so the SBOM records the target
@@ -102,6 +103,11 @@ pub struct SbomSettings {
     pub purl_type: String,
     /// Default `repository_url` qualifier added to the wheel purl.
     pub repository_url: Option<String>,
+    /// File name of the generated SPDX document inside `.dist-info/sboms/`.
+    ///
+    /// The release contract defaults to fromager's name. A fondue settings file
+    /// can flip it to the name its release tooling expects.
+    pub filename: String,
 }
 
 impl Default for SbomSettings {
@@ -112,6 +118,7 @@ impl Default for SbomSettings {
             creators: Vec::new(),
             purl_type: "pypi".to_owned(),
             repository_url: None,
+            filename: SBOM_FILENAME.to_owned(),
         }
     }
 }
@@ -372,8 +379,15 @@ pub fn generate_sbom(
 /// Merge the components of pre-existing CycloneDX SBOMs into `doc`.
 ///
 /// Every component is added as a package the wheel `CONTAINS`. The original
-/// CycloneDX files are only read; `fromager.spdx.json` is skipped.
-pub fn merge_cyclonedx_sboms(doc: &mut SpdxDocument, sboms_dir: &Path, name: &str, version: &str) {
+/// CycloneDX files are only read; the generated `generated_filename` document
+/// is skipped.
+pub fn merge_cyclonedx_sboms(
+    doc: &mut SpdxDocument,
+    sboms_dir: &Path,
+    name: &str,
+    version: &str,
+    generated_filename: &str,
+) {
     if !sboms_dir.is_dir() {
         return;
     }
@@ -412,7 +426,7 @@ pub fn merge_cyclonedx_sboms(doc: &mut SpdxDocument, sboms_dir: &Path, name: &st
             .and_then(OsStr::to_str)
             .unwrap_or_default()
             .to_owned();
-        if !sbom_path.is_file() || file_name == SBOM_FILENAME {
+        if !sbom_path.is_file() || file_name == generated_filename {
             continue;
         }
         let contents = match fs::read_to_string(&sbom_path) {
@@ -507,10 +521,11 @@ pub fn merge_cyclonedx_sboms(doc: &mut SpdxDocument, sboms_dir: &Path, name: &st
     };
 }
 
-/// Generate and write `.dist-info/sboms/fromager.spdx.json` when enabled.
+/// Generate and write the wheel's SPDX document when enabled.
 ///
-/// Returns the written path, or `None` when the global settings have no
-/// `sbom:` section.
+/// The file lands at `.dist-info/sboms/<sbom.filename>`, which defaults to
+/// `fromager.spdx.json`. Returns the written path, or `None` when the global
+/// settings have no `sbom:` section.
 pub fn write_sbom(
     dist_info_dir: &Path,
     settings: &Settings,
@@ -522,6 +537,11 @@ pub fn write_sbom(
     let Some(sbom_settings) = settings.sbom.as_ref() else {
         return Ok(None);
     };
+    ensure!(
+        crate::config::is_plain_file_name(&sbom_settings.filename),
+        "sbom.filename {:?} must be a plain file name",
+        sbom_settings.filename
+    );
     let metadata_path = dist_info_dir.join("METADATA");
     ensure!(
         metadata_path.is_file(),
@@ -543,17 +563,18 @@ pub fn write_sbom(
         &dist_info_dir.join(SBOMS_SUBDIR),
         name,
         &wheel_version.to_string(),
+        &sbom_settings.filename,
     );
-    let path = write_document(&doc, dist_info_dir)?;
+    let path = write_document(&doc, dist_info_dir, &sbom_settings.filename)?;
     Ok(Some(path))
 }
 
-/// Write `doc` to `.dist-info/sboms/fromager.spdx.json`, creating the
-/// `sboms/` directory if needed.
-fn write_document(doc: &SpdxDocument, dist_info_dir: &Path) -> Result<PathBuf> {
+/// Write `doc` to `.dist-info/sboms/<filename>`, creating the `sboms/`
+/// directory if needed.
+fn write_document(doc: &SpdxDocument, dist_info_dir: &Path, filename: &str) -> Result<PathBuf> {
     let sboms_dir = dist_info_dir.join(SBOMS_SUBDIR);
     fs::create_dir_all(&sboms_dir).with_context(|| format!("creating {}", sboms_dir.display()))?;
-    let path = sboms_dir.join(SBOM_FILENAME);
+    let path = sboms_dir.join(filename);
     let mut contents =
         serde_json::to_string_pretty(doc).context("serializing the SPDX document")?;
     contents.push('\n');
@@ -1455,6 +1476,7 @@ mod tests {
             creators: vec!["Organization: Red Hat".to_owned()],
             purl_type: "pypi".to_owned(),
             repository_url: Some("https://packages.redhat.com".to_owned()),
+            filename: SBOM_FILENAME.to_owned(),
         }
     }
 
@@ -1720,7 +1742,7 @@ mod tests {
         let mut doc = doc("License: MIT\n");
 
         // Act.
-        merge_cyclonedx_sboms(&mut doc, &sboms, "demo", "1.2.3");
+        merge_cyclonedx_sboms(&mut doc, &sboms, "demo", "1.2.3", SBOM_FILENAME);
 
         // Assert: the original file is untouched and the component is merged.
         assert_eq!(fs::read_to_string(&original).unwrap(), cyclonedx);
@@ -1802,5 +1824,72 @@ mod tests {
         assert_eq!(parsed["spdxVersion"], "SPDX-2.3");
         assert_eq!(parsed["packages"][0]["versionInfo"], "1.2.3+local.1");
         assert!(contents.contains("\n  \"spdxVersion\": \"SPDX-2.3\""));
+    }
+
+    #[test]
+    fn test_write_sbom_honors_the_configured_filename() {
+        // Arrange: the release contract lets a settings file rename the
+        // generated SPDX document inside `.dist-info/sboms/`.
+        let dir = tempfile::tempdir().unwrap();
+        let dist_info = dir.path().join("demo-1.2.3.dist-info");
+        fs::create_dir_all(&dist_info).unwrap();
+        fs::write(dist_info.join("METADATA"), "License: MIT\n").unwrap();
+        let settings = Settings {
+            sbom: Some(SbomSettings {
+                filename: "acme.spdx.json".to_owned(),
+                ..settings()
+            }),
+            ..Settings::default()
+        };
+
+        // Act.
+        let written = write_sbom(
+            &dist_info,
+            &settings,
+            "demo",
+            &version("1.2.3"),
+            &version("1.2.3"),
+            "cp312",
+        )
+        .unwrap()
+        .unwrap();
+
+        // Assert: only the configured name is written.
+        assert_eq!(written, dist_info.join("sboms/acme.spdx.json"));
+        assert!(written.is_file());
+        assert!(!dist_info.join("sboms").join(SBOM_FILENAME).exists());
+    }
+
+    #[test]
+    fn test_write_sbom_rejects_a_filename_with_path_separators() {
+        // Arrange: a settings file must not be able to escape `sboms/`.
+        let dir = tempfile::tempdir().unwrap();
+        let dist_info = dir.path().join("demo-1.2.3.dist-info");
+        fs::create_dir_all(&dist_info).unwrap();
+        fs::write(dist_info.join("METADATA"), "License: MIT\n").unwrap();
+        let settings = Settings {
+            sbom: Some(SbomSettings {
+                filename: "../escape.spdx.json".to_owned(),
+                ..settings()
+            }),
+            ..Settings::default()
+        };
+
+        // Act.
+        let result = write_sbom(
+            &dist_info,
+            &settings,
+            "demo",
+            &version("1.2.3"),
+            &version("1.2.3"),
+            "cp312",
+        );
+
+        // Assert.
+        let err = result.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("filename"),
+            "unexpected error: {err:#}"
+        );
     }
 }

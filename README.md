@@ -16,6 +16,7 @@ One binary, four resumable stages, a composite, and package inspection commands:
 - `fromager prepare` downloads and digest-verifies sdists, unpacks them safely, applies per-package patches, vendors Rust crates for offline builds, and creates per-package `uv` venvs with build requirements.
 - `fromager build` drives PEP 517 hooks through a small stdlib-only Python shim, embeds fromager-compatible metadata into each wheel, stamps changelog-driven build tags, and can run fully offline against the vendored sources and the local flat index.
 - `fromager finish` collects the artifact directory with the built wheels, sdists, and `build-order.json`.
+- `fromager artifact` verifies the release contract (every wheel's dist-info SBOM carries a `pkg:pypi/` PURL) and pushes the collected wheels and sdists to a registry as an OCI artifact of type `application/vnd.python.wheels` through the optional `oras` CLI.
 - `fromager run` chains all four.
 - `fromager package list-versions --format json NAME` lists every published version of a distribution, the shape `fnd check-updates` consumes. Only the `json` format is implemented: an indented array of `package`, `version`, `upload_time`, `age_days`, and `cooldown` string fields.
 

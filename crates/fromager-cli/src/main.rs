@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use anyhow::{Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use fromager_core::artifact::{PushOutcome, collect_blobs, push_artifact, verify_wheel_sboms};
 use fromager_core::build::{BuildOptions, BuildOutcome, PARTIAL_FAILURES_FILE, build_with_cache};
 use fromager_core::config::{
     PackageSettings, Settings, load_package_settings, load_settings, parse_targets,
@@ -21,6 +22,7 @@ use fromager_core::plan::{Plan, PlanPackage, graph_key, read_plan, resolve, writ
 use fromager_core::prepare::{prepare, prepare_with_cache};
 use fromager_core::pytarget::PyTarget;
 use fromager_core::requirements::{Constraints, Pin, canonicalize, load_constraints, parse_pin};
+use fromager_core::sbom::SBOM_FILENAME;
 
 #[cfg(feature = "e2e")]
 mod e2e;
@@ -128,6 +130,8 @@ enum Command {
     Build(BuildArgs),
     /// Collect built wheels, sdists, and the build order into an artifact dir.
     Finish(FinishArgs),
+    /// Verify the SBOM contract and push the collected artifacts as an OCI artifact.
+    Artifact(ArtifactArgs),
     /// Run plan, prepare, build, and finish in sequence.
     Run(RunArgs),
     /// Run the pipeline and collect artifacts in fromager's repository layout.
@@ -252,6 +256,23 @@ struct FinishArgs {
     /// Directory receiving the collected artifacts.
     #[arg(long, default_value = "artifact")]
     artifact_dir: PathBuf,
+}
+
+/// Arguments for the release artifact command.
+#[derive(Debug, Args)]
+struct ArtifactArgs {
+    /// Directory holding the collected wheels and sdists.
+    ///
+    /// The directory is the one `finish` or the fnd layout wrote; only its
+    /// top-level wheels and source distributions become blobs.
+    #[arg(long, default_value = "artifact")]
+    artifact_dir: PathBuf,
+    /// OCI reference receiving the artifact, such as `quay.io/org/repo:tag`.
+    #[arg(long, value_name = "REF")]
+    push: String,
+    /// Use plain HTTP to reach the registry, for a local test registry.
+    #[arg(long)]
+    plain_http: bool,
 }
 
 /// Arguments for the composite run command.
@@ -441,6 +462,7 @@ async fn main() -> ExitCode {
         Command::Prepare(args) => run_prepare(args, &global).await,
         Command::Build(args) => run_build(args, &global).await,
         Command::Finish(args) => run_finish(args).await,
+        Command::Artifact(args) => run_artifact(args, &global).await,
         Command::Run(args) => run_pipeline(args, &global).await,
         Command::Bootstrap(args) => run_bootstrap(args, &global).await,
         Command::Package(args) => run_package(args, &global).await,
@@ -556,6 +578,42 @@ async fn run_build(args: BuildArgs, global: &GlobalArgs) -> Result<BuildOutcome>
 /// Run the finish stage.
 async fn run_finish(args: FinishArgs) -> Result<BuildOutcome> {
     finish(&args.work_dir, &args.artifact_dir).await?;
+    Ok(BuildOutcome::Complete)
+}
+
+/// Verify the release contract, then assemble and push the OCI artifact.
+///
+/// The SBOM filename comes from the global settings (`sbom.filename`, default
+/// `fromager.spdx.json`), and every wheel must carry a dist-info SBOM whose
+/// package entry has a `pkg:pypi/` PURL before the push starts. The push
+/// shells out to the `oras` CLI; when it is absent the command fails, because
+/// a requested publish must never look successful.
+async fn run_artifact(args: ArtifactArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
+    let settings_file = global.settings_file(None);
+    let settings = load_cli_settings(settings_file.as_deref())?;
+    let sbom_filename = settings
+        .sbom
+        .as_ref()
+        .map_or_else(|| SBOM_FILENAME.to_owned(), |sbom| sbom.filename.clone());
+    verify_wheel_sboms(&args.artifact_dir, &sbom_filename)?;
+    let blobs = collect_blobs(&args.artifact_dir)?;
+    println!(
+        "artifact: {} blob(s) in {}",
+        blobs.len(),
+        args.artifact_dir.display()
+    );
+    match push_artifact(
+        &args.artifact_dir,
+        &args.push,
+        &blobs,
+        None,
+        args.plain_http,
+    )? {
+        PushOutcome::Pushed => println!("artifact: pushed {}", args.push),
+        PushOutcome::SkippedNoOras => {
+            bail!("oras is not on PATH; cannot push {}", args.push);
+        }
+    }
     Ok(BuildOutcome::Complete)
 }
 

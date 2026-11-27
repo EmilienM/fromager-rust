@@ -111,6 +111,22 @@ fn test_sbom_settings_defaults() {
     assert!(sbom.creators.is_empty());
     assert_eq!(sbom.purl_type, "pypi");
     assert_eq!(sbom.repository_url, None);
+    assert_eq!(sbom.filename, "fromager.spdx.json");
+}
+
+#[test]
+fn test_sbom_filename_is_configurable() {
+    // Arrange: a settings file flipping the SBOM filename.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.yaml");
+    fs::write(&path, "sbom:\n  filename: redhat.spdx.json\n").unwrap();
+
+    // Act.
+    let settings = load_settings(&path).unwrap();
+
+    // Assert.
+    let sbom = settings.sbom.expect("the sbom section must parse");
+    assert_eq!(sbom.filename, "redhat.spdx.json");
 }
 
 #[test]

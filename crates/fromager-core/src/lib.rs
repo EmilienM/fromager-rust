@@ -1,6 +1,7 @@
 //! Core library for fromage-rust: config, graph, plan, build scheduling, and
 //! artifact collection.
 
+pub mod artifact;
 pub mod build;
 pub mod config;
 pub mod constraints;

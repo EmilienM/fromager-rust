@@ -69,8 +69,8 @@ pub struct Settings {
     /// SBOM generation settings.
     ///
     /// Fondue's global settings file carries an `sbom` section. When present,
-    /// the build stage writes `.dist-info/sboms/fromager.spdx.json`; when
-    /// absent, no SBOM is generated.
+    /// the build stage writes `.dist-info/sboms/<sbom.filename>` (default
+    /// `fromager.spdx.json`); when absent, no SBOM is generated.
     pub sbom: Option<crate::sbom::SbomSettings>,
     /// Subprocess environment filtering accepted for fondue compatibility;
     /// consumed in M3.
