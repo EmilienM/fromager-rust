@@ -117,6 +117,16 @@
 **Files:** `build.rs` (cache-filename hardening: join only `Path::file_name()`, reject separators; non-planned build-env resolution warning), `fndcompat.rs`/`index.rs` (reqwest netrc: parse `NETRC` for the cache gate's host, send basic auth — or, if netrc parsing is nontrivial without a new dep, implement the minimal netrc parser, ~60 lines), `constraints.rs` (prerelease filtering: exclude prereleases from satisfying consumer specifiers unless the specifier itself allows them — match packaging's SpecifierSet semantics via pep440_rs's prerelease handling), docs (TMPDIR note in README/CLAUDE.md).
 - Tests per item. Commit: `fix: M2 follow-ups — cache hardening, netrc, prerelease filtering`
 
+### Task 13: Corpus compatibility (added from the Task 2 review; execute BEFORE Task 12)
+
+**Files:** Modify `config.rs` (accept the remaining corpus fields), `plan.rs` (wheel-only tolerance, per-package index override), `prepare.rs` (build_dir root selection; archive-name recording), `finish.rs` (sdist collection via recorded names), `build.rs`/`scheduler.rs` as needed (exclusive_build mapping), ADR-0007 note.
+- Parse-accept with warnings, per the review's split: `annotations` (free-form passthrough, never consumed), `build_dir` (parse now; CONSUME: the prepared source root becomes `<unpacked>/<build_dir>` for pyproject/backend operations — verify against fromager's `pbi.build_dir`), `project_override` (reserved field; Task 7's `pyproject-build-system` op is its successor — warn that it is not applied until then), `build_options.exclusive_build` (parse on PackageBuildOptions; map to the heavy lane with a warning that full exclusivity is approximated).
+- Plan-stage prebuilt tolerance: a package whose effective variant is prebuilt (`pre_built: true` or a prebuilt `source:`/`wheel_server_url`) may be wheel-only in uv.lock — take name+version from the wheel entry instead of erroring on the missing sdist; the variant's `wheel_server_url` (and legacy `sdist_server_url`) feed the plan stage's index set for that package's resolution so private-wheel-server packages resolve.
+- Finish sdist collection: record the downloaded archive's actual filename in build-meta during prepare; `copy_sdists` accepts the recorded name (fixes cross-name `destination_filename`, e.g. tensorflow).
+- Tests: a full pipeline test (plan→prepare→build→finish) for a prebuilt-only package against a local wheel-only index (the gap the review found — no pipeline test exists); a settings file carrying all four corpus fields loads and warns; the tensorflow-style renamed archive collects; build_dir redirects the source root.
+
+---
+
 ### Task 12: e2e — git-sourced, prebuilt, and cooldown flows
 
 **Files:** `crates/fromager-cli/src/e2e.rs` (feature-gated); CI (`rust-e2e` job gains the new e2e or a new gated job).
