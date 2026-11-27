@@ -16,6 +16,7 @@ use fromager_core::graph::{BuildGraph, GRAPH_FILE};
 use fromager_core::index::{
     IndexClient, UploadTime, VersionRow, rows_to_json, version_rows_with_cooldown,
 };
+use fromager_core::migrate::{MigrateOptions, MigrationReport, migrate};
 use fromager_core::plan::{Plan, PlanPackage, graph_key, read_plan, resolve, write_plan};
 use fromager_core::prepare::{prepare, prepare_with_cache};
 use fromager_core::pytarget::PyTarget;
@@ -133,6 +134,8 @@ enum Command {
     Bootstrap(BootstrapArgs),
     /// Inspect package versions and other package metadata.
     Package(PackageArgs),
+    /// Operate on the settings corpus.
+    Settings(SettingsArgs),
 }
 
 /// Arguments for the plan stage.
@@ -387,6 +390,44 @@ enum OutputFormat {
     Json,
 }
 
+/// Commands for the settings corpus.
+#[derive(Debug, Args)]
+struct SettingsArgs {
+    #[command(subcommand)]
+    command: SettingsCommand,
+}
+
+/// Settings corpus commands.
+#[derive(Debug, Subcommand)]
+enum SettingsCommand {
+    /// Convert legacy settings files to the provider surface.
+    Migrate(MigrateArgs),
+}
+
+/// Arguments for `settings migrate`.
+#[derive(Debug, Args)]
+struct MigrateArgs {
+    /// Report what would change without writing anything; this is the default.
+    #[arg(long, conflicts_with = "write")]
+    dry_run: bool,
+    /// Rewrite the settings files and patch symlinks in place.
+    #[arg(long)]
+    write: bool,
+    /// Directory holding per-package patch trees.
+    ///
+    /// Defaults to the `patches` directory next to DIR.
+    #[arg(long, value_name = "DIR")]
+    patches_dir: Option<PathBuf>,
+    /// Directory holding the Python package plugins.
+    ///
+    /// Defaults to `package_plugins` two levels above DIR, the fondue layout.
+    #[arg(long, value_name = "DIR")]
+    plugins_dir: Option<PathBuf>,
+    /// Settings directory holding `<name>.yaml` files.
+    #[arg(value_name = "DIR")]
+    dir: PathBuf,
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let Cli { global, command } = Cli::parse();
@@ -403,6 +444,7 @@ async fn main() -> ExitCode {
         Command::Run(args) => run_pipeline(args, &global).await,
         Command::Bootstrap(args) => run_bootstrap(args, &global).await,
         Command::Package(args) => run_package(args, &global).await,
+        Command::Settings(args) => run_settings(args),
     };
     match &outcome {
         Ok(BuildOutcome::PartialFailures(failures)) => eprintln!(
@@ -521,6 +563,125 @@ async fn run_finish(args: FinishArgs) -> Result<BuildOutcome> {
 async fn run_package(args: PackageArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
     match args.command {
         PackageCommand::ListVersions(args) => run_list_versions(args, global).await,
+    }
+}
+
+/// Run a settings corpus command.
+fn run_settings(args: SettingsArgs) -> Result<BuildOutcome> {
+    match args.command {
+        SettingsCommand::Migrate(args) => run_settings_migrate(args),
+    }
+}
+
+/// Migrate the settings corpus, printing a report and failing on any file that
+/// cannot be converted safely.
+///
+/// The command is a dry run unless `--write` is given. `--write` is
+/// all-or-nothing: when a file would be only partially converted, the run
+/// writes nothing and exits with an error naming every affected package.
+fn run_settings_migrate(args: MigrateArgs) -> Result<BuildOutcome> {
+    let write = args.write && !args.dry_run;
+    let patches_dir = args.patches_dir.or_else(|| default_patches_dir(&args.dir));
+    let plugins_dir = args.plugins_dir.or_else(|| default_plugins_dir(&args.dir));
+    let report = migrate(&MigrateOptions {
+        settings_dir: &args.dir,
+        patches_dir: patches_dir.as_deref(),
+        plugins_dir: plugins_dir.as_deref(),
+        write,
+    })?;
+    print_migration_report(&report, write);
+    if report.is_clean() {
+        Ok(BuildOutcome::Complete)
+    } else {
+        bail!("{}", report.error_message());
+    }
+}
+
+/// The `patches` directory next to a settings directory, when it exists.
+fn default_patches_dir(settings_dir: &Path) -> Option<PathBuf> {
+    let candidate = settings_dir.parent()?.join("patches");
+    candidate.is_dir().then_some(candidate)
+}
+
+/// The fondue `package_plugins` directory two levels above the settings dir.
+fn default_plugins_dir(settings_dir: &Path) -> Option<PathBuf> {
+    let candidate = settings_dir.parent()?.parent()?.join("package_plugins");
+    candidate.is_dir().then_some(candidate)
+}
+
+/// Print a migration report, one line per converted, retained, or failed file.
+fn print_migration_report(report: &MigrationReport, write: bool) {
+    let mode = if write { "write" } else { "dry run" };
+    println!("settings migration ({mode})");
+    if !report.converted.is_empty() {
+        println!(
+            "note: converted files are re-serialized; YAML comments and original key order are not preserved"
+        );
+    }
+    println!("converted: {}", report.converted.len());
+    for converted in &report.converted {
+        println!("  {} ({})", converted.path.display(), converted.package);
+    }
+    println!("pass-through: {}", report.pass_through.len());
+    for path in &report.pass_through {
+        println!("  {}", path.display());
+    }
+    println!("hook-retained: {}", report.hook_retained.len());
+    for retained in &report.hook_retained {
+        println!(
+            "  {} ({}): {}",
+            retained.path.display(),
+            retained.package,
+            retained.reason
+        );
+    }
+    println!(
+        "symlinked settings (skipped): {}",
+        report.symlinked_settings.len()
+    );
+    for path in &report.symlinked_settings {
+        println!("  {}", path.display());
+    }
+    println!("patch symlinks: {}", report.patch_symlinks.len());
+    for path in &report.patch_symlinks {
+        println!("  {}", path.display());
+    }
+    println!(
+        "dangling patch symlinks (left alone): {}",
+        report.dangling_patch_symlinks.len()
+    );
+    for path in &report.dangling_patch_symlinks {
+        println!("  {}", path.display());
+    }
+    if !report.dropped_destination_filenames.is_empty() {
+        println!(
+            "dropped destination filenames (the provider surface cannot express them): {}",
+            report.dropped_destination_filenames.len()
+        );
+        for dropped in &report.dropped_destination_filenames {
+            println!(
+                "  {} ({}): {}",
+                dropped.path.display(),
+                dropped.package,
+                dropped.template
+            );
+        }
+    }
+    println!("errors: {}", report.errors.len());
+    for error in &report.errors {
+        println!(
+            "  {} ({}): {}",
+            error.path.display(),
+            error.package,
+            error.reason
+        );
+    }
+    if write && report.is_clean() {
+        println!(
+            "wrote {} settings file(s) and materialized {} patch symlink(s)",
+            report.converted.len(),
+            report.patch_symlinks.len()
+        );
     }
 }
 

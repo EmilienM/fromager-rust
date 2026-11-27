@@ -8,7 +8,8 @@ use std::sync::{Mutex, OnceLock};
 use anyhow::{Context, Result, bail, ensure};
 use pep440_rs::Version;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::Deserializer;
+use serde::de::{DeserializeOwned, Error as DeError};
 
 use crate::patchops::{PatchOp, ProjectOverride};
 use crate::pytarget::PyTarget;
@@ -124,6 +125,7 @@ pub struct VariantSettings {
     ///
     /// They are layered over the package-level [`PackageSettings::env`], so a
     /// variant value wins when both set the same variable.
+    #[serde(default, deserialize_with = "deserialize_env")]
     pub env: BTreeMap<String, String>,
     /// Legacy switch selecting a prebuilt wheel from an index.
     ///
@@ -248,6 +250,37 @@ pub(crate) fn is_plain_file_name(name: &str) -> bool {
         && components.next().is_none()
 }
 
+/// Deserialize an `env:` mapping, coercing scalar values to strings.
+///
+/// fromager accepts a YAML boolean or number as an environment variable value
+/// and stringifies it at load time (`true` becomes `1`, `false` becomes `0`).
+/// The corpus relies on that, so the typed model accepts the same shapes;
+/// a non-scalar value is still an error.
+fn deserialize_env<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let values = BTreeMap::<String, serde_yaml_ng::Value>::deserialize(deserializer)?;
+    values
+        .into_iter()
+        .map(|(key, value)| Ok((key, env_value(value).map_err(DeError::custom)?)))
+        .collect()
+}
+
+/// Stringify one `env:` value the way fromager does.
+fn env_value(value: serde_yaml_ng::Value) -> std::result::Result<String, String> {
+    match value {
+        serde_yaml_ng::Value::String(text) => Ok(text),
+        serde_yaml_ng::Value::Bool(flag) => Ok(if flag { "1" } else { "0" }.to_owned()),
+        serde_yaml_ng::Value::Number(number) => Ok(number.to_string()),
+        other => Err(format!(
+            "environment variable values must be scalars, found {other:?}"
+        )),
+    }
+}
+
 /// Validate the legacy `build_dir` setting.
 ///
 /// The directory must be relative and stay inside the unpacked source tree: an
@@ -290,6 +323,21 @@ pub struct PackageBuildOptions {
     /// approximation is reported by
     /// [`PackageSettings::unused_settings_warnings`].
     pub exclusive_build: bool,
+    /// Legacy build-ext parallel switch accepted for corpus compatibility.
+    ///
+    /// fromager deprecated and ignores it; the value is kept untyped so a
+    /// corpus file still loads.
+    pub build_ext_parallel: Option<serde_yaml_ng::Value>,
+    /// Legacy per-job core count accepted for corpus compatibility.
+    ///
+    /// The Rust scheduler sizes concurrency differently and never consumes it;
+    /// the value is kept untyped and ignored.
+    pub cpu_cores_per_job: Option<serde_yaml_ng::Value>,
+    /// Legacy per-job memory budget accepted for corpus compatibility.
+    ///
+    /// The Rust scheduler sizes concurrency differently and never consumes it;
+    /// the value is kept untyped and ignored.
+    pub memory_per_job_gb: Option<serde_yaml_ng::Value>,
 }
 
 /// Per-package settings loaded from `<canonical_name>.yaml`.
@@ -327,6 +375,7 @@ pub struct PackageSettings {
     /// Scheduling options for the package's build.
     pub build_options: PackageBuildOptions,
     /// Extra environment variables set when building the package.
+    #[serde(default, deserialize_with = "deserialize_env")]
     pub env: BTreeMap<String, String>,
     /// PEP 517 config settings forwarded to the build hooks as
     /// `config_settings`.
@@ -415,6 +464,15 @@ impl PackageSettings {
         if self.build_options.exclusive_build {
             warnings.push(
                 "`build_options.exclusive_build` is approximated by the heavy build lane: at most one such build runs at a time, but ordinary builds may still run alongside"
+                    .to_owned(),
+            );
+        }
+        if self.build_options.build_ext_parallel.is_some()
+            || self.build_options.cpu_cores_per_job.is_some()
+            || self.build_options.memory_per_job_gb.is_some()
+        {
+            warnings.push(
+                "`build_options.build_ext_parallel`, `cpu_cores_per_job`, and `memory_per_job_gb` are accepted for corpus compatibility but are never consumed"
                     .to_owned(),
             );
         }
@@ -773,5 +831,67 @@ mod tests {
         assert_eq!(value["source"]["provider"].as_str(), Some("pypi-sdist"));
         assert_eq!(value["changelog"]["1.0.0"][0].as_str(), Some("fixed"));
         assert!(value.get("name").is_none());
+    }
+
+    #[test]
+    fn test_env_coerces_scalar_values_like_fromager() {
+        // Arrange: the corpus uses booleans and numbers as env values.
+        let yaml = "\
+env:
+  FLAG: true
+  OFF: false
+  COUNT: 0
+  RATIO: 1.5
+  NAME: plain
+variants:
+  cpu:
+    env:
+      NESTED: 2
+";
+
+        // Act
+        let settings: PackageSettings = serde_yaml_ng::from_str(yaml).unwrap();
+
+        // Assert
+        assert_eq!(settings.env["FLAG"], "1");
+        assert_eq!(settings.env["OFF"], "0");
+        assert_eq!(settings.env["COUNT"], "0");
+        assert_eq!(settings.env["RATIO"], "1.5");
+        assert_eq!(settings.env["NAME"], "plain");
+        assert_eq!(settings.variants["cpu"].env["NESTED"], "2");
+    }
+
+    #[test]
+    fn test_non_scalar_env_value_is_rejected() {
+        let err = serde_yaml_ng::from_str::<PackageSettings>("env:\n  LIST: [a, b]\n").unwrap_err();
+        assert!(format!("{err}").contains("scalars"), "got: {err}");
+    }
+
+    #[test]
+    fn test_legacy_build_options_fields_are_accepted() {
+        // Arrange: the corpus carries the pre-M4 scheduler knobs.
+        let yaml = "\
+build_options:
+  exclusive_build: true
+  build_ext_parallel: true
+  cpu_cores_per_job: 4
+  memory_per_job_gb: 8
+";
+
+        // Act
+        let settings: PackageSettings = serde_yaml_ng::from_str(yaml).unwrap();
+
+        // Assert
+        assert!(settings.build_options.exclusive_build);
+        assert!(settings.build_options.build_ext_parallel.is_some());
+        assert!(settings.build_options.cpu_cores_per_job.is_some());
+        assert!(settings.build_options.memory_per_job_gb.is_some());
+        let warnings = settings.unused_settings_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("build_ext_parallel")),
+            "got: {warnings:?}"
+        );
     }
 }

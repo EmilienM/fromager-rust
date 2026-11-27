@@ -9,6 +9,7 @@
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
     use std::net::{TcpListener, TcpStream};
@@ -16,6 +17,7 @@ mod tests {
     use std::process::{Command, Output};
     use std::thread;
 
+    use fromager_core::migrate::{MigrateOptions, migrate};
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
 
@@ -736,5 +738,143 @@ mod tests {
         // Assert: the exempt pin builds normally.
         assert_success(&output, root.path(), "run.log");
         assert_flit_core_artifact(&artifact);
+    }
+
+    /// Assert that `count` is within ten percent of `expected`.
+    fn assert_within_drift(name: &str, count: usize, expected: usize) {
+        let low = expected * 9 / 10;
+        let high = expected * 11 / 10;
+        assert!(
+            count >= low && count <= high,
+            "{name}: {count} files is outside the recon's {expected} +/- 10%"
+        );
+    }
+
+    /// Read every file under `dir` into a name-keyed byte map.
+    fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        fs::read_dir(dir)
+            .expect("reading the snapshot directory")
+            .map(|entry| {
+                let path = entry.expect("reading a snapshot entry").path();
+                let name = path
+                    .file_name()
+                    .expect("a snapshot entry has a name")
+                    .to_string_lossy()
+                    .into_owned();
+                (name, fs::read(&path).expect("reading a snapshot file"))
+            })
+            .collect()
+    }
+
+    /// Migrate the real fondue corpus when the checkout is present.
+    ///
+    /// The test is hermetic: it only reads a local checkout. It asserts that
+    /// every settings file parses, that the recon's legacy-marker counts have
+    /// not drifted more than ten percent, and that migrating a copy twice is
+    /// byte-identical. It skips with a notice when the checkout is absent.
+    #[test]
+    fn test_e2e_settings_migration_corpus() {
+        let Some(builder) = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|home| home.join("git/gitlab.com/redhat/rhel-ai/wheels/fondue/builder"))
+            .filter(|path| path.is_dir())
+        else {
+            eprintln!(
+                "skipping the settings-migration corpus e2e: ~/git/gitlab.com/redhat/rhel-ai/wheels/fondue is absent"
+            );
+            return;
+        };
+        let settings = builder.join("overrides/settings");
+        let patches = builder.join("overrides/patches");
+        let plugins = builder.join("package_plugins");
+
+        // Count the recon's legacy markers over every path, following
+        // symlinks, so the counts match the recon's textual sweep.
+        let mut total = 0usize;
+        let (mut download, mut resolver, mut prebuilt, mut source) =
+            (0usize, 0usize, 0usize, 0usize);
+        for entry in fs::read_dir(&settings).expect("reading the corpus settings") {
+            let path = entry.expect("reading a corpus entry").path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("yaml") {
+                continue;
+            }
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("reading {}: {err}", path.display()));
+            total += 1;
+            download += usize::from(text.contains("download_source"));
+            resolver += usize::from(text.lines().any(|line| line.starts_with("resolver_dist:")));
+            prebuilt += usize::from(text.contains("pre_built"));
+            source += usize::from(text.lines().any(|line| line.starts_with("source:")));
+        }
+        assert!(total > 0, "the corpus must hold settings files");
+        assert_within_drift("download_source", download, 112);
+        assert_within_drift("resolver_dist", resolver, 110);
+        assert_within_drift("pre_built", prebuilt, 30);
+        assert_within_drift("already-source", source, 13);
+
+        // A dry run parses every real file; an error names a file that could
+        // not be classified.
+        let report = migrate(&MigrateOptions {
+            settings_dir: &settings,
+            patches_dir: Some(&patches),
+            plugins_dir: Some(&plugins),
+            write: false,
+        })
+        .expect("the corpus must parse");
+        assert!(
+            report.errors.is_empty(),
+            "files that cannot convert: {:#?}",
+            report.errors
+        );
+        let classified = report.converted.len()
+            + report.pass_through.len()
+            + report.hook_retained.len()
+            + report.symlinked_settings.len();
+        assert_eq!(
+            classified, total,
+            "every corpus file must be classified exactly once"
+        );
+        assert!(
+            !report.patch_symlinks.is_empty(),
+            "the corpus carries patch-directory symlinks"
+        );
+
+        // Idempotence on a copy of the settings files: writing twice must be
+        // byte-identical (Review Focus 3).
+        let copy = tempfile::tempdir().expect("creating the corpus copy");
+        let copied = copy.path().join("settings");
+        fs::create_dir_all(&copied).expect("creating the copied settings directory");
+        for entry in fs::read_dir(&settings).expect("reading the corpus settings") {
+            let path = entry.expect("reading a corpus entry").path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("yaml") {
+                continue;
+            }
+            fs::copy(&path, copied.join(path.file_name().unwrap())).expect("copying a corpus file");
+        }
+        let first = migrate(&MigrateOptions {
+            settings_dir: &copied,
+            patches_dir: None,
+            plugins_dir: Some(&plugins),
+            write: true,
+        })
+        .expect("the corpus copy must migrate");
+        assert!(first.errors.is_empty(), "errors: {:#?}", first.errors);
+        let after_first = snapshot(&copied);
+        let second = migrate(&MigrateOptions {
+            settings_dir: &copied,
+            patches_dir: None,
+            plugins_dir: Some(&plugins),
+            write: true,
+        })
+        .expect("the second run must succeed");
+        assert!(
+            second.converted.is_empty(),
+            "the second run must not convert anything"
+        );
+        assert_eq!(
+            snapshot(&copied),
+            after_first,
+            "the second run must leave every file byte-identical"
+        );
     }
 }
