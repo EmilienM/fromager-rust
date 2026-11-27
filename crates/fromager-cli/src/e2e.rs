@@ -34,6 +34,8 @@ mod tests {
     const MATURIN_TAG: &str = "1";
     /// CPython 3.12 interpreter and ABI tags of the compiled wheel.
     const MATURIN_TAGS: &str = "cp312-cp312";
+    /// CPython 3.14 interpreter and ABI tags of the wheel built for cp314.
+    const MATURIN_314_TAGS: &str = "cp314-cp314";
     /// The four fromager metadata files embedded in every built wheel.
     const FROMAGER_METADATA: [&str; 4] = [
         "fromager-build-settings",
@@ -139,9 +141,10 @@ mod tests {
         );
     }
 
-    /// Find the compiled, platform-tagged maturin wheel in `artifact_dir`.
-    fn maturin_wheel(artifact_dir: &Path) -> PathBuf {
-        let prefix = format!("maturin-1.16.0-{MATURIN_TAG}-{MATURIN_TAGS}-");
+    /// Find the compiled, platform-tagged maturin wheel serving `tags` in
+    /// `artifact_dir`, for example `cp312-cp312` or `cp314-cp314`.
+    fn maturin_wheel_tagged(artifact_dir: &Path, tags: &str) -> PathBuf {
+        let prefix = format!("maturin-1.16.0-{MATURIN_TAG}-{tags}-");
         let wheels: Vec<PathBuf> = fs::read_dir(artifact_dir)
             .expect("reading the artifact directory")
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -169,11 +172,16 @@ mod tests {
         wheel
     }
 
-    /// Assert that `artifact_dir` holds the compiled maturin wheel with the
-    /// four fromager metadata files in its `.dist-info` directory.
-    fn assert_maturin_artifact(artifact_dir: &Path) {
-        let wheel = maturin_wheel(artifact_dir);
-        let archive = zip::ZipArchive::new(fs::File::open(&wheel).unwrap())
+    /// Find the compiled, platform-tagged maturin wheel for the default
+    /// cp312 target in `artifact_dir`.
+    fn maturin_wheel(artifact_dir: &Path) -> PathBuf {
+        maturin_wheel_tagged(artifact_dir, MATURIN_TAGS)
+    }
+
+    /// Assert that `wheel` is a compiled maturin wheel with the four fromager
+    /// metadata files in its `.dist-info` directory.
+    fn assert_maturin_wheel_metadata(wheel: &Path) {
+        let archive = zip::ZipArchive::new(fs::File::open(wheel).unwrap())
             .expect("the artifact wheel must be a valid zip");
         for metadata in FROMAGER_METADATA {
             let expected = format!("maturin-1.16.0.dist-info/{metadata}");
@@ -184,6 +192,12 @@ mod tests {
                 "the artifact wheel must contain {expected}"
             );
         }
+    }
+
+    /// Assert that `artifact_dir` holds the compiled maturin wheel with the
+    /// four fromager metadata files in its `.dist-info` directory.
+    fn assert_maturin_artifact(artifact_dir: &Path) {
+        assert_maturin_wheel_metadata(&maturin_wheel(artifact_dir));
     }
 
     /// Assert that prepare vendored maturin's crates and pointed cargo at them.
@@ -252,6 +266,22 @@ mod tests {
             "build-order.json must hold exactly one entry for {dist}"
         );
         entry
+    }
+
+    /// The build-order entries recorded for `dist`, in file order.
+    ///
+    /// A multi-target run records one entry per target under a `@<target>`
+    /// key, so the single-entry [`build_order_entry`] helper does not apply.
+    fn build_order_entries(artifact_dir: &Path, dist: &str) -> Vec<serde_json::Value> {
+        let entries = read_json(&artifact_dir.join("build-order.json"));
+        let entries = entries
+            .as_array()
+            .expect("build-order.json must be an array");
+        entries
+            .iter()
+            .filter(|entry| entry["dist"] == dist)
+            .cloned()
+            .collect()
     }
 
     /// The entry names of a wheel archive.
@@ -469,6 +499,157 @@ mod tests {
         // the vendored crates served it.
         assert_maturin_artifact(&artifact);
         assert_vendored_maturin(&work);
+    }
+
+    /// Build a compiled package and a pure package for cp312 and cp314 in one
+    /// run.
+    ///
+    /// maturin is compiled, so its wheel is interpreter-specific and the build
+    /// runs once per target. flit_core is pure, so its cp314 entry reuses the
+    /// wheel the cp312 entry built. The second target needs a Python 3.14
+    /// interpreter: a system `python3.14` is preferred, otherwise a uv-managed
+    /// download (`uv python install 3.14`, which needs network access) is
+    /// used. The test skips with a notice only when neither is available.
+    #[test]
+    fn test_e2e_multi_target() {
+        // Arrange: the second target needs a real 3.14 interpreter.
+        if !python_314_available() {
+            eprintln!(
+                "skipping the multi-target e2e: no Python 3.14 interpreter and uv could not install one"
+            );
+            return;
+        }
+        let root = TempDir::new().unwrap();
+        let work = root.path().join("work");
+        let artifact = root.path().join("artifact");
+        let work_arg = work.display().to_string();
+        let artifact_arg = artifact.display().to_string();
+        let settings_arg = settings_dir().display().to_string();
+
+        // Act: one run builds both packages for both declared targets.
+        let output = run_cli(
+            root.path(),
+            &[
+                "run",
+                "--work-dir",
+                &work_arg,
+                "--artifact-dir",
+                &artifact_arg,
+                "--settings-dir",
+                &settings_arg,
+                "--target",
+                "cp312",
+                "--target",
+                "cp314",
+                MATURIN_PIN,
+                PIN,
+            ],
+            "run.log",
+        );
+        assert_success(&output, root.path(), "run.log");
+
+        // Assert: the compiled package built one wheel per target, each with
+        // the embedded metadata, and the pure package has one wheel total.
+        let cp312 = maturin_wheel_tagged(&artifact, MATURIN_TAGS);
+        let cp314 = maturin_wheel_tagged(&artifact, MATURIN_314_TAGS);
+        assert_maturin_wheel_metadata(&cp312);
+        assert_maturin_wheel_metadata(&cp314);
+        assert_ne!(
+            sha256(&cp312),
+            sha256(&cp314),
+            "each target must build its own compiled wheel"
+        );
+        assert!(artifact.join(WHEEL).is_file(), "missing artifact {WHEEL}");
+
+        // Assert: each target's build ran under its own interpreter.
+        for (id, version) in [
+            ("maturin-1.16.0-cp312", "3.12"),
+            ("maturin-1.16.0-cp314", "3.14"),
+        ] {
+            let python = work.join("venvs").join(id).join("bin/python");
+            let output = Command::new(&python)
+                .arg("--version")
+                .output()
+                .unwrap_or_else(|err| panic!("running {}: {err}", python.display()));
+            assert!(
+                output.status.success(),
+                "{} --version failed",
+                python.display()
+            );
+            let printed = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                printed.contains(&format!("Python {version}")),
+                "{id} must run Python {version}, got {printed}"
+            );
+        }
+
+        // Assert: the compiled package has one build per target.
+        let maturin = build_order_entries(&artifact, "maturin");
+        assert_eq!(
+            maturin.len(),
+            2,
+            "one build-order entry per target: {maturin:#?}"
+        );
+        for target in ["cp312", "cp314"] {
+            let key = format!("maturin==1.16.0@{target}");
+            let entry = maturin
+                .iter()
+                .find(|entry| entry["req"] == key)
+                .unwrap_or_else(|| panic!("missing build-order entry {key}: {maturin:#?}"));
+            assert_eq!(entry["target"], target);
+            assert_eq!(entry["reused"], false);
+        }
+
+        // Assert: the pure package built once and its cp314 entry reused the
+        // cp312 wheel instead of rebuilding.
+        let flit_core = build_order_entries(&artifact, "flit-core");
+        assert_eq!(
+            flit_core.len(),
+            2,
+            "one build-order entry per target: {flit_core:#?}"
+        );
+        for (target, reused) in [("cp312", false), ("cp314", true)] {
+            let key = format!("flit-core==4.2.0@{target}");
+            let entry = flit_core
+                .iter()
+                .find(|entry| entry["req"] == key)
+                .unwrap_or_else(|| panic!("missing build-order entry {key}: {flit_core:#?}"));
+            assert_eq!(entry["target"], target);
+            assert_eq!(entry["reused"], reused, "{key} must be reused={reused}");
+        }
+
+        // Assert: provenance records both targets for both packages, and the
+        // pure wheel carries the same digest across them.
+        let provenance = read_json(&work.join("provenance-index.json"));
+        let builds = &provenance["builds"];
+        for target in ["cp312", "cp314"] {
+            let key = format!("maturin==1.16.0@{target}");
+            let lineage = &builds[key.as_str()];
+            assert!(
+                lineage.is_array(),
+                "provenance must record {key}: {provenance:#?}"
+            );
+            assert_eq!(lineage[0]["target"], target);
+        }
+        let maturin312 = &builds["maturin==1.16.0@cp312"][0]["wheel_sha256"];
+        let maturin314 = &builds["maturin==1.16.0@cp314"][0]["wheel_sha256"];
+        assert_ne!(
+            maturin312, maturin314,
+            "the compiled wheels must differ per target"
+        );
+        let flit312 = &builds["flit-core==4.2.0@cp312"][0];
+        let flit314 = &builds["flit-core==4.2.0@cp314"][0];
+        assert_eq!(flit312["target"], "cp312");
+        assert_eq!(flit314["target"], "cp314");
+        assert_eq!(
+            flit312["wheel_sha256"], flit314["wheel_sha256"],
+            "the pure wheel must be reused, not rebuilt"
+        );
+        assert_eq!(
+            flit314["transformations"],
+            serde_json::json!(["cache-reuse"]),
+            "the cp314 entry must record the reuse"
+        );
     }
 
     /// Serve 404 for every request, the shape of an empty remote wheel cache.
@@ -945,6 +1126,40 @@ mod tests {
                 .map(|directory| directory.join(name))
                 .any(|candidate| candidate.is_file())
         })
+    }
+
+    /// Whether a Python 3.14 interpreter is available.
+    ///
+    /// A system `python3.14` is preferred. Otherwise a uv-managed interpreter
+    /// is used: one already installed, or one downloaded with
+    /// `uv python install 3.14`, which needs network access (acceptable for a
+    /// network-backed e2e). Returns false when neither is possible, so the
+    /// multi-target test can skip with a notice.
+    fn python_314_available() -> bool {
+        if Command::new("python3.14")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            return true;
+        }
+        if !command_exists("uv") {
+            return false;
+        }
+        let managed = || {
+            Command::new("uv")
+                .args(["python", "find", "3.14"])
+                .output()
+                .is_ok_and(|output| output.status.success())
+        };
+        if managed() {
+            return true;
+        }
+        Command::new("uv")
+            .args(["python", "install", "3.14"])
+            .output()
+            .is_ok_and(|output| output.status.success())
+            && managed()
     }
 
     /// An unused local port, released immediately after discovery.

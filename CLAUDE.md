@@ -14,7 +14,7 @@ Rust rewrite of fromager's builder role. Read the [design](docs/superpowers/spec
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Full gate before commit | `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace` |
 
-Unit and integration tests are hermetic: no network access. Anything that downloads or builds real packages belongs behind the `e2e` feature and is not run on every change. The e2e maturin flow needs about 5 GB of temporary space; on machines where `/tmp` is a small tmpfs, run it with `TMPDIR=$HOME/tmp cargo test -p fromager-cli --features e2e`.
+Unit and integration tests are hermetic: no network access. Anything that downloads or builds real packages belongs behind the `e2e` feature and is not run on every change. The e2e maturin flow needs about 5 GB of temporary space; on machines where `/tmp` is a small tmpfs, run it with `TMPDIR=$HOME/tmp cargo test -p fromager-cli --features e2e`. The multi-target e2e (`test_e2e_multi_target`) needs a Python 3.14 interpreter: it prefers a system `python3.14` and otherwise runs `uv python install 3.14` (network); it skips with a notice only when neither is available.
 
 `uv` is a runtime dependency and must be on `PATH`; the binary checks `uv --version` at startup.
 

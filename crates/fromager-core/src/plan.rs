@@ -54,12 +54,12 @@ pub struct PlanPackage {
     pub sdist_sha256: String,
     /// Marker-evaluated PEP 508 requirements of the package.
     pub requires: Vec<String>,
-    /// Target this entry is specific to, when targets diverge.
+    /// Target this entry is built for.
     ///
-    /// `None` is a target-shared entry: every declared target resolves it
-    /// identically. `Some(target)` marks an entry whose resolution differs per
-    /// target; the graph keys it as `name==version@cp314`, while a shared entry
-    /// keeps `name==version`.
+    /// `None` is an entry with no target axis, as in a single-target plan.
+    /// `Some(target)` marks an entry built for one target; a multi-target plan
+    /// carries one entry per package and target, and the graph keys it as
+    /// `name==version@cp314`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -293,7 +293,7 @@ pub fn graph_key(package: &PlanPackage) -> String {
 
 /// The Python targets of one run, primary first.
 ///
-/// A shared package, whose resolution is identical for every target, builds in
+/// A package with no target of its own, as in a single-target plan, builds in
 /// the primary target's environment. A target-specific package builds in its
 /// own target's environment, so one target's venv, marker evaluation, and
 /// `Requires-Python` never serve another's build.
@@ -451,12 +451,15 @@ impl TargetSet {
 /// `requires-python` to the target's `X.Y` version, so uv's universal lock
 /// holds only the packages valid for that interpreter range, and `UV_PYTHON`
 /// selects a matching interpreter. Each lock's markers are then evaluated
-/// against the target's marker environment. uv-closure packages that every
-/// target resolves identically are deduplicated into one target-shared entry;
-/// an entry whose requirements or source differ, or that only some targets
-/// resolve, is emitted once per target with `target: Some(..)`, which the graph
-/// keys as `name==version@cp314`. Provider-resolved pins do not depend on the
-/// target, so they resolve once and are shared.
+/// against the target's marker environment. A multi-target plan then gives every
+/// package one entry per target: identical resolution does not prove a wheel is
+/// pure, so a compiled package cannot be shared across targets, and the build
+/// stage reuses an earlier target's wheel when its tags serve the later target
+/// (see [`expand_shared_packages`]). An entry whose requirements or source
+/// differ, or that only some targets resolve, is likewise emitted once per
+/// target with `target: Some(..)`, which the graph keys as
+/// `name==version@cp314`. Provider-resolved pins do not depend on the target, so
+/// they resolve once and are expanded like any other entry.
 ///
 /// A target that cannot satisfy every pin is an error only when it is required.
 /// An optional target records the failure in its own [`PlanTarget::skipped`]
@@ -613,11 +616,25 @@ pub async fn resolve(
         per_target.push((*target, merge_packages(merged_inputs)));
     }
 
+    // Only targets resolution actually satisfied contribute packages; a
+    // skipped optional target must not gain entries here.
+    let effective_targets: Vec<PyTarget> = per_target.iter().map(|(target, _)| *target).collect();
+    let packages = merge_targets(per_target);
+    // A multi-target plan builds every package for each effective target and
+    // lets the build stage reuse a pure or stable-ABI wheel; sharing one entry
+    // across targets would silently ship a compiled wheel the later target
+    // cannot use.
+    let packages = if effective_targets.len() > 1 {
+        expand_shared_packages(packages, &effective_targets)
+    } else {
+        packages
+    };
+
     Ok(Plan {
         variant: settings.variant.clone(),
         mode: PlanMode::PerPackage,
         targets: plan_targets,
-        packages: merge_targets(per_target),
+        packages,
     })
 }
 
@@ -1239,6 +1256,38 @@ fn merge_targets(per_target: Vec<(PyTarget, Vec<PlanPackage>)>) -> Vec<PlanPacka
         }
     }
     merged
+}
+
+/// Give every package a per-target entry in a multi-target plan.
+///
+/// `merge_targets` deduplicates a package whose resolution is identical for
+/// every target into one shared entry. Identical resolution does not imply a
+/// pure wheel: a compiled build backend emits a `cpXY`-specific wheel for each
+/// target. The build stage can only learn a wheel's tags after building it, so
+/// each target gets its own entry and the build reuses a wheel an earlier
+/// target already produced when its tags serve the later target (a pure or
+/// stable-ABI wheel). Pure wheels are therefore still built once, while
+/// compiled wheels are built once per target.
+///
+/// Entries stay target-major, so the primary target's closure reads first and
+/// the scheduler's primary-first barrier can apply. A divergent entry keeps
+/// its own target and is not duplicated.
+fn expand_shared_packages(packages: Vec<PlanPackage>, targets: &[PyTarget]) -> Vec<PlanPackage> {
+    let mut expanded = Vec::with_capacity(packages.len() * targets.len());
+    for target in targets {
+        for package in &packages {
+            match package.target {
+                None => {
+                    let mut entry = package.clone();
+                    entry.target = Some(*target);
+                    expanded.push(entry);
+                }
+                Some(entry_target) if entry_target == *target => expanded.push(package.clone()),
+                Some(_) => {}
+            }
+        }
+    }
+    expanded
 }
 
 /// Whether two plan entries describe the same resolution, ignoring the target.
@@ -2348,6 +2397,41 @@ sdist = { url = "https://files.test/bar-1.0.tar.gz", hash = "sha256:cc" }
         // Assert: one target-shared entry, with no target suffix.
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].target, None);
+    }
+
+    #[test]
+    fn test_expand_shared_packages_gives_every_target_its_own_entry() {
+        // Arrange: a multi-target plan as `merge_targets` leaves it, with a
+        // package whose resolution is identical for both targets plus two
+        // divergent entries that exist for only one target each.
+        let mut cp314_only = package_at("bar", "1.0", &[]);
+        cp314_only.target = Some(target("cp314"));
+        let merged = vec![
+            package_at("root", "1.0", &["foo==1.0"]),
+            package_at("foo", "1.0", &[]),
+            cp314_only,
+        ];
+
+        // Act
+        let expanded = expand_shared_packages(merged, &[target("cp312"), target("cp314")]);
+
+        // Assert: the shared packages appear once per target, target-major, so
+        // the primary target's closure reads first; a divergent entry stays
+        // under its own target only.
+        let keys: Vec<(String, Option<PyTarget>)> = expanded
+            .iter()
+            .map(|package| (package.name.clone(), package.target))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("root".to_owned(), Some(target("cp312"))),
+                ("foo".to_owned(), Some(target("cp312"))),
+                ("root".to_owned(), Some(target("cp314"))),
+                ("foo".to_owned(), Some(target("cp314"))),
+                ("bar".to_owned(), Some(target("cp314"))),
+            ]
+        );
     }
 
     #[test]

@@ -22,22 +22,21 @@ default to optional and can be made required with a `:required` suffix
 (`:optional` is accepted for symmetry). Declaring the same target twice is an
 error, because one interpreter cannot fill two slots.
 
-**Resolution runs per target.** Each target gets its own `uv lock` invocation
-with `project.requires-python` pinned to `==X.Y.*` and `UV_PYTHON` set to `X.Y`
-(or `X.Yt`). Markers are evaluated against a target-specific marker
-environment. This was verified to be genuine: a Requires-Python-excluded
-dependency disappears for that target, and a mismatched `UV_PYTHON` fails
-loudly instead of silently borrowing another interpreter. Dependencies that
-resolve identically across targets are deduplicated into one shared entry; a
-dependency that resolves differently, or exists for only some targets, becomes
-a target-specific entry.
+**Resolution runs per target.** Each target gets its own `uv lock` with
+`project.requires-python` pinned to `==X.Y.*` and `UV_PYTHON` set to `X.Y` (or
+`X.Yt`); markers are evaluated against a target-specific environment. A
+Requires-Python-excluded dependency disappears for that target, and a
+mismatched `UV_PYTHON` fails loudly instead of borrowing another interpreter.
+In a multi-target plan every resolved package then gets one entry per target.
+Identical resolution does not prove a wheel is pure, so a compiled package
+cannot be collapsed into a single entry: the build reuses an earlier target's
+wheel when its tags serve the later target, which keeps pure wheels built once.
 
-**Divergent graph keys.** `graph.json` keeps `name==version` for a target-shared
-node and keys a target-specific node `name==version@cp314`. Target-specific
-primary nodes are keyed `name==version@cp312` too, so one suffix rule covers
-every divergent entry. A shared parent's build edge fans out to every divergent
-child variant. The suffix is an additive extension of fromager's key shape, so
-a consumer that ignores it still reads the unsuffixed nodes.
+**Divergent graph keys.** `graph.json` keeps `name==version` in a
+single-target plan. A multi-target plan keys every node `name==version@cpXY`,
+so one suffix rule covers every entry. The suffix is an additive extension of
+fromager's key shape, so a consumer that ignores it still reads the unsuffixed
+nodes.
 
 **`plan.lock` records the target table.** The plan writes
 `targets: [{ tag, required, skipped? }]`, primary first, instead of a bare tag
@@ -52,9 +51,9 @@ serves it. `pytarget::serves` intersects a wheel's tags with the target's tag
 set: pure `py3-none-any` and stable-ABI wheels (`abi3` for GIL, `abi3t` for
 free-threaded) serve several targets, while a `cp312`-specific wheel never
 serves `cp314` and GIL/FT ABIs are exclusive. Reuse and rebuilds are recorded
-per target in `build-order.json` and provenance. Target-specific packages are
-serialized by declaration rank; shared packages build once in the primary
-environment and stay freely dispatchable.
+per target in `build-order.json` and provenance. Packages are serialized by
+declaration rank, so the primary target's closure builds before the next
+target starts and a later target can reuse a primary wheel.
 
 **Optional-target failures are skips.** A resolution or build failure for an
 optional target is recorded (`skipped` reason on the plan target, or a
@@ -72,11 +71,9 @@ wheel.
   could disagree with `targets`.
 - Any optional-target resolution error becomes a skip, broader than the
   Requires-Python exclusion the proposal named.
-- A fully shared wheel records the primary target in the SBOM and provenance,
-  not the set of targets it serves, because the served set is not derivable
-  from the shipped metadata alone.
-- Graph keys suffix the primary target's divergent nodes as well, keeping one
-  `@cpXY` rule.
+- A pure wheel reused for a later target keeps the primary target in its SBOM
+  annotation (the served set is not derivable from its metadata); provenance
+  records the reuse under the later target.
 
 ## Consequences
 

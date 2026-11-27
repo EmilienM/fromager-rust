@@ -34,9 +34,12 @@ cargo run -p fromager-cli -- run flit_core==4.2.0
 
 # a compiled Rust wheel: vendored crates, offline build phase, build tag
 cargo run -p fromager-cli -- run --settings-dir overrides/settings maturin==1.16.0
+
+# one compiled package for cp312 and cp314 (needs a Python 3.14 interpreter)
+cargo run -p fromager-cli -- run --target cp312 --target cp314 --settings-dir overrides/settings maturin==1.16.0
 ```
 
-Both flows are exercised by the e2e suite (`cargo test -p fromager-cli --features e2e`), online and with an offline build phase. The maturin flow needs about 5 GB of temporary space; when `/tmp` is a small tmpfs, point `TMPDIR` at a larger filesystem first, for example `TMPDIR=$HOME/tmp cargo test -p fromager-cli --features e2e`.
+Both flows are exercised by the e2e suite (`cargo test -p fromager-cli --features e2e`), online and with an offline build phase. The maturin flow needs about 5 GB of temporary space; when `/tmp` is a small tmpfs, point `TMPDIR` at a larger filesystem first, for example `TMPDIR=$HOME/tmp cargo test -p fromager-cli --features e2e`. The multi-target e2e (`test_e2e_multi_target`) builds for cp312 and cp314; it uses a system `python3.14` when present and otherwise downloads a uv-managed interpreter with `uv python install 3.14`, which needs network access.
 
 ## What is proven so far
 
