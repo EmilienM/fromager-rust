@@ -111,6 +111,34 @@ conflict fails at load time. A legacy `download_source.url` maps onto
 `include_sdists`/`include_wheels`/`ignore_platform` flags are carried for the
 other PyPI profiles, which still resolve versions with `uv`.
 
+**Corpus compatibility.** Beyond the source fields, the fondue corpus uses
+four settings the M3 model accepts explicitly:
+
+- `annotations` (package and variant level) is free-form YAML. It is stored
+  but never consumed, and one warning per settings file says so.
+- `build_dir` is consumed like fromager's `pbi.build_dir`: it must be a
+  relative subdirectory of the unpacked source tree, and prepare reads the
+  build system, applies `pyproject-build-system` operations, and vendors
+  there, while the build hooks and the tarball repack run there. Patch file
+  paths stay rooted at the source tree. `project_override` already maps
+  completely onto `pyproject-build-system`, so it warns nothing.
+- `build_options.exclusive_build` maps onto the heavy lane: at most one such
+  build runs at a time, but ordinary builds may still run alongside. The
+  approximation is warned per settings file.
+- A prebuilt package may be wheel-only in `uv.lock`; the plan takes its name
+  and version from the wheel entry. The package's `wheel_server_url` (or a
+  legacy `resolver_dist.sdist_server_url`) is added to that pin's sub-plan
+  index set only, so a private wheel server resolves without widening every
+  other pin.
+
+A `destination_filename` template may download an archive under another
+distribution's name (the tensorflow/`tensorflow_cpu` shape); prepare records
+the actual file name in `build-meta`, and finish collects it. A git or
+`pypi-download` pin still resolves without its transitive requirements, and
+now logs `requirements of <name> are not resolved from its source; its
+dependencies must be planned separately` so the gap is visible in the run
+log.
+
 ## Release-age cooldown
 
 The cooldown rejects versions published fewer than N days before a fixed

@@ -9,8 +9,8 @@ use fromager_core::config::{Settings, load_package_settings};
 use fromager_core::cooldown::Cooldown;
 use fromager_core::index::UploadTime;
 use fromager_core::plan::{
-    Plan, PlanMode, PlanPackage, parse_uv_lock, read_plan, resolve, resolve_provider_pin,
-    write_plan,
+    Plan, PlanMode, PlanPackage, parse_uv_lock, parse_uv_lock_with_prebuilt, read_plan,
+    requirements_not_resolved_note, resolve, resolve_provider_pin, write_plan,
 };
 use fromager_core::requirements::{Constraints, load_constraints, parse_pin};
 use fromager_core::source::{SourceResolver, effective_source};
@@ -191,6 +191,71 @@ wheels = [
     assert!(
         message.contains("wheel-only"),
         "error must name the package, got: {message}"
+    );
+}
+
+#[test]
+fn test_parse_uv_lock_wheel_only_package_errors_by_default() {
+    // Arrange: a registry package that only publishes wheels, with no
+    // prebuilt marking.
+    let text = wheel_only_lock();
+
+    // Act
+    let err = parse_uv_lock(&text).unwrap_err();
+
+    // Assert
+    assert!(
+        format!("{err:#}").contains("wheel-only"),
+        "the default parse must still reject a wheel-only source, got: {err:#}"
+    );
+}
+
+#[test]
+fn test_parse_uv_lock_wheel_only_package_is_tolerated_when_prebuilt() {
+    // Arrange: the same wheel-only lock, with the package marked prebuilt.
+    let text = wheel_only_lock();
+    let prebuilt = std::collections::BTreeSet::from(["wheel-only".to_owned()]);
+
+    // Act
+    let packages = parse_uv_lock_with_prebuilt(&text, &prebuilt).unwrap();
+
+    // Assert: name and version come from the wheel entry, and no sdist digest
+    // is invented.
+    assert_eq!(packages.len(), 1);
+    assert_eq!(packages[0].name, "wheel-only");
+    assert_eq!(packages[0].version, version("1.0"));
+    assert_eq!(
+        packages[0].sdist_url,
+        "https://files.test/wheel_only-1.0-py3-none-any.whl"
+    );
+    assert!(packages[0].sdist_sha256.is_empty());
+}
+
+/// A `uv.lock` whose only package publishes wheels and no sdist.
+fn wheel_only_lock() -> String {
+    r#"
+version = 1
+
+[[package]]
+name = "wheel-only"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.test/wheel_only-1.0-py3-none-any.whl", hash = "sha256:bb" },
+]
+"#
+    .to_owned()
+}
+
+#[test]
+fn test_unresolved_requirements_note_names_the_canonical_package() {
+    // Arrange / Act
+    let note = requirements_not_resolved_note("Demo_Pkg");
+
+    // Assert: the divergence is visible with the plan's canonical spelling.
+    assert_eq!(
+        note,
+        "requirements of demo-pkg are not resolved from its source; its dependencies must be planned separately"
     );
 }
 

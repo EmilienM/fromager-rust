@@ -14,7 +14,7 @@ use crate::config::{PackageSettings, Settings, is_plain_file_name, load_package_
 use crate::git;
 use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
 use crate::index::{IndexClient, select_prebuilt_wheel_with_cooldown};
-use crate::patchops::apply_sdist_patches;
+use crate::patchops::apply_sdist_patches_in;
 use crate::plan::{Plan, PlanPackage, read_plan, resolved_versions, verify_uv};
 use crate::provenance::{self, UpstreamIdentity};
 use crate::requirements::canonicalize;
@@ -788,6 +788,15 @@ async fn prepare_package(
     let source_dir = work_dir.join(SOURCES_DIR).join(&id);
     let downloaded = stage_source(work_dir, package, &source_dir, &source).await?;
 
+    // The legacy `build_dir` setting moves the root the backend and
+    // `pyproject.toml` operations see, matching fromager's `pbi.build_dir`.
+    let build_root = package_settings.build_root(&source_dir);
+    ensure!(
+        build_root.is_dir(),
+        "the build_dir of {canonical} does not exist in the unpacked source tree: {}",
+        build_root.display()
+    );
+
     let patch_files = apply_patches(
         context.patches_dir,
         &source_dir,
@@ -797,14 +806,21 @@ async fn prepare_package(
 
     // Declarative `sdist` patch operations run between the patch files and
     // cargo vendoring, so a pyproject edit is visible to the build-system read.
+    // File operations stay rooted at the source tree; the pyproject edit
+    // follows `build_dir`.
     let patch_ops = package_settings.patch_ops();
-    let sdist_patch_ops =
-        apply_sdist_patches(&patch_ops, &source_dir, &package.name, &package.version)
-            .with_context(|| format!("applying the patch operations of {canonical}"))?;
+    let sdist_patch_ops = apply_sdist_patches_in(
+        &patch_ops,
+        &source_dir,
+        &build_root,
+        &package.name,
+        &package.version,
+    )
+    .with_context(|| format!("applying the patch operations of {canonical}"))?;
 
-    let vendored = vendor_rust(&source_dir)?;
+    let vendored = vendor_rust(&build_root)?;
 
-    let build_system = read_build_system(&source_dir)?;
+    let build_system = read_build_system(&build_root)?;
 
     let venv = work_dir.join(VENVS_DIR).join(&id);
     create_venv(&venv, work_dir, context.settings).await?;
@@ -829,13 +845,20 @@ async fn prepare_package(
         .await?;
     }
 
+    let upstream = upstream_identity(package, &source, &downloaded);
+    let sdist_filename = (source.kind != SourceKind::GitCheckout)
+        .then(|| downloaded.path.file_name())
+        .flatten()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned);
     let metadata = BuildMetadata {
         name: package.name.clone(),
         version: package.version.to_string(),
         sdist_url: package.sdist_url.clone(),
         sdist_sha256: package.sdist_sha256.clone(),
+        sdist_filename,
         build_system,
-        upstream: Some(upstream_identity(package, &source, &downloaded)),
+        upstream: Some(upstream),
         prepared_tree_sha256: Some(provenance::hash_tree(&source_dir)?),
         transformations: prepare_transformations(
             source.kind,
@@ -945,6 +968,14 @@ pub struct BuildMetadata {
     pub sdist_url: String,
     /// Hex-encoded SHA-256 digest of the source distribution.
     pub sdist_sha256: String,
+    /// Actual file name of the archive prepare downloaded.
+    ///
+    /// A `destination_filename` template may name the archive after another
+    /// distribution (the tensorflow/`tensorflow_cpu` shape), so finish cannot
+    /// find it by the planned name alone. Absent for a git checkout and in
+    /// metadata written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdist_filename: Option<String>,
     /// Build system declared by the source tree.
     pub build_system: BuildSystem,
     /// Upstream identity of the staged source.

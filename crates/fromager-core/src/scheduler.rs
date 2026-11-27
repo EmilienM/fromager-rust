@@ -79,7 +79,11 @@ fn heavy_packages(plan: &Plan, settings_dir: Option<&Path>) -> Result<BTreeSet<S
     let mut heavy = BTreeSet::new();
     for package in &plan.packages {
         let canonical = canonicalize(&package.name);
-        if load_package_settings(dir, &canonical)?.build_options.heavy {
+        let options = load_package_settings(dir, &canonical)?.build_options;
+        // The legacy `exclusive_build` switch maps onto the heavy lane: full
+        // exclusivity (no ordinary build alongside) is approximated by at most
+        // one such build at a time. `load_package_settings` warns once.
+        if options.heavy || options.exclusive_build {
             heavy.insert(format!("{canonical}=={}", package.version));
         }
     }
@@ -547,4 +551,49 @@ pub(crate) async fn run(
     }
     report?;
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::PlanMode;
+    use pep440_rs::Version;
+
+    fn one_package_plan(name: &str) -> Plan {
+        Plan {
+            variant: "cpu".to_owned(),
+            mode: PlanMode::PerPackage,
+            packages: vec![PlanPackage {
+                name: name.to_owned(),
+                version: "1.0.0".parse::<Version>().unwrap(),
+                sdist_url: format!("https://files.test/{name}-1.0.0.tar.gz"),
+                sdist_sha256: "0".repeat(64),
+                requires: Vec::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn test_exclusive_build_maps_to_the_heavy_lane() {
+        // Arrange: a legacy `exclusive_build` package and a plain one.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("exclusive.yaml"),
+            "build_options:\n  exclusive_build: true\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("plain.yaml"),
+            "build_options:\n  heavy: false\n",
+        )
+        .unwrap();
+
+        // Act
+        let exclusive = heavy_packages(&one_package_plan("exclusive"), Some(dir.path())).unwrap();
+        let plain = heavy_packages(&one_package_plan("plain"), Some(dir.path())).unwrap();
+
+        // Assert: the approximation puts only the legacy package on the lane.
+        assert!(exclusive.contains("exclusive==1.0.0"));
+        assert!(plain.is_empty());
+    }
 }

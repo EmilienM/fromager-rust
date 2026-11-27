@@ -19,7 +19,8 @@ use crate::cooldown::{
 use crate::index::{IndexClient, UploadTime, parse_files};
 use crate::requirements::{Constraints, Pin, canonicalize};
 use crate::source::{
-    SourceResolver, effective_source, index_supports_upload_time, is_localhost_index,
+    DEFAULT_INDEX_URL, SourceKind, SourceResolver, effective_source, index_supports_upload_time,
+    is_localhost_index,
 };
 use crate::tag::{TagLister, candidate_for_version, gitlab_archive_url, validate_tag_name};
 use crate::uv::{UV_CACHE_DIR, filtered_parent_env, uv_env};
@@ -41,8 +42,14 @@ pub struct PlanPackage {
     /// Resolved version.
     pub version: Version,
     /// Download URL of the source distribution.
+    ///
+    /// A prebuilt package that is wheel-only in `uv.lock` carries its wheel
+    /// URL here instead; prepare re-selects the wheel from the index anyway.
     pub sdist_url: String,
     /// Hex-encoded SHA-256 digest of the source distribution.
+    ///
+    /// Empty for a provider-resolved URL template, a tag archive, and a
+    /// wheel-only prebuilt package, none of which publishes an sdist digest.
     pub sdist_sha256: String,
     /// Marker-evaluated PEP 508 requirements of the package.
     pub requires: Vec<String>,
@@ -116,6 +123,12 @@ pub fn read_plan(path: &Path) -> Result<Plan> {
 /// the plan carries the substituted URL template with no digest. Like a git
 /// pin, it contributes no resolved requirements of its own. A `not-available`
 /// package fails here, naming the package.
+///
+/// A pin whose effective source names a non-default index (the legacy
+/// `wheel_server_url` or `resolver_dist.sdist_server_url`) adds that index to
+/// its own solver project only, and a package whose effective variant is
+/// prebuilt may be wheel-only in `uv.lock`; see
+/// [`parse_uv_lock_with_prebuilt`].
 pub async fn resolve(
     pins: &[Pin],
     constraints: &Constraints,
@@ -174,6 +187,11 @@ pub async fn resolve(
             &package_settings,
             &settings.variant,
         );
+        // A package whose effective source names a non-default index carries it
+        // into its own sub-plan, so a private wheel server (the legacy
+        // `wheel_server_url` or `resolver_dist.sdist_server_url`) resolves
+        // there without widening the indexes of every other pin.
+        let per_package_index = source.index_url().filter(|url| *url != DEFAULT_INDEX_URL);
         let sub_plan = match resolve_provider_pin_with(pin, &source, cooldown, &mut warnings)
             .await
             .with_context(|| format!("resolving pin {}=={}", pin.name, pin.version))?
@@ -184,9 +202,17 @@ pub async fn resolve(
                     verify_uv().await?;
                     uv_verified = true;
                 }
-                resolve_pin(pin, index, constraints, settings, &work_dir)
-                    .await
-                    .with_context(|| format!("resolving pin {}=={}", pin.name, pin.version))?
+                resolve_pin(
+                    pin,
+                    index,
+                    constraints,
+                    settings,
+                    settings_dir.as_deref(),
+                    &work_dir,
+                    per_package_index,
+                )
+                .await
+                .with_context(|| format!("resolving pin {}=={}", pin.name, pin.version))?
             }
         };
         sub_plans.push(sub_plan);
@@ -242,21 +268,43 @@ async fn resolve_provider_pin_with(
     cooldown: Option<Cooldown>,
     warnings: &mut CooldownWarnings,
 ) -> Result<Option<Vec<PlanPackage>>> {
-    if matches!(source, SourceResolver::PypiDownload { .. }) {
-        return resolve_download_pin(pin, source, cooldown, warnings)
+    let resolved = if matches!(source, SourceResolver::PypiDownload { .. }) {
+        resolve_download_pin(pin, source, cooldown, warnings)
             .await
             .map(Some)
-            .with_context(|| format!("resolving download pin {}=={}", pin.name, pin.version));
-    }
-    let lister = TagLister::for_resolver(source)
-        .with_context(|| format!("configuring the tag lister for {}", canonicalize(&pin.name)))?;
-    let Some(lister) = lister else {
-        return Ok(None);
+            .with_context(|| format!("resolving download pin {}=={}", pin.name, pin.version))?
+    } else {
+        let lister = TagLister::for_resolver(source).with_context(|| {
+            format!("configuring the tag lister for {}", canonicalize(&pin.name))
+        })?;
+        let Some(lister) = lister else {
+            return Ok(None);
+        };
+        resolve_git_pin(pin, source, &lister, cooldown, warnings)
+            .await
+            .map(Some)
+            .with_context(|| format!("resolving git pin {}=={}", pin.name, pin.version))?
     };
-    resolve_git_pin(pin, source, &lister, cooldown, warnings)
-        .await
-        .map(Some)
-        .with_context(|| format!("resolving git pin {}=={}", pin.name, pin.version))
+    // A git or URL-template pin resolves one package and never its closure:
+    // make the tracked divergence visible in the run log.
+    if let Some(sub_plan) = &resolved
+        && !sub_plan.is_empty()
+    {
+        eprintln!("{}", requirements_not_resolved_note(&pin.name));
+    }
+    Ok(resolved)
+}
+
+/// The log line that makes a provider pin's missing closure visible.
+///
+/// A git or `pypi-download` pin bypasses `uv`, so the package's own transitive
+/// requirements are not planned from its source; callers must plan them
+/// separately. The name is canonicalized to match the plan's keys.
+pub fn requirements_not_resolved_note(name: &str) -> String {
+    format!(
+        "requirements of {} are not resolved from its source; its dependencies must be planned separately",
+        canonicalize(name)
+    )
 }
 
 /// Resolve a `pypi-download` pin against its configured index.
@@ -440,13 +488,18 @@ async fn resolve_git_pin(
 /// Resolve one pin into its own closure.
 ///
 /// `index` keeps each pin's ephemeral project and lock distinct, even when the
-/// same pin is passed twice.
+/// same pin is passed twice. `per_package_index` is added to that project's
+/// index set only. `settings_dir` and the active variant decide which lock
+/// packages are prebuilt and may therefore be wheel-only.
+#[allow(clippy::too_many_arguments)]
 async fn resolve_pin(
     pin: &Pin,
     index: usize,
     constraints: &Constraints,
     settings: &Settings,
+    settings_dir: Option<&Path>,
     work_dir: &Path,
+    per_package_index: Option<&str>,
 ) -> Result<Vec<PlanPackage>> {
     let uv_src = work_dir
         .join(UV_SRC_DIR)
@@ -458,13 +511,15 @@ async fn resolve_pin(
         std::slice::from_ref(pin),
         constraints,
         settings,
+        per_package_index,
     )?;
     run_uv_lock(&uv_src, work_dir, settings).await?;
 
     let lock_path = uv_src.join("uv.lock");
     let lock_text = fs::read_to_string(&lock_path)
         .with_context(|| format!("reading {}", lock_path.display()))?;
-    let mut packages = parse_uv_lock(&lock_text)?;
+    let prebuilt = prebuilt_packages(&lock_text, settings_dir, &settings.variant)?;
+    let mut packages = parse_uv_lock_with_prebuilt(&lock_text, &prebuilt)?;
 
     let environment = marker_environment(&settings.python)?;
     for package in &mut packages {
@@ -697,7 +752,35 @@ fn write_solver_project(
     pins: &[Pin],
     constraints: &Constraints,
     settings: &Settings,
+    per_package_index: Option<&str>,
 ) -> Result<()> {
+    let mut indexes: Vec<SolverIndex> = settings
+        .indexes
+        .iter()
+        .map(|index| SolverIndex {
+            name: index.name.clone(),
+            url: index.url.clone(),
+            explicit: false,
+            // The first index replaces uv's built-in PyPI default; the rest
+            // are extra indexes layered on top.
+            default: false,
+        })
+        .collect();
+    if let Some(position) = indexes.first_mut() {
+        position.default = true;
+    }
+    if let Some(url) = per_package_index
+        && !indexes.iter().any(|index| index.url == url)
+    {
+        let default = indexes.is_empty();
+        indexes.push(SolverIndex {
+            name: format!("package{}", indexes.len()),
+            url: url.to_owned(),
+            explicit: false,
+            default,
+        });
+    }
+    let no_index = indexes.is_empty();
     let project = SolverProject {
         project: SolverMetadata {
             name: SOLVER_PROJECT_NAME,
@@ -711,20 +794,8 @@ fn write_solver_project(
         tool: SolverTool {
             uv: SolverUv {
                 constraint_dependencies: constraint_dependencies(constraints),
-                index: settings
-                    .indexes
-                    .iter()
-                    .enumerate()
-                    .map(|(position, index)| SolverIndex {
-                        name: &index.name,
-                        url: &index.url,
-                        explicit: false,
-                        // The first index replaces uv's built-in PyPI default;
-                        // the rest are extra indexes layered on top.
-                        default: position == 0,
-                    })
-                    .collect(),
-                no_index: settings.indexes.is_empty(),
+                index: indexes,
+                no_index,
             },
         },
     };
@@ -776,6 +847,43 @@ async fn run_uv_lock(uv_src: &Path, work_dir: &Path, settings: &Settings) -> Res
     Ok(())
 }
 
+/// The canonical names in `lock_text` whose effective variant is prebuilt.
+///
+/// A prebuilt package may publish only wheels, so `uv.lock` holds no sdist for
+/// it. The set is computed from the per-package settings before the lock is
+/// converted, because the parser has to tolerate exactly those packages. Only
+/// wheel-only entries consult their settings: an sdist entry needs no
+/// tolerance, so an unrelated package never pays for a settings load.
+fn prebuilt_packages(
+    lock_text: &str,
+    settings_dir: Option<&Path>,
+    variant: &str,
+) -> Result<BTreeSet<String>> {
+    let lock: UvLock = toml::from_str(lock_text).context("parsing uv.lock")?;
+    let mut prebuilt = BTreeSet::new();
+    for package in &lock.package {
+        if package.sdist.is_some()
+            || package
+                .source
+                .as_ref()
+                .is_some_and(UvSource::is_local_project)
+        {
+            continue;
+        }
+        let canonical = canonicalize(&package.name);
+        let package_settings = match settings_dir {
+            Some(dir) => load_package_settings(dir, &canonical)?,
+            None => PackageSettings::default(),
+        };
+        if effective_source(&package_settings, variant).source_kind()
+            == Some(SourceKind::PrebuiltWheel)
+        {
+            prebuilt.insert(canonical);
+        }
+    }
+    Ok(prebuilt)
+}
+
 /// Convert the contents of a `uv.lock` file into plan packages.
 ///
 /// The lock format version is checked first so a future format fails with a
@@ -786,6 +894,20 @@ async fn run_uv_lock(uv_src: &Path, work_dir: &Path, settings: &Settings) -> Res
 /// dependency whose lock entry omits its version is pinned to the version of
 /// the matching package via [`pin_requirements`].
 pub fn parse_uv_lock(text: &str) -> Result<Vec<PlanPackage>> {
+    parse_uv_lock_with_prebuilt(text, &BTreeSet::new())
+}
+
+/// Convert a `uv.lock` into plan packages, tolerating wheel-only `prebuilt`
+/// packages.
+///
+/// A package listed in `prebuilt` (canonical names) takes its name and version
+/// from its wheel entry when the lock holds no sdist, since a prebuilt package
+/// is staged from a wheel and never from a source archive. Any other package
+/// without an sdist is still an error.
+pub fn parse_uv_lock_with_prebuilt(
+    text: &str,
+    prebuilt: &BTreeSet<String>,
+) -> Result<Vec<PlanPackage>> {
     let lock: UvLock = toml::from_str(text).context("parsing uv.lock")?;
     ensure!(
         lock.version == SUPPORTED_UV_LOCK_VERSION,
@@ -797,32 +919,38 @@ pub fn parse_uv_lock(text: &str) -> Result<Vec<PlanPackage>> {
     let mut packages = Vec::with_capacity(lock.package.len());
     for package in lock.package {
         let name = canonicalize(&package.name);
-        let Some(sdist) = package.sdist else {
-            if package
-                .source
-                .as_ref()
-                .is_some_and(UvSource::is_local_project)
-            {
-                continue;
-            }
-            bail!("package {name} has no sdist in uv.lock");
-        };
+        if package
+            .source
+            .as_ref()
+            .is_some_and(UvSource::is_local_project)
+        {
+            continue;
+        }
         let version_text = package
             .version
             .with_context(|| format!("package {name} has no version in uv.lock"))?;
         let version = version_text
             .parse::<Version>()
             .with_context(|| format!("parsing version of package {name}"))?;
+        let (sdist_url, sdist_sha256) = match package.sdist {
+            Some(sdist) => (sdist.url, sdist_sha256(&name, &sdist.hash)?),
+            None if prebuilt.contains(&name) => {
+                let wheel = package.wheels.first().with_context(|| {
+                    format!("prebuilt package {name} has neither a sdist nor a wheel in uv.lock")
+                })?;
+                (wheel.url.clone(), String::new())
+            }
+            None => bail!("package {name} has no sdist in uv.lock"),
+        };
         let requires = package
             .dependencies
             .iter()
             .map(serialize_dependency)
             .collect::<Result<Vec<_>>>()?;
-        let sdist_sha256 = sdist_sha256(&name, &sdist.hash)?;
         packages.push(PlanPackage {
             name,
             version,
-            sdist_url: sdist.url,
+            sdist_url,
             sdist_sha256,
             requires,
         });
@@ -866,38 +994,38 @@ fn serialize_dependency(dependency: &UvDependency) -> Result<String> {
 
 /// The subset of the root solver project serialized to `pyproject.toml`.
 #[derive(Serialize)]
-struct SolverProject<'a> {
-    project: SolverMetadata<'a>,
-    tool: SolverTool<'a>,
+struct SolverProject {
+    project: SolverMetadata,
+    tool: SolverTool,
 }
 
 #[derive(Serialize)]
-struct SolverMetadata<'a> {
-    name: &'a str,
-    version: &'a str,
+struct SolverMetadata {
+    name: &'static str,
+    version: &'static str,
     #[serde(rename = "requires-python")]
     requires_python: String,
     dependencies: Vec<String>,
 }
 
 #[derive(Serialize)]
-struct SolverTool<'a> {
-    uv: SolverUv<'a>,
+struct SolverTool {
+    uv: SolverUv,
 }
 
 #[derive(Serialize)]
-struct SolverUv<'a> {
+struct SolverUv {
     #[serde(rename = "constraint-dependencies")]
     constraint_dependencies: Vec<String>,
-    index: Vec<SolverIndex<'a>>,
+    index: Vec<SolverIndex>,
     #[serde(rename = "no-index")]
     no_index: bool,
 }
 
 #[derive(Serialize)]
-struct SolverIndex<'a> {
-    name: &'a str,
-    url: &'a str,
+struct SolverIndex {
+    name: String,
+    url: String,
     explicit: bool,
     default: bool,
 }
@@ -919,6 +1047,8 @@ struct UvPackage {
     source: Option<UvSource>,
     #[serde(default)]
     sdist: Option<UvSdist>,
+    #[serde(default)]
+    wheels: Vec<UvWheel>,
     #[serde(default)]
     dependencies: Vec<UvDependency>,
 }
@@ -944,6 +1074,11 @@ impl UvSource {
 struct UvSdist {
     url: String,
     hash: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct UvWheel {
+    url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1132,9 +1267,23 @@ mod tests {
     }
 
     fn wrote_solver_project(settings: &Settings) -> toml::Value {
+        wrote_solver_project_with(settings, None)
+    }
+
+    fn wrote_solver_project_with(
+        settings: &Settings,
+        per_package_index: Option<&str>,
+    ) -> toml::Value {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pyproject.toml");
-        write_solver_project(&path, &[], &Constraints::default(), settings).unwrap();
+        write_solver_project(
+            &path,
+            &[],
+            &Constraints::default(),
+            settings,
+            per_package_index,
+        )
+        .unwrap();
         toml::from_str(&fs::read_to_string(path).unwrap()).unwrap()
     }
 
@@ -1185,5 +1334,36 @@ mod tests {
                 .is_empty(),
             "no index entries may be written when none are configured"
         );
+    }
+
+    #[test]
+    fn test_solver_project_adds_a_per_package_index() {
+        // Arrange: no global index, but the pinned package names a private one.
+        let settings = settings_with_indexes(&[]);
+
+        // Act
+        let project = wrote_solver_project_with(&settings, Some("https://wheels.test/simple/"));
+
+        // Assert: the private index becomes uv's default and lookups stay on.
+        let indexes = project["tool"]["uv"]["index"].as_array().unwrap();
+        assert_eq!(indexes.len(), 1);
+        assert_eq!(
+            indexes[0]["url"].as_str(),
+            Some("https://wheels.test/simple/")
+        );
+        assert_eq!(indexes[0]["default"].as_bool(), Some(true));
+        assert_eq!(project["tool"]["uv"]["no-index"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn test_solver_project_appends_a_per_package_index_without_duplicating_it() {
+        // Arrange: a global index and a per-package one that is already there.
+        let settings = settings_with_indexes(&["https://wheels.test/simple/"]);
+
+        // Act
+        let project = wrote_solver_project_with(&settings, Some("https://wheels.test/simple/"));
+
+        // Assert: the index is not duplicated.
+        assert_eq!(project["tool"]["uv"]["index"].as_array().unwrap().len(), 1);
     }
 }

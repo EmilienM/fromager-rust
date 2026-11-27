@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::config::is_plain_file_name;
 use crate::constraints::{CONSTRAINTS_FILE, write_constraints_file};
 use crate::graph::{BuildGraph, GRAPH_FILE, read_graph};
 use crate::plan::{Plan, PlanPackage, read_plan};
+use crate::prepare::read_existing_build_metadata;
 use crate::provenance::{PROVENANCE_FILE, ProvenanceIndex};
 use crate::requirements::canonicalize;
 
@@ -169,10 +171,26 @@ pub async fn finish_into(work_dir: &Path, wheels_dir: &Path, sdists_dir: &Path) 
         // The rebuilt archive is copied first and the downloaded one last, so
         // a name without separators (whose downloaded and rebuilt file names
         // are identical) keeps the digest-verified download.
-        copy_sdists(&built_sdists, &sdists_dir, package)?;
-        copy_sdists(&sdists, &sdists_dir, package)?;
+        copy_sdists(&built_sdists, &sdists_dir, package, None)?;
+        let recorded = recorded_sdist_name(&work_dir, package)?;
+        copy_sdists(&sdists, &sdists_dir, package, recorded.as_deref())?;
     }
     Ok(())
+}
+
+/// The archive file name prepare recorded for `package`, if any.
+///
+/// A `destination_filename` template can name the download after another
+/// distribution, so the planned name is not enough to find it. A recorded name
+/// that is not a plain file name is ignored rather than trusted.
+fn recorded_sdist_name(work_dir: &Path, package: &PlanPackage) -> Result<Option<String>> {
+    let id = format!("{}-{}", package.name, package.version);
+    let Some(metadata) = read_existing_build_metadata(work_dir, &id)? else {
+        return Ok(None);
+    };
+    Ok(metadata
+        .sdist_filename
+        .filter(|name| is_plain_file_name(name)))
 }
 
 /// Copy every wheel of `package` from `index` into `artifact_dir`.
@@ -201,11 +219,19 @@ fn copy_wheels(index: &Path, artifact_dir: &Path, package: &PlanPackage) -> Resu
 /// `artifact_dir`.
 ///
 /// Both the archive downloaded by the prepare stage and the source
-/// distribution written by the build stage are collected. A package with no
-/// source distribution is not an error: only wheels are required.
-fn copy_sdists(sdists: &Path, artifact_dir: &Path, package: &PlanPackage) -> Result<()> {
+/// distribution written by the build stage are collected. `recorded` is the
+/// actual download file name prepare recorded, which may not carry the planned
+/// distribution's name. A package with no source distribution is not an error:
+/// only wheels are required.
+fn copy_sdists(
+    sdists: &Path,
+    artifact_dir: &Path,
+    package: &PlanPackage,
+    recorded: Option<&str>,
+) -> Result<()> {
     let files = matching_files(sdists, |name| {
-        suffix_after_version(name, package).is_some_and(is_sdist)
+        recorded.is_some_and(|recorded| name == recorded)
+            || suffix_after_version(name, package).is_some_and(is_sdist)
     })?;
     for sdist in files {
         copy_into(&sdist, artifact_dir)?;

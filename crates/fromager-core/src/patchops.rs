@@ -282,13 +282,29 @@ impl ProjectOverride {
 
 /// Run every sdist-step operation that applies to `version`.
 ///
-/// `source_root` is the unpacked source tree. Files are confined to it.
-///
-/// Returns the number of operations run, which provenance records as the count
-/// of the `patch-ops:<n>` transformation.
+/// `source_root` is the unpacked source tree and the root every file path is
+/// resolved against. Returns the number of operations run, which provenance
+/// records as the count of the `patch-ops:<n>` transformation.
 pub fn apply_sdist_patches(
     ops: &[PatchOp],
     source_root: &Path,
+    package_name: &str,
+    version: &Version,
+) -> Result<usize> {
+    apply_sdist_patches_in(ops, source_root, source_root, package_name, version)
+}
+
+/// Run every sdist-step operation, editing `pyproject.toml` under
+/// `pyproject_root`.
+///
+/// `source_root` is the unpacked source tree that every file path is confined
+/// to. `pyproject_root` differs from it when the legacy `build_dir` setting
+/// moves the `pyproject.toml` into a subdirectory, matching fromager, which
+/// applies `project_override` at `pbi.build_dir`.
+pub fn apply_sdist_patches_in(
+    ops: &[PatchOp],
+    source_root: &Path,
+    pyproject_root: &Path,
     package_name: &str,
     version: &Version,
 ) -> Result<usize> {
@@ -297,7 +313,7 @@ pub fn apply_sdist_patches(
         if op.step() != PatchStep::Sdist || !op.applies_to(version) {
             continue;
         }
-        let effect = run_sdist_op(op, source_root, package_name, version)
+        let effect = run_sdist_op(op, source_root, pyproject_root, package_name, version)
             .with_context(|| format!("applying patch operation `{}`", op.common().title))?;
         ensure_effect(op, effect)?;
         applied += 1;
@@ -339,6 +355,7 @@ fn ensure_effect(op: &PatchOp, effect: bool) -> Result<()> {
 fn run_sdist_op(
     op: &PatchOp,
     source_root: &Path,
+    pyproject_root: &Path,
     package_name: &str,
     version: &Version,
 ) -> Result<bool> {
@@ -366,7 +383,7 @@ fn run_sdist_op(
                 return Ok(has_external);
             }
             let edited = edit_build_system(
-                &source_root.join("pyproject.toml"),
+                &pyproject_root.join("pyproject.toml"),
                 update_build_requires,
                 remove_build_requires,
             )?;

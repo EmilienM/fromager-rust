@@ -184,6 +184,107 @@ fn test_package_settings_build_options_heavy() {
 }
 
 #[test]
+fn test_corpus_settings_all_fields_load() {
+    // Arrange: a settings file carrying the four remaining corpus fields at
+    // once, the shape the fondue settings need to load.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("corpus.yaml"),
+        "annotations:\n  maintainer: ai-platform\n  tier: 1\nbuild_dir: python\nproject_override:\n  update_build_requires: ['setuptools>=68']\n  remove_build_requires: [ninja]\nbuild_options:\n  exclusive_build: true\nvariants:\n  cpu:\n    annotations:\n      note: prebuilt wheel from the private index\n    pre_built: true\n    wheel_server_url: https://wheels.test/simple/\n",
+    )
+    .unwrap();
+
+    // Act
+    let settings =
+        load_package_settings(dir.path(), "corpus").expect("the corpus fields must load");
+
+    // Assert: every field survives and the consumed ones take effect.
+    assert!(settings.annotations.is_some());
+    assert_eq!(settings.build_dir.as_deref(), Some("python"));
+    assert!(settings.build_options.exclusive_build);
+    assert!(settings.variants["cpu"].annotations.is_some());
+    let ops = settings.patch_ops();
+    assert_eq!(
+        ops.len(),
+        1,
+        "project_override must map to a patch operation"
+    );
+    assert_eq!(ops[0].kind(), "pyproject-build-system");
+    assert_eq!(
+        effective_source(&settings, "cpu").provider(),
+        "pypi-prebuilt"
+    );
+
+    // Assert: only the genuinely unused/approximated fields warn.
+    let warnings = settings.unused_settings_warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("annotations") && warning.contains("never consumed")),
+        "annotations must warn that it is unused, got: {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("exclusive_build") && warning.contains("heavy")),
+        "exclusive_build must warn that it maps to the heavy lane, got: {warnings:?}"
+    );
+    assert!(
+        !warnings.iter().any(|warning| warning.contains("build_dir")),
+        "build_dir is consumed and must not warn, got: {warnings:?}"
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.contains("project_override")),
+        "project_override is consumed and must not warn, got: {warnings:?}"
+    );
+}
+
+#[test]
+fn test_build_dir_must_stay_inside_the_source_tree() {
+    // Arrange: an absolute path and one climbing out of the source root.
+    for value in ["/absolute/python", "../python", "python/../../escape"] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("demo.yaml"),
+            format!("build_dir: '{value}'\n"),
+        )
+        .unwrap();
+
+        // Act
+        let err = load_package_settings(dir.path(), "demo")
+            .expect_err("an escaping build_dir must be rejected");
+
+        // Assert
+        assert!(
+            format!("{err:#}").contains("build_dir"),
+            "the error must name build_dir for {value}, got: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn test_build_root_appends_a_relative_build_dir() {
+    // Arrange: settings with and without build_dir.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("nested.yaml"), "build_dir: python\n").unwrap();
+    fs::write(dir.path().join("plain.yaml"), "env:\n  FOO: bar\n").unwrap();
+
+    // Act
+    let nested = load_package_settings(dir.path(), "nested").unwrap();
+    let plain = load_package_settings(dir.path(), "plain").unwrap();
+
+    // Assert
+    let source = Path::new("/work/sources/demo-1.0.0");
+    assert_eq!(
+        nested.build_root(source),
+        Path::new("/work/sources/demo-1.0.0/python")
+    );
+    assert_eq!(plain.build_root(source), source);
+}
+
+#[test]
 fn test_package_settings_unknown_field_rejected() {
     // Arrange
     let dir = fixture_dir();

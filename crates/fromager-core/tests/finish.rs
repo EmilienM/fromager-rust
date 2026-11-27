@@ -269,6 +269,55 @@ async fn test_finish_collects_a_prebuilt_wheel_without_an_sdist() {
 }
 
 #[tokio::test]
+async fn test_finish_collects_a_renamed_downloaded_archive() {
+    // Arrange: a package whose downloaded archive carries another
+    // distribution's name, the tensorflow/tensorflow_cpu shape produced by a
+    // `destination_filename` template.
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    let artifact = root.path().join("artifact");
+    fs::create_dir_all(work.join("index")).unwrap();
+    fs::create_dir_all(work.join("sdists")).unwrap();
+    fs::create_dir_all(work.join("build-meta")).unwrap();
+    stage_plan(&work, vec![package("tensorflow", "2.16.1")]);
+    fs::write(
+        work.join("index/tensorflow-2.16.1-py3-none-any.whl"),
+        b"wheel",
+    )
+    .unwrap();
+    fs::write(
+        work.join("sdists/tensorflow_cpu-2.16.1.tar.gz"),
+        b"renamed download",
+    )
+    .unwrap();
+    fs::write(work.join("build-order.json"), b"[]").unwrap();
+    // The prepare stage records the archive's actual file name.
+    let metadata = serde_json::json!({
+        "name": "tensorflow",
+        "version": "2.16.1",
+        "sdist_url": "https://files.test/tensorflow_cpu-2.16.1.tar.gz",
+        "sdist_sha256": "0".repeat(64),
+        "build_system": {"requires": [], "backend": "setuptools.build_meta"},
+        "sdist_filename": "tensorflow_cpu-2.16.1.tar.gz",
+    });
+    fs::write(
+        work.join("build-meta/tensorflow-2.16.1.json"),
+        serde_json::to_string_pretty(&metadata).unwrap(),
+    )
+    .unwrap();
+
+    // Act
+    finish(&work, &artifact).await.unwrap();
+
+    // Assert: the recorded name is collected even though it does not start
+    // with the planned distribution's name.
+    assert_eq!(
+        fs::read(artifact.join("tensorflow_cpu-2.16.1.tar.gz")).unwrap(),
+        b"renamed download"
+    );
+}
+
+#[tokio::test]
 async fn test_finish_copies_only_this_runs_provenance_lineages() {
     // Arrange: a work dir whose provenance index holds this run's build plus a
     // lineage left behind by an earlier run, and a build order naming only this

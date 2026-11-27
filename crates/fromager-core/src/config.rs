@@ -1,8 +1,9 @@
 //! Loading of global and per-package build settings.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail, ensure};
 use pep440_rs::Version;
@@ -89,9 +90,14 @@ impl Default for Settings {
 }
 
 /// Per-variant overrides for a package.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VariantSettings {
+    /// Free-form metadata accepted for corpus compatibility.
+    ///
+    /// fromager stores it but never consumes it, so it is kept untyped and
+    /// ignored; [`PackageSettings::unused_settings_warnings`] reports it once.
+    pub annotations: Option<serde_yaml_ng::Value>,
     /// Source resolver override for this variant.
     ///
     /// It wins over the package-level `source:`, matching fromager's
@@ -225,6 +231,26 @@ pub(crate) fn is_plain_file_name(name: &str) -> bool {
         && components.next().is_none()
 }
 
+/// Validate the legacy `build_dir` setting.
+///
+/// The directory must be relative and stay inside the unpacked source tree: an
+/// absolute path or a `..` component would let a settings file run the build
+/// backend outside its source. `build_dir` may name nested subdirectories.
+fn validate_build_dir(build_dir: &str) -> Result<()> {
+    ensure!(!build_dir.is_empty(), "`build_dir` must not be empty");
+    let path = Path::new(build_dir);
+    ensure!(
+        !path.is_absolute(),
+        "`build_dir` `{build_dir}` must be relative to the unpacked source tree"
+    );
+    ensure!(
+        path.components()
+            .all(|component| matches!(component, Component::Normal(_) | Component::CurDir)),
+        "`build_dir` `{build_dir}` must not escape the unpacked source tree with `..`"
+    );
+    Ok(())
+}
+
 /// Per-package build options.
 ///
 /// Named `PackageBuildOptions` in the settings model because
@@ -240,12 +266,31 @@ pub struct PackageBuildOptions {
     /// next to it, so a heavy package never blocks the other lane and a
     /// waiting heavy package never blocks ordinary dispatch. Off by default.
     pub heavy: bool,
+    /// Legacy switch asking for a build exclusive of every other package.
+    ///
+    /// The scheduler approximates it with the heavy lane: at most one such
+    /// build runs at a time, but ordinary builds may still run alongside. The
+    /// approximation is reported by
+    /// [`PackageSettings::unused_settings_warnings`].
+    pub exclusive_build: bool,
 }
 
 /// Per-package settings loaded from `<canonical_name>.yaml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PackageSettings {
+    /// Free-form metadata accepted for corpus compatibility.
+    ///
+    /// fromager stores it but never consumes it, so it is kept untyped and
+    /// ignored; [`PackageSettings::unused_settings_warnings`] reports it once.
+    /// A variant-level `annotations` is accepted the same way.
+    pub annotations: Option<serde_yaml_ng::Value>,
+    /// Subdirectory of the unpacked source tree holding `pyproject.toml`.
+    ///
+    /// The value must stay inside the source tree. When set, prepare reads the
+    /// build system, applies `pyproject` patch operations, and vendors there,
+    /// and the build hooks run there, matching fromager's `pbi.build_dir`.
+    pub build_dir: Option<String>,
     /// Package-level source resolver.
     ///
     /// `None` keeps the default `pypi-sdist` behavior. The resolved profile is
@@ -320,6 +365,45 @@ impl PackageSettings {
         ops
     }
 
+    /// The root the build backend and `pyproject.toml` operations run in.
+    ///
+    /// The legacy `build_dir` setting names a subdirectory of the unpacked
+    /// source tree, as fromager's `pbi.build_dir` does. Without it the whole
+    /// source tree is the root.
+    pub fn build_root(&self, source_dir: &Path) -> PathBuf {
+        match &self.build_dir {
+            Some(build_dir) => source_dir.join(build_dir),
+            None => source_dir.to_path_buf(),
+        }
+    }
+
+    /// Warnings for corpus fields that cannot be honored exactly.
+    ///
+    /// `annotations` is stored but never consumed, and `exclusive_build` is
+    /// approximated by the scheduler's heavy lane. Both are accepted so a
+    /// legacy settings file loads; neither changes behavior beyond that.
+    pub fn unused_settings_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.annotations.is_some()
+            || self
+                .variants
+                .values()
+                .any(|variant| variant.annotations.is_some())
+        {
+            warnings.push(
+                "`annotations` is accepted for corpus compatibility but is never consumed"
+                    .to_owned(),
+            );
+        }
+        if self.build_options.exclusive_build {
+            warnings.push(
+                "`build_options.exclusive_build` is approximated by the heavy build lane: at most one such build runs at a time, but ordinary builds may still run alongside"
+                    .to_owned(),
+            );
+        }
+        warnings
+    }
+
     /// Validate the source profiles and the legacy source settings.
     ///
     /// Profile validation runs after deserialization because the checks span
@@ -354,6 +438,9 @@ impl PackageSettings {
             project_override
                 .validate()
                 .context("validating project_override")?;
+        }
+        if let Some(build_dir) = &self.build_dir {
+            validate_build_dir(build_dir)?;
         }
 
         let package_legacy = self.legacy_source_fields();
@@ -462,7 +549,26 @@ pub fn load_package_settings(dir: &Path, canonical_name: &str) -> Result<Package
     settings
         .validate()
         .with_context(|| format!("parsing settings file {}", path.display()))?;
+    for warning in settings.unused_settings_warnings() {
+        warn_once(&path, &warning);
+    }
     Ok(settings)
+}
+
+/// Emit `warning` for `path` at most once per process.
+///
+/// A settings file is loaded by every stage, but each corpus warning is about
+/// the file rather than the run, so repeating it once per stage would be noise.
+fn warn_once(path: &Path, warning: &str) {
+    static WARNED: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(BTreeSet::new()));
+    let key = format!("{}|{warning}", path.display());
+    let mut warned = warned
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if warned.insert(key) {
+        eprintln!("warning: {}: {warning}", path.display());
+    }
 }
 
 /// Read `path` as YAML, falling back to `T::default()` for an empty file.

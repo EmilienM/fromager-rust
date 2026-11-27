@@ -200,3 +200,56 @@ fn test_run_composite() {
         "the collected build order must record the package, got: {build_order}"
     );
 }
+
+#[test]
+fn test_plan_logs_the_unresolved_requirements_note_for_a_git_pin() {
+    // Arrange: a git tag provider served by a local API and a package settings
+    // file selecting it. A git-sourced pin bypasses uv, so its own
+    // requirements are not planned; the divergence must be visible in the log.
+    let root = TempDir::new().unwrap();
+    let settings_dir = root.path().join("settings");
+    fs::create_dir_all(&settings_dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/repos/org/repo/tags".to_owned(),
+        br#"[{"name":"v1.2.3","commit":{"sha":"abc"}}]"#.to_vec(),
+    );
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            handle(stream, &routes);
+        }
+    });
+    fs::write(
+        settings_dir.join("demo.yaml"),
+        format!(
+            "source:\n  provider: github-tag-git\n  project_url: https://github.com/org/repo\n  api_url: http://{address}\n"
+        ),
+    )
+    .unwrap();
+
+    // Act
+    let output = Command::new(env!("CARGO_BIN_EXE_fromager"))
+        .args([
+            "plan",
+            "--settings-dir",
+            settings_dir.to_str().unwrap(),
+            "--work-dir",
+            "work",
+            "demo==1.2.3",
+        ])
+        .current_dir(root.path())
+        .output()
+        .expect("running the fromager binary");
+
+    // Assert: the plan resolves and the tracked divergence is logged.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "fromager plan failed: {stderr}");
+    assert!(
+        stderr.contains(
+            "requirements of demo are not resolved from its source; its dependencies must be planned separately"
+        ),
+        "the git-pin requirements note must be logged, got: {stderr}"
+    );
+}

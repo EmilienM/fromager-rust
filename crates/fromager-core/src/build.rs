@@ -611,6 +611,9 @@ pub(crate) async fn build_package(
         Some(dir) => load_package_settings(dir, &canonical)?,
         None => PackageSettings::default(),
     };
+    // The legacy `build_dir` setting moves the root every backend hook runs in,
+    // matching fromager's `pbi.build_dir`.
+    let build_root = package_settings.build_root(&source_dir);
 
     // The flat-index cache gate: a wheel already carrying the tag this build
     // would produce needs no rebuild.
@@ -777,7 +780,7 @@ pub(crate) async fn build_package(
 
     let backend_requires = match run_shim_with_env(
         &venv_python,
-        &source_dir,
+        &build_root,
         ShimHook::GetRequiresWheel,
         None,
         &env,
@@ -807,7 +810,7 @@ pub(crate) async fn build_package(
     // path therefore still reports its sdist requirements.
     let sdist_requires = match run_shim_with_env(
         &venv_python,
-        &source_dir,
+        &build_root,
         ShimHook::GetRequiresSdist,
         None,
         &env,
@@ -854,7 +857,7 @@ pub(crate) async fn build_package(
     let sdist_artifact = match strategy {
         BuildSdist::Pep517 => match run_shim_with_env(
             &venv_python,
-            &source_dir,
+            &build_root,
             ShimHook::BuildSdist,
             Some(&sdist_dir),
             &env,
@@ -868,7 +871,7 @@ pub(crate) async fn build_package(
             ShimOutput::Requires(_) => bail!("the build-sdist hook returned requirements"),
         },
         BuildSdist::Tarball => {
-            default_build_sdist(&source_dir, &package.name, &package.version, &sdist_dir)
+            default_build_sdist(&build_root, &package.name, &package.version, &sdist_dir)
                 .context("repacking the source distribution")?
         }
     };
@@ -877,7 +880,7 @@ pub(crate) async fn build_package(
     let staging = work_dir.join(WHEELS_BUILD_DIR);
     let artifact = match run_shim_with_env(
         &venv_python,
-        &source_dir,
+        &build_root,
         ShimHook::BuildWheel,
         Some(&staging),
         &env,
