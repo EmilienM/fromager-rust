@@ -48,6 +48,6 @@
       <circle cx="160" cy="112" r="3.5"/>
     </g>
   </g>
-  <text x="222" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="56" font-weight="700" letter-spacing="-1"><tspan class="word">fromage-</tspan><tspan class="rust">rust</tspan></text>
+  <text x="222" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="56" font-weight="700" letter-spacing="-1"><tspan class="word">fromager-</tspan><tspan class="rust">rust</tspan></text>
   <text class="tag" x="224" y="146" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20">Python wheels, built from source</text>
 </svg>
