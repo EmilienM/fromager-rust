@@ -161,7 +161,7 @@ impl ElfDependencies {
         };
         // fromager's `gen_requires`: an executable that names an interpreter
         // does not get the synthetic GNU-hash requirement.
-        let gen_requires = !(facts.has_interp && !facts.is_exec);
+        let gen_requires = !facts.has_interp || facts.is_exec;
         if gen_requires && facts.got_gnu_hash && !facts.got_hash {
             self.requires.insert(SoInfo {
                 soname: "rtld".to_owned(),
