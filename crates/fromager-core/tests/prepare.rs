@@ -828,3 +828,49 @@ async fn test_stage_source_stages_both_download_kinds() {
         assert!(source_dir.join("MODULE.txt").is_file());
     }
 }
+
+#[tokio::test]
+async fn test_prepare_applies_sdist_patch_operations() {
+    // Arrange: a one-package plan and a settings file whose declarative
+    // `sdist` operation rewrites a line in the unpacked tree.
+    let work = tempfile::tempdir().unwrap();
+    let archive = fs::read(fixture("sample-1.0.0.tar.gz")).unwrap();
+    let digest = sha256_hex(&archive);
+    let url = serve_bytes(archive).await;
+    let plan = Plan {
+        variant: "cpu".to_owned(),
+        mode: PlanMode::PerPackage,
+        packages: vec![PlanPackage {
+            name: "sample".to_owned(),
+            version: "1.0.0".parse::<Version>().unwrap(),
+            sdist_url: url,
+            sdist_sha256: digest,
+            requires: Vec::new(),
+        }],
+    };
+    write_plan(&plan, &work.path().join("plan.lock")).unwrap();
+    let settings_dir = tempfile::tempdir().unwrap();
+    fs::write(
+        settings_dir.path().join("sample.yaml"),
+        "patch:\n  - op: replace-line\n    title: patch the module marker\n    files: [MODULE.txt]\n    search: '^sample'\n    replace: patched\n",
+    )
+    .unwrap();
+
+    // Act
+    prepare(
+        work.path(),
+        &Settings::default(),
+        Some(settings_dir.path()),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Assert: the sdist-step operation ran against the prepared source tree.
+    let module = work.path().join("sources/sample-1.0.0/MODULE.txt");
+    assert_eq!(
+        fs::read_to_string(&module).unwrap(),
+        "patched module\n",
+        "prepare must apply the declarative sdist operation"
+    );
+}

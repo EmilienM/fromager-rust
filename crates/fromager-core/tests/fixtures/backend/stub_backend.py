@@ -29,6 +29,8 @@ INTERVAL_FILE = "interval.txt"
 # Distinct requirement sets so tests can tell which hook supplied which set.
 WHEEL_REQUIREMENTS = ["stub-dep>=1"]
 SDIST_REQUIREMENTS = ["stub-sdep>=2"]
+# Additional `Requires-Dist` lines appended to the wheel METADATA, if present.
+REQUIRES_DIST_FILE = "requires_dist.txt"
 
 
 def _record_start(hook):
@@ -152,11 +154,17 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
         # A valid zip wheel: the build stage unpacks and repacks it to add the
         # build tag, so the archive and its .dist-info must be well formed.
         path = os.path.join(wheel_directory, filename)
+        metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+        try:
+            with open(REQUIRES_DIST_FILE, encoding="utf-8") as fh:
+                metadata += fh.read()
+        except FileNotFoundError:
+            pass
         with zipfile.ZipFile(path, "w") as archive:
             archive.writestr(f"{dist}/__init__.py", "")
             archive.writestr(
                 f"{dist}-{version}.dist-info/METADATA",
-                f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n",
+                metadata,
             )
             archive.writestr(
                 f"{dist}-{version}.dist-info/WHEEL",

@@ -1,0 +1,2 @@
+# Torch stays pinned to the ABI-compatible build.
+torch==2.10.0

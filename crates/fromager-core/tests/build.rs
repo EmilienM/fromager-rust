@@ -11,13 +11,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use fromager_core::build::{
-    BuildOptions, BuildOutcome, ShimHook, ShimOutput, build, build_with_options,
+    BuildOptions, BuildOutcome, ShimHook, ShimOutput, build, build_with_cache, build_with_options,
     default_build_sdist, run_shim,
 };
 use fromager_core::config::Settings;
 use fromager_core::finish::finish;
 use fromager_core::graph::{BuildGraph, ReqType, read_graph};
 use fromager_core::plan::{Plan, PlanMode, PlanPackage, read_plan, resolved_versions, write_plan};
+use fromager_core::requirements::load_constraints;
 use pep440_rs::Version;
 use tempfile::TempDir;
 
@@ -1913,5 +1914,51 @@ async fn test_build_prebuilt_without_a_staged_wheel_errors() {
     assert!(
         message.contains("prebuilt wheel") && message.contains("prepare"),
         "got: {message}"
+    );
+}
+
+#[tokio::test]
+async fn test_build_applies_pin_requires_dist_patch() {
+    // Arrange: a source tree whose stub wheel depends on torch, a settings file
+    // pinning torch to the active constraints, and a constraints fixture.
+    let fixture = setup(&[PackageSpec {
+        name: "stub-pkg",
+        project_name: "stub-pkg",
+        requires: &[],
+    }]);
+    let work = fixture.work();
+    fs::write(
+        work.join("sources/stub-pkg-1.0.0/requires_dist.txt"),
+        "Requires-Dist: torch (>=2.0)\n",
+    )
+    .unwrap();
+    let settings_dir = TempDir::new().unwrap();
+    fs::write(
+        settings_dir.path().join("stub-pkg.yaml"),
+        "patch:\n  - op: pin-requires-dist-to-constraint\n    title: pin torch\n    requirements: [torch]\n",
+    )
+    .unwrap();
+    let constraints = load_constraints(&[fixtures().join("constraints/torch.txt")]).unwrap();
+
+    // Act: the dist-info-metadata step runs while the wheel is assembled.
+    let outcome = build_with_cache(
+        work,
+        &hermetic_settings(),
+        Some(settings_dir.path()),
+        false,
+        &options(1),
+        None,
+        &constraints,
+    )
+    .await
+    .unwrap();
+
+    // Assert: the built wheel's METADATA pins torch to the constraint.
+    assert_eq!(outcome, BuildOutcome::Complete);
+    let wheel = work.join("index/stub_pkg-1.0.0-0-py3-none-any.whl");
+    let metadata = read_wheel_text(&wheel, "stub_pkg-1.0.0.dist-info/METADATA");
+    assert!(
+        metadata.contains("Requires-Dist: torch==2.10.0"),
+        "the build stage must apply the dist-info patch operation, got: {metadata}"
     );
 }

@@ -5,9 +5,7 @@ use std::process::ExitCode;
 
 use anyhow::{Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use fromager_core::build::{
-    BuildOptions, BuildOutcome, PARTIAL_FAILURES_FILE, build_with_cache, build_with_options,
-};
+use fromager_core::build::{BuildOptions, BuildOutcome, PARTIAL_FAILURES_FILE, build_with_cache};
 use fromager_core::config::{PackageSettings, Settings, load_package_settings, load_settings};
 use fromager_core::cooldown::{index_supports_upload_time, is_localhost_index, package_cooldown};
 use fromager_core::finish::finish;
@@ -453,13 +451,16 @@ async fn run_build(args: BuildArgs, global: &GlobalArgs) -> Result<BuildOutcome>
     ensure_settings_dir(settings_dir.as_deref())?;
     let patches_dir = global.patches_dir(args.patches_dir.as_deref());
     ensure_patches_dir(patches_dir.as_deref())?;
+    let constraints = load_constraints(&global.constraints_files)?;
     let options = build_options(args.max_workers, args.best_effort)?;
-    build_with_options(
+    build_with_cache(
         &args.work_dir,
         &settings,
         settings_dir.as_deref(),
         args.offline,
         &options,
+        None,
+        &constraints,
     )
     .await
 }
@@ -585,12 +586,14 @@ async fn run_pipeline(args: RunArgs, global: &GlobalArgs) -> Result<BuildOutcome
     println!("prepare: {} packages", plan.packages.len());
 
     let options = build_options(args.max_workers, args.best_effort)?;
-    let outcome = build_with_options(
+    let outcome = build_with_cache(
         &args.work_dir,
         &settings,
         settings_dir.as_deref(),
         args.offline,
         &options,
+        None,
+        &constraints,
     )
     .await?;
     match &outcome {
@@ -660,6 +663,7 @@ async fn run_bootstrap(args: BootstrapArgs, global: &GlobalArgs) -> Result<Build
         args.offline,
         &options,
         cache,
+        &constraints,
     )
     .await?;
     match &outcome {

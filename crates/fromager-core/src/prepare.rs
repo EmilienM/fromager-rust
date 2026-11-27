@@ -14,6 +14,7 @@ use crate::config::{PackageSettings, Settings, is_plain_file_name, load_package_
 use crate::git;
 use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
 use crate::index::{IndexClient, select_prebuilt_wheel_with_cooldown};
+use crate::patchops::apply_sdist_patches;
 use crate::plan::{Plan, PlanPackage, read_plan, resolved_versions, verify_uv};
 use crate::requirements::canonicalize;
 use crate::source::{
@@ -775,6 +776,12 @@ async fn prepare_package(
         &package.name,
         &package.version,
     )?;
+
+    // Declarative `sdist` patch operations run between the patch files and
+    // cargo vendoring, so a pyproject edit is visible to the build-system read.
+    let patch_ops = package_settings.patch_ops();
+    apply_sdist_patches(&patch_ops, &source_dir, &package.name, &package.version)
+        .with_context(|| format!("applying the patch operations of {canonical}"))?;
 
     vendor_rust(&source_dir)?;
 

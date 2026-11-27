@@ -9,6 +9,7 @@ use pep440_rs::Version;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::patchops::{PatchOp, ProjectOverride};
 use crate::source::SourceResolver;
 
 /// A package index: a short name and the URL of its simple API.
@@ -277,6 +278,17 @@ pub struct PackageSettings {
     /// Each entry bumps the package's build tag; the key ignores a local
     /// version suffix, so `1.0.0` covers `1.0.0+local.1`.
     pub changelog: BTreeMap<String, Vec<String>>,
+    /// Declarative patch operations.
+    ///
+    /// `sdist` operations run in prepare between the patch files and cargo
+    /// vendoring; `dist-info-metadata` operations run while the wheel is
+    /// assembled. See [`PatchOp`].
+    pub patch: Vec<PatchOp>,
+    /// Legacy `pyproject.toml` `[build-system]` overrides.
+    ///
+    /// Mapped onto a [`PatchOp::PyprojectBuildSystem`] operation, since the
+    /// declarative `patch:` list succeeds this field.
+    pub project_override: Option<ProjectOverride>,
 }
 
 impl PackageSettings {
@@ -290,6 +302,22 @@ impl PackageSettings {
             fields.push("resolver_dist");
         }
         fields
+    }
+
+    /// The effective patch operations of the package.
+    ///
+    /// The legacy [`PackageSettings::project_override`] field becomes a
+    /// `pyproject-build-system` operation placed before the declared `patch:`
+    /// list, so an old settings file gets the behavior instead of a warning.
+    pub fn patch_ops(&self) -> Vec<PatchOp> {
+        let mut ops = Vec::new();
+        if let Some(project_override) = &self.project_override
+            && !project_override.is_empty()
+        {
+            ops.push(project_override.to_patch_op());
+        }
+        ops.extend(self.patch.iter().cloned());
+        ops
     }
 
     /// Validate the source profiles and the legacy source settings.
@@ -317,6 +345,15 @@ impl PackageSettings {
         }
         if let Some(resolver) = &self.resolver_dist {
             resolver.validate()?;
+        }
+        for (index, op) in self.patch.iter().enumerate() {
+            op.validate()
+                .with_context(|| format!("validating patch operation #{}", index + 1))?;
+        }
+        if let Some(project_override) = &self.project_override {
+            project_override
+                .validate()
+                .context("validating project_override")?;
         }
 
         let package_legacy = self.legacy_source_fields();

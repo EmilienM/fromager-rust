@@ -34,9 +34,10 @@ use crate::config::{
 };
 use crate::fndcompat::WheelCache;
 use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
+use crate::patchops::apply_dist_info_patches;
 use crate::plan::{PlanPackage, read_plan, resolved_versions, verify_uv};
 use crate::prepare::{DownloadFailure, download_checked, read_build_metadata};
-use crate::requirements::canonicalize;
+use crate::requirements::{Constraints, canonicalize};
 use crate::source::{BuildSdist, SourceKind, effective_source};
 use crate::uv::{
     DEFAULT_UV_TIMEOUT, UV_CACHE_DIR, index_args_with_cache, installed_versions, subprocess_env,
@@ -393,6 +394,8 @@ pub(crate) struct BuildContext {
     pub(crate) offline: bool,
     /// Remote wheel cache consulted before a package is built, when configured.
     pub(crate) cache: Option<WheelCache>,
+    /// Active constraints, used by the dist-info-metadata patch operations.
+    pub(crate) constraints: Constraints,
 }
 
 /// State shared by the concurrent package tasks.
@@ -467,7 +470,16 @@ pub async fn build_with_options(
     offline: bool,
     options: &BuildOptions,
 ) -> Result<BuildOutcome> {
-    build_with_cache(work_dir, settings, settings_dir, offline, options, None).await
+    build_with_cache(
+        work_dir,
+        settings,
+        settings_dir,
+        offline,
+        options,
+        None,
+        &Constraints::default(),
+    )
+    .await
 }
 
 /// Build every package of `work_dir/plan.lock`, consulting a remote wheel
@@ -479,6 +491,10 @@ pub async fn build_with_options(
 /// published digest into the flat index and the build is skipped. The cache is
 /// also layered onto build-requirement installs as an extra index, so a cached
 /// dependency serves the build.
+///
+/// `constraints` are the active constraint files. The
+/// `pin-requires-dist-to-constraint` patch operation pins wheel metadata to
+/// their exact `==` entries.
 pub async fn build_with_cache(
     work_dir: &Path,
     settings: &Settings,
@@ -486,6 +502,7 @@ pub async fn build_with_cache(
     offline: bool,
     options: &BuildOptions,
     cache: Option<WheelCache>,
+    constraints: &Constraints,
 ) -> Result<BuildOutcome> {
     ensure!(
         options.max_workers >= 1,
@@ -521,6 +538,7 @@ pub async fn build_with_cache(
         options: options.clone(),
         offline,
         cache,
+        constraints: constraints.clone(),
     });
     let state = Arc::new(Mutex::new(SharedState {
         graph,
@@ -769,6 +787,16 @@ pub(crate) async fn build_package(
     }
     let (root, _) = unpack_wheel(&artifact, &unpack_dir)
         .with_context(|| format!("unpacking {}", artifact.display()))?;
+    // Dist-info-metadata patch operations run on the assembled wheel, before
+    // the fromager metadata files are embedded and the wheel is repacked.
+    let patch_ops = package_settings.patch_ops();
+    apply_dist_info_patches(
+        &patch_ops,
+        &unpacked_dist_info(&root)?,
+        &package.version,
+        &context.constraints,
+    )
+    .with_context(|| format!("applying the patch operations of {canonical}"))?;
     embed_metadata(
         &root,
         &canonical,
@@ -997,6 +1025,18 @@ fn append_reproducible<W: std::io::Write>(
         .append_data(&mut header, &arcname, data)
         .with_context(|| format!("adding {}", arcname.display()))?;
     Ok(())
+}
+
+/// The `.dist-info` directory inside an unpacked wheel root.
+///
+/// The unpacked root is named `{dist_name}-{version}` exactly as the wheel's
+/// `.dist-info` directory's stem, so appending the suffix finds it.
+fn unpacked_dist_info(root: &Path) -> Result<PathBuf> {
+    let root_name = root
+        .file_name()
+        .and_then(OsStr::to_str)
+        .with_context(|| format!("unpacked wheel root {} has no file name", root.display()))?;
+    Ok(root.join(format!("{root_name}.dist-info")))
 }
 
 /// Write the fromager-compatible metadata files into the unpacked wheel's

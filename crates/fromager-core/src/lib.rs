@@ -10,6 +10,7 @@ pub mod fndcompat;
 pub mod git;
 pub mod graph;
 pub mod index;
+pub mod patchops;
 pub mod plan;
 pub mod prepare;
 pub mod requirements;

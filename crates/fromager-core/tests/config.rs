@@ -305,3 +305,87 @@ fn test_settings_rejects_a_min_release_age_file_field() {
         "the error must name the field, got: {err:#}"
     );
 }
+
+#[test]
+fn test_package_settings_patch_operations_parse() {
+    // Arrange: a declarative patch list covering a source operation and a
+    // metadata operation.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("demo.yaml"),
+        "patch:\n  - op: replace-line\n    title: comment foo\n    files: [requirements.txt]\n    search: '^(foo.*)$'\n    replace: '# $1'\n    when_version: '>=1.2'\n  - op: pin-requires-dist-to-constraint\n    title: pin torch\n    requirements: [torch]\n",
+    )
+    .unwrap();
+
+    // Act
+    let settings = load_package_settings(dir.path(), "demo").expect("the patch list must parse");
+
+    // Assert: both operations are kept, in order, with their step.
+    assert_eq!(settings.patch.len(), 2);
+    assert_eq!(settings.patch[0].kind(), "replace-line");
+    assert_eq!(
+        settings.patch[0].step(),
+        fromager_core::patchops::PatchStep::Sdist
+    );
+    assert_eq!(settings.patch[1].kind(), "pin-requires-dist-to-constraint");
+    assert_eq!(
+        settings.patch[1].step(),
+        fromager_core::patchops::PatchStep::DistInfoMetadata
+    );
+    assert_eq!(settings.patch_ops().len(), 2);
+}
+
+#[test]
+fn test_legacy_project_override_maps_to_pyproject_op() {
+    // Arrange: a legacy settings file using `project_override`.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("demo.yaml"),
+        "project_override:\n  update_build_requires: ['setuptools>=68']\n  remove_build_requires: [ninja]\n  requires_external: [openssl-libs]\n",
+    )
+    .unwrap();
+
+    // Act
+    let settings =
+        load_package_settings(dir.path(), "demo").expect("the legacy project_override must load");
+
+    // Assert: it becomes a leading `pyproject-build-system` operation, and it
+    // stays lenient like the legacy field.
+    let ops = settings.patch_ops();
+    assert_eq!(ops.len(), 1);
+    match &ops[0] {
+        fromager_core::patchops::PatchOp::PyprojectBuildSystem {
+            common,
+            update_build_requires,
+            remove_build_requires,
+            requires_external,
+        } => {
+            assert_eq!(update_build_requires, &["setuptools>=68"]);
+            assert_eq!(remove_build_requires, &["ninja"]);
+            assert_eq!(requires_external, &["openssl-libs"]);
+            assert!(common.ignore_missing);
+        }
+        other => panic!("expected a pyproject-build-system operation, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_patch_file_traversal_is_rejected_at_load() {
+    // Arrange: a patch file path that climbs out of the source root.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("demo.yaml"),
+        "patch:\n  - op: delete-line\n    title: escape\n    files: [../outside.txt]\n    search: foo\n",
+    )
+    .unwrap();
+
+    // Act
+    let err = load_package_settings(dir.path(), "demo")
+        .expect_err("a traversing patch path must be rejected");
+
+    // Assert
+    assert!(
+        format!("{err:#}").contains("escapes the source root"),
+        "got: {err:#}"
+    );
+}
