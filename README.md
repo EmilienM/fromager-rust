@@ -10,21 +10,15 @@ This is a rewrite, not a port: fromager's architecture is not carried over where
 
 ## Demo
 
-![demo: settings migration, then one run building maturin for cp312 and cp314 with flit_core reused](docs/images/demo.gif)
+![demo: settings migration, then plan, prepare, offline build and finish for maturin and flit_core on cp312 and cp314](docs/images/demo.gif)
 
-One `fromager run`: a legacy settings migration (dry run by default), then maturin 1.16.0 built for cp312 and cp314 in a single run while the pure-Python flit_core 4.2.0 builds once and is reused across targets.
+A walkthrough of the pipeline, one step at a time with a short explanation before each: a legacy settings migration (dry run by default), then `plan`, `prepare`, an offline `build` and `finish` for maturin 1.16.0 on cp312 and cp314, with the pure-Python flit_core 4.2.0 built once and reused across targets. The recording skips ahead through the few minutes maturin takes to compile.
 
-Replay the recording with [asciinema](https://asciinema.org):
-
-```bash
-asciinema play docs/demo/demo.cast
-```
-
-Re-record it and re-render the GIF:
+Re-record it with [VHS](https://github.com/charmbracelet/vhs) from the repository root:
 
 ```bash
-asciinema rec --command "bash docs/demo/run-demo.sh" docs/demo/demo.cast
-agg --speed 3 --cols 100 --rows 30 docs/demo/demo.cast docs/images/demo.gif
+cargo build --release -p fromager-cli
+vhs docs/demo/demo.tape
 ```
 
 ## How it works
