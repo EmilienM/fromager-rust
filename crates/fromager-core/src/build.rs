@@ -4,11 +4,18 @@
 //! Packages are dispatched by [`crate::scheduler`] as soon as every planned
 //! package they need at build time is complete. Each package's own hooks run
 //! sequentially; only different packages overlap.
+//!
+//! The source distribution is produced by the strategy the effective source
+//! selects: [`BuildSdist::Pep517`] calls the backend's `build_sdist` hook,
+//! while [`BuildSdist::Tarball`] repacks the prepared source tree with
+//! [`default_build_sdist`] and calls no `build_sdist` hook. Both strategies
+//! still discover and embed the sdist requirements.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::num::NonZeroUsize;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,8 +23,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use pep440_rs::Version;
 use serde::{Deserialize, Serialize};
+use tar::{Builder, EntryType, Header};
 
 use crate::config::{
     PackageSettings, Settings, build_tag, load_package_settings, serialize_package_settings,
@@ -27,7 +37,7 @@ use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
 use crate::plan::{PlanPackage, read_plan, resolved_versions, verify_uv};
 use crate::prepare::{DownloadFailure, download_checked, read_build_metadata};
 use crate::requirements::canonicalize;
-use crate::source::{SourceKind, effective_source};
+use crate::source::{BuildSdist, SourceKind, effective_source};
 use crate::uv::{
     DEFAULT_UV_TIMEOUT, UV_CACHE_DIR, index_args_with_cache, installed_versions, subprocess_env,
     uv_env,
@@ -630,6 +640,16 @@ pub(crate) async fn build_package(
     let env = package_env(work_dir, settings, &package_settings, context.offline);
     let cache_url = context.cache.as_ref().map(WheelCache::base_url);
 
+    // The sdist strategy comes from the effective source, so a variant-level
+    // `source:` overrides a package-level one with the usual precedence.
+    let strategy = source.build_sdist().with_context(|| {
+        format!(
+            "the package has no build-sdist strategy under variant `{}` (provider `{}`)",
+            settings.variant,
+            source.provider()
+        )
+    })?;
+
     let build_metadata = read_build_metadata(work_dir, &id)
         .with_context(|| format!("reading the build metadata of {canonical}"))?;
 
@@ -659,7 +679,10 @@ pub(crate) async fn build_package(
         .await?;
     }
 
-    // The sdist hook's requirements must be installed before build-sdist runs.
+    // The sdist requirements are always discovered and installed, whatever the
+    // strategy: fromager records and embeds them regardless of `build_sdist`,
+    // and only the build-sdist hook itself is gated on pep517. The tarball
+    // path therefore still reports its sdist requirements.
     let sdist_requires = match run_shim_with_env(
         &venv_python,
         &source_dir,
@@ -700,17 +723,25 @@ pub(crate) async fn build_package(
     };
 
     let sdist_dir = work_dir.join(BUILT_SDISTS_DIR);
-    run_shim_with_env(
-        &venv_python,
-        &source_dir,
-        ShimHook::BuildSdist,
-        Some(&sdist_dir),
-        &env,
-        Some(&package_settings.config_settings),
-        context.options.shim_timeout,
-    )
-    .await
-    .context("building the source distribution")?;
+    match strategy {
+        BuildSdist::Pep517 => {
+            run_shim_with_env(
+                &venv_python,
+                &source_dir,
+                ShimHook::BuildSdist,
+                Some(&sdist_dir),
+                &env,
+                Some(&package_settings.config_settings),
+                context.options.shim_timeout,
+            )
+            .await
+            .context("building the source distribution")?;
+        }
+        BuildSdist::Tarball => {
+            default_build_sdist(&source_dir, &package.name, &package.version, &sdist_dir)
+                .context("repacking the source distribution")?;
+        }
+    }
 
     let staging = work_dir.join(WHEELS_BUILD_DIR);
     let artifact = match run_shim_with_env(
@@ -776,6 +807,196 @@ pub(crate) async fn build_package(
             .push(build_order_entry(package, &state.graph, false, false));
         state.persist()
     })
+}
+
+/// Repack `source_dir` as a reproducible `{dist_name}-{version}.tar.gz` sdist.
+///
+/// `dist_name` is the canonical package name with hyphens replaced by
+/// underscores, as fromager names its built sdists. The underscore keeps the
+/// rebuilt archive distinct from the downloaded, digest-verified archive that
+/// prepare saves as `{name}-{version}.tar.gz`, so `finish` collects both.
+///
+/// This mirrors fromager's `default_build_sdist` rules:
+///
+/// - a `PKG-INFO` stub is written when the tree has none, so the sdist is
+///   installable;
+/// - entries are added in sorted order, with the top-level directory first;
+/// - the owner and group are `root`/`0` and the modification time is the
+///   epoch;
+/// - the mode is normalized to `0755` for directories and executables and
+///   `0644` for everything else;
+/// - the gzip header carries no timestamp.
+///
+/// The prepared tree is what prepare left on disk (patched and vendored), so
+/// two repacks of the same tree are byte-identical. The archive is written to
+/// `outdir` through a temporary sibling and renamed into place, so a failure
+/// mid-walk never leaves a partial `.tar.gz`.
+///
+/// The tarball strategy calls no `build_sdist` hook and takes no
+/// `config_settings`; its sdist requirements are discovered separately, as in
+/// fromager.
+pub fn default_build_sdist(
+    source_dir: &Path,
+    package_name: &str,
+    version: &Version,
+    outdir: &Path,
+) -> Result<PathBuf> {
+    ensure!(
+        source_dir.is_dir(),
+        "missing source directory {}; run prepare first",
+        source_dir.display()
+    );
+    ensure_pkg_info(source_dir, package_name, version)?;
+    let stem = format!("{}-{version}", canonicalize(package_name).replace('-', "_"));
+    fs::create_dir_all(outdir).with_context(|| format!("creating {}", outdir.display()))?;
+    let destination = outdir.join(format!("{stem}.tar.gz"));
+    let temporary = outdir.join(format!(".{stem}.tar.gz.tmp"));
+    if let Err(err) = write_reproducible_tarball(source_dir, &stem, &temporary) {
+        let _ = fs::remove_file(&temporary);
+        return Err(err);
+    }
+    fs::rename(&temporary, &destination).with_context(|| {
+        format!(
+            "moving {} to {}",
+            temporary.display(),
+            destination.display()
+        )
+    })?;
+    Ok(destination)
+}
+
+/// Write the reproducible tar.gz of `source_dir` to `destination`.
+fn write_reproducible_tarball(source_dir: &Path, stem: &str, destination: &Path) -> Result<()> {
+    let file = fs::File::create(destination)
+        .with_context(|| format!("creating {}", destination.display()))?;
+    let encoder = GzEncoder::new(file, Compression::default());
+    let mut builder = Builder::new(encoder);
+    for relative in sorted_source_entries(source_dir)? {
+        append_reproducible(&mut builder, source_dir, &relative, stem).with_context(|| {
+            format!("adding {} to {}", relative.display(), destination.display())
+        })?;
+    }
+    let encoder = builder
+        .into_inner()
+        .with_context(|| format!("finishing {}", destination.display()))?;
+    encoder
+        .finish()
+        .with_context(|| format!("finishing {}", destination.display()))?;
+    Ok(())
+}
+
+/// Write fromager's deterministic `PKG-INFO` stub when the tree has none.
+///
+/// An sdist without `PKG-INFO` is not installable. An existing file is left
+/// untouched, so a backend-produced `PKG-INFO` is preserved.
+fn ensure_pkg_info(source_dir: &Path, package_name: &str, version: &Version) -> Result<()> {
+    let pkg_info = source_dir.join("PKG-INFO");
+    if pkg_info.is_file() {
+        return Ok(());
+    }
+    let contents = format!(
+        "Metadata-Version: 1.0\nName: {package_name}\nVersion: {version}\n\
+         Summary: Fromage stub PKG-INFO\n"
+    );
+    fs::write(&pkg_info, contents).with_context(|| format!("writing {}", pkg_info.display()))?;
+    Ok(())
+}
+
+/// The source tree's relative paths, with `.` (the tree root) first.
+///
+/// The remaining paths are sorted lexicographically, matching fromager's
+/// sorted walk of absolute paths: every path shares the tree prefix, so the
+/// relative order is the same. Symlinked directories are recorded but not
+/// descended into, as `os.walk` does by default.
+fn sorted_source_entries(source_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut entries = Vec::new();
+    collect_source_entries(source_dir, Path::new(""), &mut entries)?;
+    entries.sort();
+    entries.insert(0, PathBuf::from("."));
+    Ok(entries)
+}
+
+/// Recursively collect the relative paths under `root/relative`.
+fn collect_source_entries(root: &Path, relative: &Path, entries: &mut Vec<PathBuf>) -> Result<()> {
+    let directory = root.join(relative);
+    let children =
+        fs::read_dir(&directory).with_context(|| format!("reading {}", directory.display()))?;
+    for child in children {
+        let child = child.with_context(|| format!("reading {}", directory.display()))?;
+        let child_relative = relative.join(child.file_name());
+        let is_dir = child
+            .file_type()
+            .with_context(|| format!("reading the file type of {}", child.path().display()))?
+            .is_dir();
+        entries.push(child_relative.clone());
+        if is_dir {
+            collect_source_entries(root, &child_relative, entries)?;
+        }
+    }
+    Ok(())
+}
+
+/// Append one source-tree entry to `builder` with reproducible metadata.
+fn append_reproducible<W: std::io::Write>(
+    builder: &mut Builder<W>,
+    source_dir: &Path,
+    relative: &Path,
+    stem: &str,
+) -> Result<()> {
+    let path = source_dir.join(relative);
+    let metadata = fs::symlink_metadata(&path)
+        .with_context(|| format!("reading the metadata of {}", path.display()))?;
+    let file_type = metadata.file_type();
+    // fromager's `_tar_reset`: a directory or an owner-executable entry keeps
+    // 0755; everything else becomes 0644.
+    let executable = metadata.permissions().mode() & 0o100 != 0;
+    let mode = if file_type.is_dir() || executable {
+        0o755
+    } else {
+        0o644
+    };
+    let arcname = if relative == Path::new(".") {
+        PathBuf::from(stem)
+    } else {
+        Path::new(stem).join(relative)
+    };
+
+    let mut header = Header::new_gnu();
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_username("root")?;
+    header.set_groupname("root")?;
+    header.set_mtime(0);
+    header.set_mode(mode);
+    let data: Box<dyn std::io::Read> = if file_type.is_dir() {
+        header.set_entry_type(EntryType::Directory);
+        header.set_size(0);
+        Box::new(std::io::empty())
+    } else if file_type.is_symlink() {
+        header.set_entry_type(EntryType::Symlink);
+        header.set_size(0);
+        // `set_link_name` cannot emit a GNU long-link entry, so a target
+        // longer than the 100-byte header field is rejected rather than
+        // silently truncated. Prepared trees use short relative targets.
+        header.set_link_name(
+            fs::read_link(&path)
+                .with_context(|| format!("reading the symlink target of {}", path.display()))?,
+        )?;
+        Box::new(std::io::empty())
+    } else {
+        ensure!(
+            file_type.is_file(),
+            "unsupported file type in the source tree: {}",
+            path.display()
+        );
+        header.set_entry_type(EntryType::Regular);
+        header.set_size(metadata.len());
+        Box::new(fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?)
+    };
+    builder
+        .append_data(&mut header, &arcname, data)
+        .with_context(|| format!("adding {}", arcname.display()))?;
+    Ok(())
 }
 
 /// Write the fromager-compatible metadata files into the unpacked wheel's

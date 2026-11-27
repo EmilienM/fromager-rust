@@ -31,6 +31,10 @@ pub enum BuildSdist {
     /// Build the sdist through the PEP 517 `build_sdist` hook.
     Pep517,
     /// Repack the prepared tree as a tarball.
+    ///
+    /// The `build_sdist` hook does not run. Sdist requirements are still
+    /// discovered, installed, and embedded, matching fromager, which gates
+    /// only the build hook on the strategy.
     Tarball,
 }
 

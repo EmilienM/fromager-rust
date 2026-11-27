@@ -135,7 +135,9 @@ fn test_run_composite() {
     )
     .unwrap();
 
-    // Act: run the whole pipeline through the CLI.
+    // Act: run the whole pipeline through the CLI with the default tarball
+    // strategy, so both the hyphenated download and the underscored rebuild
+    // are collected.
     let output = Command::new(env!("CARGO_BIN_EXE_fromager"))
         .args([
             "run",

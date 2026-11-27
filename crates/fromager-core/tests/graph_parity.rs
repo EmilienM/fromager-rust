@@ -329,8 +329,11 @@ async fn test_build_dep_edges_recorded() {
         indexes: Vec::new(),
         ..Settings::default()
     };
+    let settings_dir = TempDir::new().unwrap();
     prepare(&work, &settings, None, None).await.unwrap();
-    build(&work, &settings, None, false).await.unwrap();
+    build(&work, &settings, Some(settings_dir.path()), false)
+        .await
+        .unwrap();
 
     // Assert: every requirement type appears exactly where expected.
     let graph = read_graph(&work.join("graph.json")).unwrap();
@@ -425,7 +428,7 @@ fn has_edge(graph: &BuildGraph, node_key: &str, req_type: ReqType, target_key: &
 
 #[tokio::test]
 async fn test_hook_edges_survive_failed_build_and_reuse() {
-    // Arrange: stub-install builds first and stub-pkg fails at its sdist hook,
+    // Arrange: stub-install builds first and stub-pkg fails during its build,
     // so the run stops after the first package.
     let root = TempDir::new().unwrap();
     let staging = root.path().join("staging");

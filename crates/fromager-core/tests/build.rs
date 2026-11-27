@@ -2,7 +2,8 @@
 //! mode, and the incremental `build-order.json` output.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -10,7 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use fromager_core::build::{
-    BuildOptions, BuildOutcome, ShimHook, ShimOutput, build, build_with_options, run_shim,
+    BuildOptions, BuildOutcome, ShimHook, ShimOutput, build, build_with_options,
+    default_build_sdist, run_shim,
 };
 use fromager_core::config::Settings;
 use fromager_core::finish::finish;
@@ -234,6 +236,84 @@ fn read_build_order(work: &Path) -> Vec<serde_json::Value> {
     serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap()
 }
 
+/// Read one entry of the wheel at `wheel` as text.
+fn read_wheel_text(wheel: &Path, name: &str) -> String {
+    let file = fs::File::open(wheel).unwrap();
+    let mut archive = zip::ZipArchive::new(file).unwrap();
+    let mut entry = archive
+        .by_name(name)
+        .unwrap_or_else(|_| panic!("{name} is missing from {}", wheel.display()));
+    let mut contents = String::new();
+    entry.read_to_string(&mut contents).unwrap();
+    contents
+}
+
+/// Read the entry names of the tar.gz at `archive` in archive order.
+fn tarball_names(archive: &Path) -> Vec<String> {
+    let file = fs::File::open(archive).unwrap();
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut tar = tar::Archive::new(decoder);
+    tar.entries()
+        .unwrap()
+        .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+        .collect()
+}
+
+/// Read one entry of the tar.gz at `archive` as text.
+fn tarball_text(archive: &Path, name: &str) -> String {
+    let file = fs::File::open(archive).unwrap();
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut tar = tar::Archive::new(decoder);
+    for entry in tar.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        if entry.path().unwrap() == Path::new(name) {
+            let mut contents = String::new();
+            entry.read_to_string(&mut contents).unwrap();
+            return contents;
+        }
+    }
+    panic!("{name} is missing from {}", archive.display());
+}
+
+/// Set `path`'s modification time to `seconds` after the epoch.
+fn set_mtime(path: &Path, seconds: u64) {
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+        .unwrap();
+}
+
+/// Settings directory selecting the PEP 517 sdist strategy for `name`.
+fn pep517_settings(name: &str) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join(format!("{name}.yaml")),
+        "source:\n  provider: pypi-sdist\n  build_sdist: pep517\n",
+    )
+    .unwrap();
+    dir
+}
+
+/// Create a source tree with a nested directory, an executable, and a symlink.
+///
+/// The entries exercise every reproducible-header rule: directory, regular
+/// file, executable file, and symlink.
+fn write_tarball_tree(root: &Path) -> PathBuf {
+    let source = root.join("stub-pkg-1.0.0");
+    fs::create_dir_all(source.join("src/stub_pkg")).unwrap();
+    fs::write(
+        source.join("pyproject.toml"),
+        "[project]\nname = \"stub-pkg\"\n",
+    )
+    .unwrap();
+    fs::write(source.join("src/stub_pkg/__init__.py"), "").unwrap();
+    fs::write(source.join("run.sh"), "#!/bin/sh\n").unwrap();
+    let mut permissions = fs::metadata(source.join("run.sh")).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(source.join("run.sh"), permissions).unwrap();
+    std::os::unix::fs::symlink("pyproject.toml", source.join("pyproject-link.toml")).unwrap();
+    source
+}
+
 /// Read the config settings the stub backend recorded for a hook output dir.
 fn read_config_settings(directory: &Path) -> serde_json::Value {
     let path = directory.join("config_settings.json");
@@ -408,7 +488,7 @@ async fn test_config_settings_reach_backend() {
     let settings_dir = TempDir::new().unwrap();
     fs::write(
         settings_dir.path().join("stub-pkg.yaml"),
-        "config_settings:\n  maturin.build-args: \"--locked\"\n  probe.value: \"left=right\"\n",
+        "source:\n  provider: pypi-sdist\n  build_sdist: pep517\nconfig_settings:\n  maturin.build-args: \"--locked\"\n  probe.value: \"left=right\"\n",
     )
     .unwrap();
 
@@ -433,7 +513,9 @@ async fn test_config_settings_reach_backend() {
 
 #[tokio::test]
 async fn test_no_config_settings_no_flag() {
-    // Arrange: no settings file, so the package has no config settings.
+    // Arrange: no settings file, so the package has no config settings. The
+    // default tarball strategy calls no sdist hook, so only the wheel hook can
+    // record the absence of settings.
     let fixture = setup(&[PackageSpec {
         name: "stub-pkg",
         project_name: "stub-pkg",
@@ -447,13 +529,11 @@ async fn test_no_config_settings_no_flag() {
         .unwrap();
 
     // Assert: the backend received `None`, proving the shim passed no flags.
-    for directory in ["wheels-build", "sdists-built"] {
-        let recorded = read_config_settings(&work.join(directory));
-        assert!(
-            recorded["config_settings"].is_null(),
-            "the {directory} hook must receive no config settings, got {recorded}"
-        );
-    }
+    let recorded = read_config_settings(&work.join("wheels-build"));
+    assert!(
+        recorded["config_settings"].is_null(),
+        "the build-wheel hook must receive no config settings, got {recorded}"
+    );
 }
 
 #[tokio::test]
@@ -472,8 +552,8 @@ async fn test_build_stub_package_hermetic() {
         .await
         .unwrap();
 
-    // Assert: the canonical wheel landed in the flat index and the sdist was
-    // built into work/sdists-built/.
+    // Assert: the canonical wheel landed in the flat index and the default
+    // tarball strategy repacked the prepared tree into work/sdists-built/.
     assert!(
         work.join("index/stub_pkg-1.0.0-0-py3-none-any.whl")
             .is_file(),
@@ -481,7 +561,12 @@ async fn test_build_stub_package_hermetic() {
     );
     assert!(
         work.join("sdists-built/stub_pkg-1.0.0.tar.gz").is_file(),
-        "build-sdist must write into work/sdists-built/"
+        "the tarball strategy must write into work/sdists-built/"
+    );
+    assert!(
+        tarball_names(&work.join("sdists-built/stub_pkg-1.0.0.tar.gz"))
+            .contains(&"stub_pkg-1.0.0/pyproject.toml".to_owned()),
+        "the repacked sdist must hold the prepared tree under a top-level directory"
     );
     let entries = read_build_order(work);
     assert_eq!(entries.len(), 1);
@@ -509,23 +594,6 @@ async fn test_build_stub_package_hermetic() {
         "the build requirement stub-dep must be installed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-
-    // Assert: the sdist hook also works through `run_shim` directly.
-    let outdir = TempDir::new().unwrap();
-    let result = run_shim(
-        &work.join("venvs/stub-pkg-1.0.0/bin/python"),
-        &work.join("sources/stub-pkg-1.0.0"),
-        ShimHook::BuildSdist,
-        Some(outdir.path()),
-        None,
-    )
-    .await
-    .unwrap();
-    let ShimOutput::Artifact(path) = result else {
-        panic!("build-sdist must return an artifact");
-    };
-    assert_eq!(path.file_name().unwrap(), "stub_pkg-1.0.0.tar.gz");
-    assert!(path.is_file());
 }
 
 #[tokio::test]
@@ -606,16 +674,17 @@ async fn test_build_separator_free_sdist_keeps_downloaded_archive() {
         .unwrap();
 
     // Assert: the digest-verified download is untouched and the rebuilt archive
-    // went to its own directory instead.
+    // went to its own directory instead. The tarball strategy names the rebuild
+    // after the canonical package, so the archive is a real tar.gz of the tree.
     assert_eq!(
         fs::read(work.join("sdists/six-1.0.0.tar.gz")).unwrap(),
         downloaded,
-        "build-sdist must not overwrite the downloaded sdist"
+        "the tarball strategy must not overwrite the downloaded sdist"
     );
-    assert_eq!(
-        fs::read(work.join("sdists-built/six-1.0.0.tar.gz")).unwrap(),
-        b"stub sdist\n",
-        "build-sdist must write the rebuilt archive into work/sdists-built/"
+    assert!(
+        tarball_names(&work.join("sdists-built/six-1.0.0.tar.gz"))
+            .contains(&"six-1.0.0/pyproject.toml".to_owned()),
+        "the tarball strategy must write the repacked archive into work/sdists-built/"
     );
 
     // Act: collect the artifacts.
@@ -630,6 +699,329 @@ async fn test_build_separator_free_sdist_keeps_downloaded_archive() {
         "the artifact must not let the rebuilt sdist shadow the verified download"
     );
     assert!(artifact.join("six-1.0.0-0-py3-none-any.whl").is_file());
+}
+
+#[test]
+fn test_tarball_strategy_is_reproducible() {
+    // Arrange: one prepared tree, repacked into two separate directories. The
+    // file mtimes change between the runs, so an mtime leak into the archive
+    // or the gzip header would break byte equality.
+    let root = TempDir::new().unwrap();
+    let source = write_tarball_tree(root.path());
+    let version = version("1.0.0");
+    let mtime_files = [source.join("pyproject.toml"), source.join("run.sh")];
+    for (index, path) in mtime_files.iter().enumerate() {
+        set_mtime(path, 1_000_000 + index as u64);
+    }
+
+    // Act: repack, change every file's mtime, then repack again.
+    let first =
+        default_build_sdist(&source, "stub-pkg", &version, &root.path().join("first")).unwrap();
+    for (index, path) in mtime_files.iter().enumerate() {
+        set_mtime(path, 2_000_000 + index as u64);
+    }
+    let second =
+        default_build_sdist(&source, "stub-pkg", &version, &root.path().join("second")).unwrap();
+
+    // Assert: the archive is named with fromager's underscored dist name.
+    assert_eq!(first.file_name().unwrap(), "stub_pkg-1.0.0.tar.gz");
+
+    // Assert: the gzip header carries no timestamp (bytes 4..8 are zero).
+    let first_bytes = fs::read(&first).unwrap();
+    assert_eq!(&first_bytes[0..2], &[0x1f, 0x8b], "not a gzip stream");
+    assert_eq!(
+        &first_bytes[4..8],
+        &[0, 0, 0, 0],
+        "the gzip header mtime must be zero"
+    );
+
+    // Assert: two repacks of the same tree are byte-identical despite the
+    // changed mtimes.
+    assert_eq!(
+        first_bytes,
+        fs::read(&second).unwrap(),
+        "two repacks of the same prepared tree must be byte-identical"
+    );
+}
+
+#[test]
+fn test_tarball_strategy_normalizes_headers() {
+    // Arrange
+    let root = TempDir::new().unwrap();
+    let source = write_tarball_tree(root.path());
+    let version = version("1.0.0");
+
+    // Act
+    let archive =
+        default_build_sdist(&source, "stub-pkg", &version, &root.path().join("out")).unwrap();
+
+    // Assert: every entry carries fromager's reproducible metadata and the
+    // entries are sorted with the top-level directory first.
+    let file = fs::File::open(&archive).unwrap();
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut tar = tar::Archive::new(decoder);
+    let mut names = Vec::new();
+    for entry in tar.entries().unwrap() {
+        let entry = entry.unwrap();
+        let header = entry.header();
+        let name = entry.path().unwrap().display().to_string();
+        assert_eq!(
+            header.mtime().unwrap(),
+            0,
+            "{name}: mtime must be the epoch"
+        );
+        assert_eq!(header.uid().unwrap(), 0, "{name}: uid must be 0");
+        assert_eq!(header.gid().unwrap(), 0, "{name}: gid must be 0");
+        assert_eq!(header.username().unwrap(), Some("root"), "{name}: uname");
+        assert_eq!(header.groupname().unwrap(), Some("root"), "{name}: gname");
+        let entry_type = header.entry_type();
+        if entry_type.is_dir() {
+            assert_eq!(header.mode().unwrap(), 0o755, "{name}: directory mode");
+        } else if entry_type.is_symlink() {
+            let target = entry.link_name().unwrap();
+            assert_eq!(
+                target.as_deref(),
+                Some(Path::new("pyproject.toml")),
+                "{name}: symlink target"
+            );
+        } else if name.ends_with("run.sh") {
+            assert_eq!(header.mode().unwrap(), 0o755, "{name}: executable mode");
+        } else {
+            assert_eq!(header.mode().unwrap(), 0o644, "{name}: regular mode");
+        }
+        names.push(name);
+    }
+    assert_eq!(
+        names.first().map(String::as_str),
+        Some("stub_pkg-1.0.0"),
+        "the top-level directory must come first"
+    );
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted, "entries must be sorted");
+    assert!(names.contains(&"stub_pkg-1.0.0/src/stub_pkg/__init__.py".to_owned()));
+    assert!(names.contains(&"stub_pkg-1.0.0/pyproject-link.toml".to_owned()));
+}
+
+#[test]
+fn test_tarball_strategy_adds_pkg_info_stub() {
+    // Arrange: a tree with no PKG-INFO, as an exploded source archive has.
+    let root = TempDir::new().unwrap();
+    let source = write_tarball_tree(root.path());
+    let version = version("1.0.0");
+
+    // Act
+    let archive =
+        default_build_sdist(&source, "stub-pkg", &version, &root.path().join("out")).unwrap();
+
+    // Assert: fromager's deterministic stub is archived and readable.
+    assert_eq!(
+        tarball_text(&archive, "stub_pkg-1.0.0/PKG-INFO"),
+        "Metadata-Version: 1.0\nName: stub-pkg\nVersion: 1.0.0\n\
+         Summary: Fromage stub PKG-INFO\n"
+    );
+}
+
+#[test]
+fn test_tarball_strategy_keeps_existing_pkg_info() {
+    // Arrange: a tree whose backend already produced a PKG-INFO.
+    let root = TempDir::new().unwrap();
+    let source = write_tarball_tree(root.path());
+    let marker = "Metadata-Version: 2.1\nName: stub-pkg\nVersion: 1.0.0\n";
+    fs::write(source.join("PKG-INFO"), marker).unwrap();
+    let version = version("1.0.0");
+
+    // Act
+    let archive =
+        default_build_sdist(&source, "stub-pkg", &version, &root.path().join("out")).unwrap();
+
+    // Assert: the existing file is neither replaced on disk nor in the archive.
+    assert_eq!(fs::read_to_string(source.join("PKG-INFO")).unwrap(), marker);
+    assert_eq!(tarball_text(&archive, "stub_pkg-1.0.0/PKG-INFO"), marker);
+}
+
+#[tokio::test]
+async fn test_tarball_strategy_build_and_finish() {
+    // Arrange: no source settings, so the default pypi-sdist profile selects
+    // the tarball strategy.
+    let fixture = setup(&[PackageSpec {
+        name: "stub-pkg",
+        project_name: "stub-pkg",
+        requires: &[],
+    }]);
+    let work = fixture.work();
+    write_started_marker(work, "stub-pkg");
+
+    // Act
+    build(work, &hermetic_settings(), None, false)
+        .await
+        .unwrap();
+
+    // Assert: the sdist requirements are still discovered, but the
+    // build_sdist hook itself does not run.
+    let started = read_started_marker(work, "stub-pkg");
+    let hooks: Vec<&str> = started.lines().collect();
+    assert!(
+        hooks.contains(&"get-requires-for-build-wheel"),
+        "got: {started}"
+    );
+    assert!(
+        hooks.contains(&"get-requires-for-build-sdist"),
+        "the sdist requirements must be discovered for both strategies, got: {started}"
+    );
+    assert!(hooks.contains(&"build-wheel"), "got: {started}");
+    assert!(
+        !hooks.contains(&"build-sdist"),
+        "the tarball strategy must not call the build_sdist hook, got: {started}"
+    );
+
+    // Assert: the prepared tree was repacked under fromager's underscored name
+    // and carries a PKG-INFO stub.
+    let archive = work.join("sdists-built/stub_pkg-1.0.0.tar.gz");
+    assert!(archive.is_file(), "missing {}", archive.display());
+    let names = tarball_names(&archive);
+    assert!(
+        names.contains(&"stub_pkg-1.0.0/pyproject.toml".to_owned()),
+        "got: {names:?}"
+    );
+    assert!(
+        names.contains(&"stub_pkg-1.0.0/PKG-INFO".to_owned()),
+        "the repacked sdist must be installable, got: {names:?}"
+    );
+
+    // Assert: the discovered sdist requirements are installed and embedded.
+    let wheel = work.join("index/stub_pkg-1.0.0-0-py3-none-any.whl");
+    assert_eq!(
+        read_wheel_text(
+            &wheel,
+            "stub_pkg-1.0.0.dist-info/fromager-build-sdist-requirements.txt"
+        ),
+        "stub-sdep>=2\n"
+    );
+
+    // Act: collect the artifacts.
+    let artifact = fixture._root.path().join("artifact");
+    finish(work, &artifact).await.unwrap();
+
+    // Assert: finish collects the repacked archive.
+    assert!(
+        artifact.join("stub_pkg-1.0.0.tar.gz").is_file(),
+        "finish must collect the repacked sdist"
+    );
+}
+
+#[tokio::test]
+async fn test_tarball_strategy_does_not_shadow_downloaded_sdist() {
+    // Arrange: a default (tarball) build whose prepare stage also left the
+    // downloaded, digest-verified archive in work/sdists/.
+    let fixture = setup(&[PackageSpec {
+        name: "stub-pkg",
+        project_name: "stub-pkg",
+        requires: &[],
+    }]);
+    let work = fixture.work();
+    let downloaded = b"downloaded sdist\n";
+    fs::create_dir_all(work.join("sdists")).unwrap();
+    fs::write(work.join("sdists/stub-pkg-1.0.0.tar.gz"), downloaded).unwrap();
+
+    // Act
+    build(work, &hermetic_settings(), None, false)
+        .await
+        .unwrap();
+    let artifact = fixture._root.path().join("artifact");
+    finish(work, &artifact).await.unwrap();
+
+    // Assert: the rebuilt archive kept fromager's underscored name, so it did
+    // not collide with the hyphenated download.
+    assert!(
+        work.join("sdists-built/stub_pkg-1.0.0.tar.gz").is_file(),
+        "the tarball strategy must write the underscored rebuild"
+    );
+
+    // Assert: finish collected both the verified download and the rebuild.
+    assert_eq!(
+        fs::read(artifact.join("stub-pkg-1.0.0.tar.gz")).unwrap(),
+        downloaded,
+        "the verified download must keep its hyphenated name and bytes"
+    );
+    assert!(
+        tarball_names(&artifact.join("stub_pkg-1.0.0.tar.gz"))
+            .contains(&"stub_pkg-1.0.0/pyproject.toml".to_owned()),
+        "the rebuilt sdist must not be shadowed by the download"
+    );
+}
+
+#[tokio::test]
+async fn test_pep517_strategy_runs_sdist_hooks() {
+    // Arrange: an explicit pep517 strategy for the pypi-sdist profile.
+    let fixture = setup(&[PackageSpec {
+        name: "stub-pkg",
+        project_name: "stub-pkg",
+        requires: &[],
+    }]);
+    let work = fixture.work();
+    write_started_marker(work, "stub-pkg");
+    let settings_dir = pep517_settings("stub-pkg");
+
+    // Act
+    build(work, &hermetic_settings(), Some(settings_dir.path()), false)
+        .await
+        .unwrap();
+
+    // Assert: both sdist hooks ran and the backend produced the archive.
+    let started = read_started_marker(work, "stub-pkg");
+    let hooks: Vec<&str> = started.lines().collect();
+    assert!(
+        hooks.contains(&"get-requires-for-build-sdist"),
+        "got: {started}"
+    );
+    assert!(hooks.contains(&"build-sdist"), "got: {started}");
+    assert_eq!(
+        fs::read(work.join("sdists-built/stub_pkg-1.0.0.tar.gz")).unwrap(),
+        b"stub sdist\n"
+    );
+
+    // Assert: the sdist requirement was installed and embedded.
+    let wheel = work.join("index/stub_pkg-1.0.0-0-py3-none-any.whl");
+    assert_eq!(
+        read_wheel_text(
+            &wheel,
+            "stub_pkg-1.0.0.dist-info/fromager-build-sdist-requirements.txt"
+        ),
+        "stub-sdep>=2\n"
+    );
+    let output = Command::new(work.join("venvs/stub-pkg-1.0.0/bin/python"))
+        .args(["-c", "import stub_sdep"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "the sdist requirement must be installed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Assert: the sdist hook received no config settings and works through
+    // `run_shim` directly.
+    let recorded = read_config_settings(&work.join("sdists-built"));
+    assert!(
+        recorded["config_settings"].is_null(),
+        "the build-sdist hook must receive no config settings, got {recorded}"
+    );
+    let outdir = TempDir::new().unwrap();
+    let result = run_shim(
+        &work.join("venvs/stub-pkg-1.0.0/bin/python"),
+        &work.join("sources/stub-pkg-1.0.0"),
+        ShimHook::BuildSdist,
+        Some(outdir.path()),
+        None,
+    )
+    .await
+    .unwrap();
+    let ShimOutput::Artifact(path) = result else {
+        panic!("build-sdist must return an artifact");
+    };
+    assert_eq!(path.file_name().unwrap(), "stub_pkg-1.0.0.tar.gz");
+    assert!(path.is_file());
 }
 
 #[tokio::test]
@@ -807,13 +1199,17 @@ async fn test_build_case_preserved_wheel() {
     let artifact = fixture._root.path().join("artifact");
     finish(work, &artifact).await.unwrap();
 
-    // Assert: finish collects the case-preserved wheel and sdist.
+    // Assert: finish collects the case-preserved wheel and the underscored
+    // sdist built from the prepared tree.
     assert!(
         artifact
             .join("Stub_Case-1.0.0-1-py3-none-any.whl")
             .is_file()
     );
-    assert!(artifact.join("Stub_Case-1.0.0.tar.gz").is_file());
+    assert!(
+        artifact.join("stub_case-1.0.0.tar.gz").is_file(),
+        "the tarball strategy names the sdist with fromager's underscored dist name"
+    );
 }
 
 #[tokio::test]

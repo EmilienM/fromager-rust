@@ -256,12 +256,19 @@ async fn test_metadata_settings_empty_when_no_settings_file() {
 #[tokio::test]
 async fn test_sdist_requires_installed() {
     // Arrange: the stub backend's build_sdist imports its sdist requirement, so
-    // the build would fail if the requirement were installed too late.
+    // the build would fail if the requirement were installed too late. The
+    // pep517 strategy selects the hook; the default tarball strategy has none.
     let fixture = setup();
     let work = fixture.work();
+    let settings_dir = TempDir::new().unwrap();
+    fs::write(
+        settings_dir.path().join(format!("{NAME}.yaml")),
+        "source:\n  provider: pypi-sdist\n  build_sdist: pep517\n",
+    )
+    .unwrap();
 
     // Act
-    build(work, &hermetic_settings(), None, false)
+    build(work, &hermetic_settings(), Some(settings_dir.path()), false)
         .await
         .expect("build-sdist must run after its requirements are installed");
 
