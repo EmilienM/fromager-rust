@@ -13,10 +13,13 @@ use tokio::io::AsyncWriteExt;
 use crate::config::{PackageSettings, Settings, is_plain_file_name, load_package_settings};
 use crate::git;
 use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
-use crate::index::{IndexClient, select_prebuilt_wheel};
+use crate::index::{IndexClient, select_prebuilt_wheel_with_cooldown};
 use crate::plan::{Plan, PlanPackage, read_plan, resolved_versions, verify_uv};
 use crate::requirements::canonicalize;
-use crate::source::{DownloadedSource, SourceKind, SourceRequest, effective_source};
+use crate::source::{
+    DownloadedSource, SourceKind, SourceRequest, effective_source, index_supports_upload_time,
+    is_localhost_index,
+};
 use crate::unpack::unpack_archive;
 use crate::uv::{
     UV_CACHE_DIR, filtered_parent_env, index_args_with_cache, installed_versions, uv_env,
@@ -640,8 +643,20 @@ async fn stage_prebuilt_wheel(
         .fetch_project_page(index_url, &canonical)
         .await?
         .with_context(|| format!("project {canonical} was not found on {index_url}"))?;
-    let wheel = select_prebuilt_wheel(&body, &canonical, &package.version, python)
-        .with_context(|| format!("selecting a prebuilt wheel from {index_url}"))?;
+    // The plan's version comes from the user's top-level exact pins, so the
+    // plan-time pin exemption applies and no cooldown is passed here. The
+    // cooldown-aware selector keeps one selection path, so a future non-exempt
+    // requirement would enforce the policy without a second call site.
+    let wheel = select_prebuilt_wheel_with_cooldown(
+        &body,
+        &canonical,
+        &package.version,
+        python,
+        None,
+        index_supports_upload_time(index_url),
+        is_localhost_index(index_url),
+    )
+    .with_context(|| format!("selecting a prebuilt wheel from {index_url}"))?;
     ensure!(
         is_plain_file_name(&wheel.filename),
         "the index returned an unsafe wheel file name `{}`",

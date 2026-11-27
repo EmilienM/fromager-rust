@@ -6,7 +6,8 @@ use std::path::Path;
 
 use fromager_core::index::{
     IndexFile, UploadTime, VersionRow, parse_files, rows_to_json, select_cached_wheel,
-    select_prebuilt_wheel, select_sdist, version_rows,
+    select_prebuilt_wheel, select_prebuilt_wheel_with_cooldown, select_sdist, version_rows,
+    version_rows_with_cooldown,
 };
 use fromager_core::requirements::canonicalize;
 use pep440_rs::Version;
@@ -633,4 +634,191 @@ fn test_select_prebuilt_wheel_prefers_manylinux_over_musllinux() {
         "demo-1.0.0-cp312-cp312-manylinux_2_17_x86_64.whl"
     );
     assert_eq!(wheel.sha256, "glibc");
+}
+
+/// A cooldown fixed at 2026-03-26 with a seven-day window.
+fn cooldown() -> fromager_core::cooldown::Cooldown {
+    fromager_core::cooldown::Cooldown::new(7, UploadTime::parse("2026-03-26T00:00:00Z").unwrap())
+        .unwrap()
+}
+
+#[test]
+fn test_version_rows_with_cooldown_marks_each_status() {
+    // Arrange: an old version, a recent one, and one without a timestamp.
+    let reference = UploadTime::parse("2026-03-26T00:00:00Z").unwrap();
+    let files = vec![
+        IndexFile {
+            filename: "demo-1.0.0.tar.gz".to_owned(),
+            version: version("1.0.0"),
+            upload_time: UploadTime::parse("2026-03-01T00:00:00Z"),
+        },
+        IndexFile {
+            filename: "demo-2.0.0.tar.gz".to_owned(),
+            version: version("2.0.0"),
+            upload_time: UploadTime::parse("2026-03-25T00:00:00Z"),
+        },
+        IndexFile {
+            filename: "demo-3.0.0.tar.gz".to_owned(),
+            version: version("3.0.0"),
+            upload_time: None,
+        },
+    ];
+
+    // Act
+    let rows = version_rows_with_cooldown("demo", &files, reference, Some(cooldown()), true);
+
+    // Assert: the reference is the command-run instant, so age_days matches it.
+    let status = |version: &str| {
+        rows.iter()
+            .find(|row| row.version == version)
+            .unwrap()
+            .cooldown
+            .as_str()
+    };
+    assert_eq!(status("1.0.0"), "available");
+    assert_eq!(status("2.0.0"), "blocked");
+    assert_eq!(status("3.0.0"), "blocked");
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.version == "2.0.0")
+            .unwrap()
+            .age_days,
+        "1"
+    );
+}
+
+#[test]
+fn test_version_rows_with_cooldown_skips_an_incapable_provider() {
+    // Arrange
+    let reference = UploadTime::parse("2026-03-26T00:00:00Z").unwrap();
+    let files = vec![IndexFile {
+        filename: "demo-1.0.0.tar.gz".to_owned(),
+        version: version("1.0.0"),
+        upload_time: None,
+    }];
+
+    // Act: the provider cannot report timestamps.
+    let rows = version_rows_with_cooldown("demo", &files, reference, Some(cooldown()), false);
+
+    // Assert
+    assert_eq!(rows[0].cooldown, "skipped");
+}
+
+#[test]
+fn test_version_rows_without_a_cooldown_are_empty() {
+    // Arrange
+    let reference = UploadTime::parse("2026-03-26T00:00:00Z").unwrap();
+    let files = vec![IndexFile {
+        filename: "demo-1.0.0.tar.gz".to_owned(),
+        version: version("1.0.0"),
+        upload_time: UploadTime::parse("2026-03-25T00:00:00Z"),
+    }];
+
+    // Act
+    let rows = version_rows_with_cooldown("demo", &files, reference, None, true);
+
+    // Assert
+    assert_eq!(rows[0].cooldown, "");
+}
+
+/// A PEP 691 body with one wheel for `demo` 1.0.0 and the given upload time.
+fn prebuilt_body(upload_time: Option<&str>) -> String {
+    let mut file = serde_json::json!({
+        "filename": "demo-1.0.0-py3-none-any.whl",
+        "url": "https://files.test/demo-1.0.0-py3-none-any.whl",
+        "hashes": {"sha256": "aa"}
+    });
+    if let Some(upload_time) = upload_time {
+        file["upload-time"] = serde_json::Value::String(upload_time.to_owned());
+    }
+    serde_json::json!({ "files": [file] }).to_string()
+}
+
+#[test]
+fn test_prebuilt_selection_rejects_a_version_inside_the_cooldown() {
+    // Arrange
+    let body = prebuilt_body(Some("2026-03-25T00:00:00Z"));
+
+    // Act
+    let err = select_prebuilt_wheel_with_cooldown(
+        &body,
+        &canonicalize("demo"),
+        &version("1.0.0"),
+        "3.12",
+        Some(cooldown()),
+        true,
+        false,
+    )
+    .expect_err("a recent prebuilt wheel must be blocked");
+
+    // Assert
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("published 1 day(s) ago")
+            && message.contains("7-day release-age cooldown"),
+        "got: {message}"
+    );
+}
+
+#[test]
+fn test_prebuilt_selection_accepts_an_old_enough_version() {
+    // Arrange
+    let body = prebuilt_body(Some("2026-03-01T00:00:00Z"));
+
+    // Act
+    let wheel = select_prebuilt_wheel_with_cooldown(
+        &body,
+        &canonicalize("demo"),
+        &version("1.0.0"),
+        "3.12",
+        Some(cooldown()),
+        true,
+        false,
+    )
+    .unwrap();
+
+    // Assert
+    assert_eq!(wheel.filename, "demo-1.0.0-py3-none-any.whl");
+}
+
+#[test]
+fn test_prebuilt_selection_fails_closed_without_a_timestamp() {
+    // Arrange: the provider reports timestamps but this file has none.
+    let body = prebuilt_body(None);
+
+    // Act
+    let err = select_prebuilt_wheel_with_cooldown(
+        &body,
+        &canonicalize("demo"),
+        &version("1.0.0"),
+        "3.12",
+        Some(cooldown()),
+        true,
+        false,
+    )
+    .expect_err("a missing timestamp must fail closed");
+
+    // Assert
+    assert!(format!("{err:#}").contains("no upload timestamp"));
+}
+
+#[test]
+fn test_prebuilt_selection_skips_the_check_for_localhost() {
+    // Arrange: a localhost index without timestamps is trusted.
+    let body = prebuilt_body(None);
+
+    // Act
+    let wheel = select_prebuilt_wheel_with_cooldown(
+        &body,
+        &canonicalize("demo"),
+        &version("1.0.0"),
+        "3.12",
+        Some(cooldown()),
+        false,
+        true,
+    )
+    .unwrap();
+
+    // Assert
+    assert_eq!(wheel.filename, "demo-1.0.0-py3-none-any.whl");
 }

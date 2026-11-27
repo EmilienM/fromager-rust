@@ -111,6 +111,60 @@ conflict fails at load time. A legacy `download_source.url` maps onto
 `include_sdists`/`include_wheels`/`ignore_platform` flags are carried for the
 other PyPI profiles, which still resolve versions with `uv`.
 
+## Release-age cooldown
+
+The cooldown rejects versions published fewer than N days before a fixed
+run-start instant. Precedence:
+
+1. A top-level requirement written as a single exact `==` specifier bypasses
+   the cooldown. `==1.*` (a star operator) and compound specifiers such as
+   `==1,>=1` are not exact pins, and a transitive `==` pin is not exempt.
+2. Otherwise the package's effective source `min_release_age` applies: a
+   number overrides, `0` disables, and `None` inherits. The effective source
+   already folds in the legacy `resolver_dist.min_release_age`, so the source
+   field wins when both are set (they are mutually exclusive in practice).
+3. Otherwise the global `--min-release-age` applies; `0` or absent disables.
+
+The flag is CLI-only and lives on `Settings` as a skipped serde field, set
+after the settings file loads, like `--variant`. The cutoff is fixed once per
+`plan`/`run`/`bootstrap` invocation (`upload_time > bootstrap_time -
+min_age` is a block; equality is allowed), so every pin sees the same instant.
+
+Missing timestamps: a provider that reports them fails closed (GitLab tags,
+and PyPI indexes on the `pypi.org` host); a provider that cannot report them
+warns once per package and skips the check (GitHub tags, mirrors); a localhost
+index (`localhost`, `127.0.0.1`, `::1`) is trusted and skips silently. Only
+the `pypi.org` host is assumed to serve PEP 691 `upload-time`; callers can
+override the support flag.
+
+The policy is wired into every path that selects a version from remote
+candidates: the `pypi-download` index lookup, the tag providers, prebuilt
+wheel selection, and `package list-versions`. Blocked candidates are reported
+with their version and age and filtered out; a fully blocked target fails
+with fromager's actionable messages ("found N candidate(s) ... but all were
+published within the last M days (release-age cooldown; oldest is X day(s)
+old)" and the no-timestamp variant). `list-versions` is an audit view: its
+reference time is the command-run instant, and its statuses are `""` (no
+cooldown), `skipped` (provider cannot report timestamps), `blocked` (missing
+timestamp on a capable provider, or too new), and `available`.
+
+**Divergences for M3.**
+
+- Every CLI pin is a top-level exact `==` pin, so the exemption makes the
+  plan-time cooldown `None` for all of them; the provider filters are wired
+  and tested with a non-exempt cooldown but are dormant until the CLI accepts
+  ranges or provider resolution reaches a transitive requirement.
+- Transitive versions that `uv` resolves are not cooldown-checked: `uv lock`
+  exposes the chosen version, not per-candidate upload times. fromager applies
+  the check inside its resolver provider, which owns candidate selection; our
+  architecture gives that role to `uv`. This is the explicit M3 gap.
+- A prebuilt wheel is staged at prepare time from the plan's version, which
+  came from an exempt top-level pin; prepare passes no cooldown. The
+  cooldown-aware selector is in place for a future non-exempt requirement.
+- `list-versions` still lists from the global configured indexes (M2
+  behavior); the cooldown status uses the first index's host to decide
+  timestamp support.
+
 ## Consequences
 
 - pypi-sdist remains the default, so M0-M2 behavior is unchanged.

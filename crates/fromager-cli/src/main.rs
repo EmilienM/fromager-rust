@@ -8,11 +8,14 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use fromager_core::build::{
     BuildOptions, BuildOutcome, PARTIAL_FAILURES_FILE, build_with_cache, build_with_options,
 };
-use fromager_core::config::{Settings, load_settings};
+use fromager_core::config::{PackageSettings, Settings, load_package_settings, load_settings};
+use fromager_core::cooldown::{index_supports_upload_time, is_localhost_index, package_cooldown};
 use fromager_core::finish::finish;
 use fromager_core::fndcompat::{WHEELS_DOWNLOADS_DIR, WheelCache, finish_fromager_layout};
 use fromager_core::graph::{BuildGraph, GRAPH_FILE};
-use fromager_core::index::{IndexClient, UploadTime, VersionRow, rows_to_json, version_rows};
+use fromager_core::index::{
+    IndexClient, UploadTime, VersionRow, rows_to_json, version_rows_with_cooldown,
+};
 use fromager_core::plan::{Plan, resolve, write_plan};
 use fromager_core::prepare::{prepare, prepare_with_cache};
 use fromager_core::requirements::{Constraints, Pin, canonicalize, load_constraints, parse_pin};
@@ -61,6 +64,12 @@ struct GlobalArgs {
     /// Constraint file in pip format; may be repeated.
     #[arg(long = "constraints-file", value_name = "FILE")]
     constraints_files: Vec<PathBuf>,
+    /// Reject package versions published fewer than this many days ago.
+    ///
+    /// 0 disables the check. A top-level exact `==` pin is exempt, matching
+    /// fromager. Per-package `min_release_age` settings override this value.
+    #[arg(long, value_name = "DAYS", default_value_t = 0)]
+    min_release_age: u32,
     /// Accepted for fromager compatibility; has no effect.
     ///
     /// Network isolation was never enforced at the process level, and uv's
@@ -98,6 +107,11 @@ impl GlobalArgs {
         } else {
             local.to_vec()
         }
+    }
+
+    /// Apply the global release-age cooldown to `settings`.
+    fn apply_min_release_age(&self, settings: &mut Settings) {
+        settings.min_release_age = self.min_release_age;
     }
 }
 
@@ -389,6 +403,7 @@ async fn run_plan(args: PlanArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
     let settings_file = global.settings_file(args.settings_file.as_deref());
     let mut settings = load_cli_settings(settings_file.as_deref())?;
     apply_variant(&mut settings, args.variant.as_deref());
+    global.apply_min_release_age(&mut settings);
     let settings_dir = global.settings_dir(args.settings_dir.as_deref());
     ensure_settings_dir(settings_dir.as_deref())?;
     let constraints = load_constraints(&global.constraints(&args.constraints))?;
@@ -413,6 +428,7 @@ async fn run_prepare(args: PrepareArgs, global: &GlobalArgs) -> Result<BuildOutc
     let settings_file = global.settings_file(args.settings_file.as_deref());
     let mut settings = load_cli_settings(settings_file.as_deref())?;
     apply_variant(&mut settings, args.variant.as_deref());
+    global.apply_min_release_age(&mut settings);
     let settings_dir = global.settings_dir(args.settings_dir.as_deref());
     ensure_settings_dir(settings_dir.as_deref())?;
     let patches_dir = global.patches_dir(args.patches_dir.as_deref());
@@ -432,6 +448,7 @@ async fn run_build(args: BuildArgs, global: &GlobalArgs) -> Result<BuildOutcome>
     let settings_file = global.settings_file(args.settings_file.as_deref());
     let mut settings = load_cli_settings(settings_file.as_deref())?;
     apply_variant(&mut settings, args.variant.as_deref());
+    global.apply_min_release_age(&mut settings);
     let settings_dir = global.settings_dir(args.settings_dir.as_deref());
     ensure_settings_dir(settings_dir.as_deref())?;
     let patches_dir = global.patches_dir(args.patches_dir.as_deref());
@@ -465,12 +482,35 @@ async fn run_package(args: PackageArgs, global: &GlobalArgs) -> Result<BuildOutc
 /// The NAME is canonicalized before the index lookup. An index response with
 /// no candidate files is an error unless `--ignore-no-versions` is set, in
 /// which case a warning is printed to stderr, `[]` to stdout, and the command
-/// succeeds. M2 has no cooldown policy, so every `cooldown` value is empty.
+/// succeeds.
+///
+/// The `cooldown` column reflects the release-age policy as an audit view:
+/// `""` when no cooldown applies (including a trusted localhost index),
+/// `skipped` when the provider reports no timestamps, `blocked` when a version
+/// is too new or lacks a timestamp on a capable provider, and `available`
+/// otherwise. The per-package `min_release_age` override wins over the global
+/// `--min-release-age`, exactly as it does at resolution time. The reference
+/// time is the command-run instant, not a bootstrap run's fixed cutoff.
 async fn run_list_versions(args: ListVersionsArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
     let name = canonicalize(&args.name);
     let settings_file = global.settings_file(None);
-    let settings = load_cli_settings(settings_file.as_deref())?;
-    let client = IndexClient::new(settings.indexes);
+    let mut settings = load_cli_settings(settings_file.as_deref())?;
+    global.apply_min_release_age(&mut settings);
+    let settings_dir = global.settings_dir(None);
+    ensure_settings_dir(settings_dir.as_deref())?;
+    let package_settings = match settings_dir.as_deref() {
+        Some(dir) => load_package_settings(dir, &name)?,
+        None => PackageSettings::default(),
+    };
+
+    let (supports_upload_time, localhost) =
+        settings.indexes.first().map_or((true, false), |index| {
+            (
+                index_supports_upload_time(&index.url),
+                is_localhost_index(&index.url),
+            )
+        });
+    let client = IndexClient::new(settings.indexes.clone());
     let files = client.list_files(&name).await?;
 
     if files.is_empty() {
@@ -482,7 +522,20 @@ async fn run_list_versions(args: ListVersionsArgs, global: &GlobalArgs) -> Resul
         return Ok(BuildOutcome::Complete);
     }
 
-    let rows = version_rows(&name, &files, UploadTime::now());
+    let reference = UploadTime::now();
+    let cooldown = if localhost {
+        // A localhost index serves packages built earlier in the same run and
+        // never reports timestamps; the cooldown is skipped entirely.
+        None
+    } else {
+        package_cooldown(
+            &package_settings,
+            &settings.variant,
+            settings.min_release_age,
+            reference,
+        )
+    };
+    let rows = version_rows_with_cooldown(&name, &files, reference, cooldown, supports_upload_time);
     match args.format {
         OutputFormat::Json => print_rows(&rows)?,
     }
@@ -504,6 +557,7 @@ async fn run_pipeline(args: RunArgs, global: &GlobalArgs) -> Result<BuildOutcome
     let settings_file = global.settings_file(args.settings_file.as_deref());
     let mut settings = load_cli_settings(settings_file.as_deref())?;
     apply_variant(&mut settings, args.variant.as_deref());
+    global.apply_min_release_age(&mut settings);
     let settings_dir = global.settings_dir(args.settings_dir.as_deref());
     ensure_settings_dir(settings_dir.as_deref())?;
     let patches_dir = global.patches_dir(args.patches_dir.as_deref());
@@ -569,6 +623,7 @@ async fn run_bootstrap(args: BootstrapArgs, global: &GlobalArgs) -> Result<Build
     let settings_file = global.settings_file(None);
     let mut settings = load_cli_settings(settings_file.as_deref())?;
     apply_variant(&mut settings, args.variant.as_deref());
+    global.apply_min_release_age(&mut settings);
     let settings_dir = global.settings_dir(None);
     ensure_settings_dir(settings_dir.as_deref())?;
     let patches_dir = global.patches_dir(None);
@@ -721,6 +776,7 @@ mod tests {
             settings_dir: Some(PathBuf::from("global-settings")),
             patches_dir: Some(PathBuf::from("global-patches")),
             constraints_files: vec![PathBuf::from("global.txt")],
+            min_release_age: 7,
             no_network_isolation: false,
         };
 
@@ -818,6 +874,44 @@ mod tests {
 
         // Assert
         assert_eq!(settings.variant, "cuda");
+    }
+
+    #[test]
+    fn test_min_release_age_flag_parses_before_the_subcommand() {
+        // Arrange / Act: fromager's global flag position, before the command.
+        let Cli { global, .. } = Cli::try_parse_from([
+            "fromager",
+            "--min-release-age",
+            "7",
+            "package",
+            "list-versions",
+            "demo",
+        ])
+        .expect("the cooldown flag must parse");
+
+        // Assert
+        assert_eq!(global.min_release_age, 7);
+    }
+
+    #[test]
+    fn test_min_release_age_defaults_to_zero_and_rejects_negatives() {
+        // Arrange / Act: an absent flag disables the check.
+        let Cli { global, .. } =
+            Cli::try_parse_from(["fromager", "package", "list-versions", "demo"]).unwrap();
+        assert_eq!(global.min_release_age, 0);
+
+        // Assert: clap rejects a negative day count.
+        assert!(
+            Cli::try_parse_from([
+                "fromager",
+                "--min-release-age",
+                "-1",
+                "package",
+                "list-versions",
+                "demo",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

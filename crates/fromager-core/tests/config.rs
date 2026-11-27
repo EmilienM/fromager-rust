@@ -287,3 +287,21 @@ fn test_legacy_download_source_requires_a_version_placeholder() {
         "got: {message}"
     );
 }
+
+#[test]
+fn test_settings_rejects_a_min_release_age_file_field() {
+    // Arrange: the cooldown is the `--min-release-age` CLI flag, not a
+    // settings-file field.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.yaml");
+    fs::write(&path, "min_release_age: 7\n").unwrap();
+
+    // Act
+    let err = load_settings(&path).expect_err("a CLI-only field must be rejected");
+
+    // Assert
+    assert!(
+        format!("{err:#}").contains("min_release_age"),
+        "the error must name the field, got: {err:#}"
+    );
+}

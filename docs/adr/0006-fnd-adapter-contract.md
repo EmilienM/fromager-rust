@@ -53,8 +53,8 @@ for the binary path, behind R10 (out of scope here).
   extras or markers.
 - `graph.json` nodes are emitted in lexicographic key order, not insertion
   order.
-- `package list-versions` emits `cooldown: ""`; M2 has no cooldown policy
-  until M3.
+- `package list-versions` emits the real `cooldown` status (`""`, `skipped`,
+  `blocked`, or `available`) from M3 on; see ADR 0007.
 
 fnd reads the graph by key, the artifacts, and the exit code; these do not
 affect it, and fromager-rust can replace fromager behind the env seam.

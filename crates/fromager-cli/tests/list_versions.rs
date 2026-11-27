@@ -55,9 +55,13 @@ fn handle(mut stream: TcpStream, routes: &BTreeMap<String, Vec<u8>>) {
     let _ = stream.flush();
 }
 
-/// Serve `routes` on a loopback port and return the base URL.
-fn serve(routes: BTreeMap<String, Vec<u8>>) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+/// Serve `routes` on `bind` and return the base URL.
+///
+/// Tests that exercise cooldown statuses bind `127.0.0.2`, which is loopback
+/// but is not in the localhost carve-out, so the index behaves like an
+/// ordinary non-PyPI mirror with timestamps.
+fn serve_on(bind: &str, routes: BTreeMap<String, Vec<u8>>) -> String {
+    let listener = TcpListener::bind(bind).unwrap();
     let address = listener.local_addr().unwrap();
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -69,11 +73,16 @@ fn serve(routes: BTreeMap<String, Vec<u8>>) -> String {
 
 /// Set up a temp cwd whose settings point at a local index serving `fixture`.
 fn setup(fixture_name: &str) -> TempDir {
+    setup_at("127.0.0.1:0", fixture_name)
+}
+
+/// Set up a temp cwd whose index listens on `bind`.
+fn setup_at(bind: &str, fixture_name: &str) -> TempDir {
     let body = fixture(fixture_name);
     let mut routes = BTreeMap::new();
     routes.insert("/simple/flit-core/".to_owned(), body.clone());
     routes.insert("/simple/flit-core".to_owned(), body);
-    let base = serve(routes);
+    let base = serve_on(bind, routes);
 
     let root = TempDir::new().unwrap();
     fs::write(
@@ -255,5 +264,192 @@ fn test_list_versions_rejects_unimplemented_format() {
     assert!(
         stderr.contains("--format") || stderr.contains("invalid value"),
         "clap must explain the unsupported format: {stderr}"
+    );
+}
+
+/// Parse the JSON rows printed by `list-versions`.
+fn rows(output: &Output) -> Vec<serde_json::Value> {
+    serde_json::from_slice(&output.stdout).expect("list-versions prints JSON")
+}
+
+/// The cooldown status of every row, keyed by version.
+fn cooldowns(output: &Output) -> BTreeMap<String, String> {
+    rows(output)
+        .into_iter()
+        .map(|row| {
+            (
+                row["version"].as_str().unwrap().to_owned(),
+                row["cooldown"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn test_list_versions_localhost_index_is_exempt_from_the_cooldown() {
+    // Arrange: the index is 127.0.0.1, a trusted localhost index.
+    let root = setup("flit_core.json");
+
+    // Act: a huge cooldown would block every version on another host.
+    let output = run(
+        root.path(),
+        &[
+            "--min-release-age",
+            "100000",
+            "package",
+            "list-versions",
+            "--format",
+            "json",
+            "flit-core",
+        ],
+    );
+
+    // Assert: the localhost carve-out disables the check entirely.
+    assert!(
+        output.status.success(),
+        "list-versions failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        cooldowns(&output).values().all(String::is_empty),
+        "localhost statuses must be empty: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn test_list_versions_marks_blocked_and_available_versions() {
+    // Arrange: 127.0.0.2 is loopback but not in the localhost carve-out, so
+    // the index is treated as an ordinary mirror. flit_core's fixture uploads
+    // are all years old relative to the command run.
+    let root = setup_at("127.0.0.2:0", "flit_core.json");
+
+    // Act: a cooldown longer than the fixture's age blocks everything; a
+    // one-day cooldown leaves everything available.
+    let blocked = run(
+        root.path(),
+        &[
+            "--min-release-age",
+            "100000",
+            "package",
+            "list-versions",
+            "--format",
+            "json",
+            "flit-core",
+        ],
+    );
+    let available = run(
+        root.path(),
+        &[
+            "--min-release-age",
+            "1",
+            "package",
+            "list-versions",
+            "--format",
+            "json",
+            "flit-core",
+        ],
+    );
+
+    // Assert
+    assert!(
+        blocked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+    assert!(
+        cooldowns(&blocked)
+            .values()
+            .all(|status| status == "blocked"),
+        "every version must be blocked: {}",
+        String::from_utf8_lossy(&blocked.stdout)
+    );
+    assert!(
+        available.status.success(),
+        "{}",
+        String::from_utf8_lossy(&available.stderr)
+    );
+    assert!(
+        cooldowns(&available)
+            .values()
+            .all(|status| status == "available"),
+        "every version must be available: {}",
+        String::from_utf8_lossy(&available.stdout)
+    );
+}
+
+#[test]
+fn test_list_versions_uses_the_per_package_override() {
+    // Arrange: the package's source disables the cooldown while the global
+    // flag would block every version.
+    let root = setup_at("127.0.0.2:0", "flit_core.json");
+    let settings_dir = root.path().join("package-settings");
+    fs::create_dir(&settings_dir).unwrap();
+    fs::write(
+        settings_dir.join("flit-core.yaml"),
+        "source:\n  provider: pypi-sdist\n  min_release_age: 0\n",
+    )
+    .unwrap();
+
+    // Act
+    let disabled = run(
+        root.path(),
+        &[
+            "--min-release-age",
+            "100000",
+            "--settings-dir",
+            "package-settings",
+            "package",
+            "list-versions",
+            "--format",
+            "json",
+            "flit-core",
+        ],
+    );
+
+    // Assert: the per-package zero wins over the global value.
+    assert!(
+        disabled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&disabled.stderr)
+    );
+    assert!(
+        cooldowns(&disabled).values().all(String::is_empty),
+        "the per-package override must disable the cooldown: {}",
+        String::from_utf8_lossy(&disabled.stdout)
+    );
+
+    // Arrange and act: a positive per-package override applies without a
+    // global value.
+    fs::write(
+        settings_dir.join("flit-core.yaml"),
+        "source:\n  provider: pypi-sdist\n  min_release_age: 100000\n",
+    )
+    .unwrap();
+    let overridden = run(
+        root.path(),
+        &[
+            "--settings-dir",
+            "package-settings",
+            "package",
+            "list-versions",
+            "--format",
+            "json",
+            "flit-core",
+        ],
+    );
+
+    // Assert
+    assert!(
+        overridden.status.success(),
+        "{}",
+        String::from_utf8_lossy(&overridden.stderr)
+    );
+    assert!(
+        cooldowns(&overridden)
+            .values()
+            .all(|status| status == "blocked"),
+        "the per-package override must block every version: {}",
+        String::from_utf8_lossy(&overridden.stdout)
     );
 }

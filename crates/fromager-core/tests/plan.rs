@@ -5,11 +5,15 @@ mod support;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use fromager_core::config::Settings;
+use fromager_core::config::{Settings, load_package_settings};
+use fromager_core::cooldown::Cooldown;
+use fromager_core::index::UploadTime;
 use fromager_core::plan::{
-    Plan, PlanMode, PlanPackage, parse_uv_lock, read_plan, resolve, write_plan,
+    Plan, PlanMode, PlanPackage, parse_uv_lock, read_plan, resolve, resolve_provider_pin,
+    write_plan,
 };
 use fromager_core::requirements::{Constraints, load_constraints, parse_pin};
+use fromager_core::source::{SourceResolver, effective_source};
 use pep440_rs::Version;
 use support::MockResponse;
 
@@ -544,6 +548,219 @@ async fn test_resolve_not_available_pin_errors_at_plan_time() {
     let message = format!("{err:#}");
     assert!(
         message.contains("package demo is not available"),
+        "got: {message}"
+    );
+}
+
+// Provider-resolved pins apply the cooldown to their candidate list. The CLI's
+// strict top-level `==` pins exempt themselves through `resolve`, so these
+// tests call `resolve_provider_pin` with an explicit, non-exempt cooldown.
+
+/// Load package `demo` from `yaml` and return its effective source.
+fn source_from_yaml(yaml: &str) -> SourceResolver {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("demo.yaml"), yaml).unwrap();
+    let settings = load_package_settings(dir.path(), "demo").unwrap();
+    effective_source(&settings, "cpu")
+}
+
+/// A seven-day cooldown fixed at 2026-03-26.
+fn cooldown() -> Cooldown {
+    Cooldown::new(7, UploadTime::parse("2026-03-26T00:00:00Z").unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn test_resolve_download_provider_pin_applies_the_cooldown() {
+    // Arrange: the index reports an upload time inside the cooldown. Bind
+    // 127.0.0.2 because 127.0.0.1 is the trusted localhost carve-out.
+    let server = support::serve_on("127.0.0.2:0", |_| {
+        vec![MockResponse::json(
+            r#"{"files":[{"filename":"demo-1.2.3.tar.gz","url":"https://files.test/demo-1.2.3.tar.gz","hashes":{"sha256":"00"},"upload-time":"2026-03-25T00:00:00Z"}]}"#,
+        )]
+    })
+    .await;
+    let source = source_from_yaml(&format!(
+        "source:\n  provider: pypi-download\n  index_url: {}/simple/\n  download_url: https://downloads.test/demo-{{version}}.tar.gz\n  download_kind: sdist\n",
+        server.url
+    ));
+    let pin = parse_pin("demo==1.2.3").unwrap();
+
+    // Act: the pypi-download path must not discard the index upload time.
+    let err = resolve_provider_pin(&pin, &source, Some(cooldown()))
+        .await
+        .unwrap_err();
+
+    // Assert: the actionable release-age error names the pin.
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("found 1 candidate(s) for demo==1.2.3"),
+        "got: {message}"
+    );
+    assert!(
+        message.contains("release-age cooldown; oldest is 1 day(s) old"),
+        "got: {message}"
+    );
+}
+
+#[tokio::test]
+async fn test_resolve_download_provider_pin_without_cooldown_resolves() {
+    // Arrange: the same recent release, but no cooldown applies.
+    let server = support::serve_on("127.0.0.2:0", |_| {
+        vec![MockResponse::json(
+            r#"{"files":[{"filename":"demo-1.2.3.tar.gz","url":"https://files.test/demo-1.2.3.tar.gz","hashes":{"sha256":"00"},"upload-time":"2026-03-25T00:00:00Z"}]}"#,
+        )]
+    })
+    .await;
+    let source = source_from_yaml(&format!(
+        "source:\n  provider: pypi-download\n  index_url: {}/simple/\n  download_url: https://downloads.test/demo-{{version}}.tar.gz\n  download_kind: sdist\n",
+        server.url
+    ));
+    let pin = parse_pin("demo==1.2.3").unwrap();
+
+    // Act
+    let plan = resolve_provider_pin(&pin, &source, None)
+        .await
+        .unwrap()
+        .expect("a pypi-download pin is provider-resolved");
+
+    // Assert
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].version, version("1.2.3"));
+}
+
+#[tokio::test]
+async fn test_resolve_git_provider_pin_applies_the_cooldown() {
+    // Arrange: a GitLab tag created inside the cooldown window.
+    let server = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"[{"name":"v2.0.0","target":"abc","created_at":"2026-03-25T00:00:00Z","commit":{"id":"abc"}}]"#,
+        )]
+    })
+    .await;
+    let source = source_from_yaml(&format!(
+        "source:\n  provider: gitlab-tag-git\n  project_url: https://gitlab.test/group/repo\n  api_url: {}\n",
+        server.url
+    ));
+    let pin = parse_pin("demo==2.0.0").unwrap();
+
+    // Act: GitLab reports timestamps, so the recent tag is blocked.
+    let err = resolve_provider_pin(&pin, &source, Some(cooldown()))
+        .await
+        .unwrap_err();
+
+    // Assert
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("found 1 candidate(s) for demo==2.0.0"),
+        "got: {message}"
+    );
+    assert!(message.contains("release-age cooldown"), "got: {message}");
+}
+
+#[tokio::test]
+async fn test_resolve_github_provider_pin_skips_an_unsupported_cooldown() {
+    // Arrange: GitHub reports no timestamps, so the check is skipped with a
+    // warning rather than failing closed.
+    let server = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"[{"name":"v2.0.0","commit":{"sha":"abc"},"tarball_url":"https://api.test/tarball/v2.0.0"}]"#,
+        )]
+    })
+    .await;
+    let source = source_from_yaml(&format!(
+        "source:\n  provider: github-tag-git\n  project_url: https://github.com/org/repo\n  api_url: {}\n",
+        server.url
+    ));
+    let pin = parse_pin("demo==2.0.0").unwrap();
+
+    // Act
+    let plan = resolve_provider_pin(&pin, &source, Some(cooldown()))
+        .await
+        .unwrap()
+        .expect("a github-tag pin is provider-resolved");
+
+    // Assert: the candidate is allowed through.
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].version, version("2.0.0"));
+}
+
+/// Resolve `pin` with a global cooldown and a package settings directory.
+async fn resolve_with_cooldown(
+    source: &str,
+    pin: &str,
+    min_release_age: u32,
+) -> anyhow::Result<Plan> {
+    let settings_dir = tempfile::tempdir().unwrap();
+    write_demo_settings(settings_dir.path(), source);
+    let work = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        min_release_age,
+        ..Settings::default()
+    };
+    resolve(
+        &[parse_pin(pin).unwrap()],
+        &Constraints::default(),
+        &settings,
+        Some(settings_dir.path()),
+        work.path(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_resolve_exempts_a_top_level_equality_pin_from_the_cooldown() {
+    // Arrange: a recent release on a non-localhost index and a huge global
+    // cooldown. Without the exemption the version would be blocked.
+    let server = support::serve_on("127.0.0.2:0", |_| {
+        vec![MockResponse::json(
+            r#"{"files":[{"filename":"demo-1.2.3.tar.gz","url":"https://files.test/demo-1.2.3.tar.gz","hashes":{"sha256":"00"},"upload-time":"2026-03-25T00:00:00Z"}]}"#,
+        )]
+    })
+    .await;
+    let source = format!(
+        "source:\n  provider: pypi-download\n  index_url: {}/simple/\n  download_url: https://downloads.test/demo-{{version}}.tar.gz\n  download_kind: sdist\n",
+        server.url
+    );
+
+    // Act: the user's exact `==` pin bypasses the cooldown end to end.
+    let plan = resolve_with_cooldown(&source, "demo==1.2.3", 100_000)
+        .await
+        .expect("a top-level exact pin is exempt");
+
+    // Assert
+    assert_eq!(plan.packages.len(), 1);
+    assert_eq!(plan.packages[0].version, version("1.2.3"));
+}
+
+#[tokio::test]
+async fn test_resolve_git_provider_pin_fails_closed_on_a_missing_timestamp() {
+    // Arrange: GitLab reports timestamps, but this tag and its commit have
+    // neither.
+    let server = support::serve(|_| {
+        vec![MockResponse::json(
+            r#"[{"name":"v2.0.0","target":"abc","created_at":null,"commit":{"id":"abc","created_at":null}}]"#,
+        )]
+    })
+    .await;
+    let source = source_from_yaml(&format!(
+        "source:\n  provider: gitlab-tag-git\n  project_url: https://gitlab.test/group/repo\n  api_url: {}\n",
+        server.url
+    ));
+    let pin = parse_pin("demo==2.0.0").unwrap();
+
+    // Act
+    let err = resolve_provider_pin(&pin, &source, Some(cooldown()))
+        .await
+        .unwrap_err();
+
+    // Assert: fail closed instead of accepting an unverifiable tag.
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("none have upload timestamp metadata"),
+        "got: {message}"
+    );
+    assert!(
+        message.contains("7-day release-age cooldown"),
         "got: {message}"
     );
 }

@@ -13,9 +13,14 @@ use pep508_rs::{
 use serde::{Deserialize, Serialize};
 
 use crate::config::{PackageSettings, Settings, load_package_settings};
-use crate::index::{IndexClient, parse_files};
+use crate::cooldown::{
+    self, Cooldown, CooldownContext, CooldownWarnings, ProviderKind, effective_cooldown,
+};
+use crate::index::{IndexClient, UploadTime, parse_files};
 use crate::requirements::{Constraints, Pin, canonicalize};
-use crate::source::{SourceResolver, effective_source};
+use crate::source::{
+    SourceResolver, effective_source, index_supports_upload_time, is_localhost_index,
+};
 use crate::tag::{TagLister, candidate_for_version, gitlab_archive_url, validate_tag_name};
 use crate::uv::{UV_CACHE_DIR, filtered_parent_env, uv_env};
 
@@ -139,6 +144,10 @@ pub async fn resolve(
     let cache_dir = work_dir.join(UV_CACHE_DIR);
     fs::create_dir_all(&cache_dir)
         .with_context(|| format!("creating uv cache directory {}", cache_dir.display()))?;
+    // The cooldown cutoff is fixed once per run so every pin is judged against
+    // the same instant, matching fromager's `Cooldown.bootstrap_time`.
+    let bootstrap_time = UploadTime::now();
+    let mut warnings = CooldownWarnings::default();
     let mut uv_verified = false;
     let mut sub_plans = Vec::with_capacity(pins.len());
     for (index, pin) in pins.iter().enumerate() {
@@ -151,18 +160,26 @@ pub async fn resolve(
         source
             .ensure_available(&canonical)
             .with_context(|| format!("resolving pin {}=={}", pin.name, pin.version))?;
-        let sub_plan = if matches!(source, SourceResolver::PypiDownload { .. }) {
-            resolve_download_pin(pin, &source)
-                .await
-                .with_context(|| format!("resolving download pin {}=={}", pin.name, pin.version))?
-        } else {
-            let lister = TagLister::for_resolver(&source)
-                .with_context(|| format!("configuring the tag lister for {canonical}"))?;
-            if let Some(lister) = lister {
-                resolve_git_pin(pin, &source, &lister)
-                    .await
-                    .with_context(|| format!("resolving git pin {}=={}", pin.name, pin.version))?
-            } else {
+        // Every CLI pin is a top-level exact `==` pin, so the exemption makes
+        // this `None` in M3. The value is still computed and threaded into the
+        // provider paths so a non-exempt requirement cannot silently bypass
+        // the cooldown once the CLI accepts ranges or transitive resolution
+        // reaches a provider.
+        let requirement = pin_requirement(pin)?;
+        let cooldown = effective_cooldown(
+            &requirement,
+            true,
+            settings.min_release_age,
+            bootstrap_time,
+            &package_settings,
+            &settings.variant,
+        );
+        let sub_plan = match resolve_provider_pin_with(pin, &source, cooldown, &mut warnings)
+            .await
+            .with_context(|| format!("resolving pin {}=={}", pin.name, pin.version))?
+        {
+            Some(sub_plan) => sub_plan,
+            None => {
                 if !uv_verified {
                     verify_uv().await?;
                     uv_verified = true;
@@ -182,6 +199,66 @@ pub async fn resolve(
     })
 }
 
+/// Build the PEP 508 requirement a strict pin represents.
+///
+/// The cooldown's top-level exemption is defined on the requirement's
+/// specifier, so a pin is turned back into `name==version` before the policy
+/// sees it.
+fn pin_requirement(pin: &Pin) -> Result<Requirement<VerbatimUrl>> {
+    format!("{}=={}", pin.name, pin.version)
+        .parse()
+        .with_context(|| {
+            format!(
+                "building the requirement of pin {}=={}",
+                pin.name, pin.version
+            )
+        })
+}
+
+/// Resolve a pin with a source profile that selects versions itself.
+///
+/// Returns `Ok(None)` for a profile that resolves through `uv` (the default
+/// `pypi-sdist` and `pypi-prebuilt` paths), `Some` for a `pypi-download` or git
+/// tag profile. [`resolve`] calls this for every pin; it is public so the
+/// provider paths can be exercised with a non-exempt cooldown, which the
+/// strict top-level pins the CLI accepts never produce.
+///
+/// The cooldown is applied to the provider's candidate list before a version
+/// is accepted, so upload times fetched from an index or a tag API are never
+/// discarded on these paths.
+pub async fn resolve_provider_pin(
+    pin: &Pin,
+    source: &SourceResolver,
+    cooldown: Option<Cooldown>,
+) -> Result<Option<Vec<PlanPackage>>> {
+    let mut warnings = CooldownWarnings::default();
+    resolve_provider_pin_with(pin, source, cooldown, &mut warnings).await
+}
+
+/// Shared implementation of [`resolve_provider_pin`] with run-scoped warnings.
+async fn resolve_provider_pin_with(
+    pin: &Pin,
+    source: &SourceResolver,
+    cooldown: Option<Cooldown>,
+    warnings: &mut CooldownWarnings,
+) -> Result<Option<Vec<PlanPackage>>> {
+    if matches!(source, SourceResolver::PypiDownload { .. }) {
+        return resolve_download_pin(pin, source, cooldown, warnings)
+            .await
+            .map(Some)
+            .with_context(|| format!("resolving download pin {}=={}", pin.name, pin.version));
+    }
+    let lister = TagLister::for_resolver(source)
+        .with_context(|| format!("configuring the tag lister for {}", canonicalize(&pin.name)))?;
+    let Some(lister) = lister else {
+        return Ok(None);
+    };
+    resolve_git_pin(pin, source, &lister, cooldown, warnings)
+        .await
+        .map(Some)
+        .with_context(|| format!("resolving git pin {}=={}", pin.name, pin.version))
+}
+
 /// Resolve a `pypi-download` pin against its configured index.
 ///
 /// Every release on the index is visible, whatever its file type: a version
@@ -189,7 +266,17 @@ pub async fn resolve(
 /// provider downloads from its own URL template rather than from the index.
 /// The plan records the substituted template URL and leaves `sdist_sha256`
 /// empty, since the template artifact has no published digest.
-async fn resolve_download_pin(pin: &Pin, source: &SourceResolver) -> Result<Vec<PlanPackage>> {
+///
+/// When a cooldown applies, the index's upload times are checked before the
+/// pin is accepted. A top-level exact pin is exempt, so [`resolve`] passes
+/// `None`; the check is kept here so a non-exempt requirement cannot silently
+/// discard `upload-time`.
+async fn resolve_download_pin(
+    pin: &Pin,
+    source: &SourceResolver,
+    cooldown: Option<Cooldown>,
+    warnings: &mut CooldownWarnings,
+) -> Result<Vec<PlanPackage>> {
     let index_url = source
         .index_url()
         .expect("a pypi-download profile carries an index_url");
@@ -219,6 +306,27 @@ async fn resolve_download_pin(pin: &Pin, source: &SourceResolver) -> Result<Vec<
             pin.version
         );
     }
+    let requirement = format!("{}=={}", pin.name, pin.version);
+    let localhost = is_localhost_index(index_url);
+    // A localhost index serves packages built earlier in the same run, so the
+    // cooldown is skipped entirely rather than only for missing timestamps.
+    let cooldown = if localhost { None } else { cooldown };
+    let context = CooldownContext {
+        requirement: &requirement,
+        package: &canonical,
+        provider: index_url,
+        provider_kind: ProviderKind::Index,
+        // Only the pypi.org host is trusted to report PEP 691 timestamps.
+        supports_upload_time: index_supports_upload_time(index_url),
+        localhost,
+    };
+    cooldown::check_cooldown(
+        &context,
+        &cooldown::ages(&files),
+        &pin.version,
+        cooldown,
+        warnings,
+    )?;
     let url = source
         .substituted_download_url(&pin.version)
         .expect("a validated pypi-download profile has a template");
@@ -238,16 +346,41 @@ async fn resolve_download_pin(pin: &Pin, source: &SourceResolver) -> Result<Vec<
 /// a `*-tag-download` profile records the archive URL. Neither has a published
 /// digest, so `sdist_sha256` is empty and prepare downloads or clones
 /// accordingly.
+///
+/// When a cooldown applies, the tag candidates are checked first: a GitLab tag
+/// without a timestamp fails closed, and a GitHub provider (which reports no
+/// timestamps) skips the check with one warning. A top-level exact pin is
+/// exempt, so [`resolve`] passes `None`; the check is kept so a non-exempt
+/// requirement cannot silently bypass it.
 async fn resolve_git_pin(
     pin: &Pin,
     source: &SourceResolver,
     lister: &TagLister,
+    cooldown: Option<Cooldown>,
+    warnings: &mut CooldownWarnings,
 ) -> Result<Vec<PlanPackage>> {
     let project = source.project_url().unwrap_or("the project");
     let candidates = lister
         .candidates()
         .await
         .with_context(|| format!("listing tags of {project}"))?;
+    let requirement = format!("{}=={}", pin.name, pin.version);
+    let canonical = canonicalize(&pin.name);
+    let context = CooldownContext {
+        requirement: &requirement,
+        package: &canonical,
+        provider: project,
+        provider_kind: ProviderKind::Tag,
+        supports_upload_time: lister.supports_upload_time(),
+        localhost: false,
+    };
+    cooldown::check_cooldown(
+        &context,
+        &cooldown::tag_ages(&candidates),
+        &pin.version,
+        cooldown,
+        warnings,
+    )?;
     let Some(candidate) = candidate_for_version(&candidates, &pin.version) else {
         let mut versions: Vec<Version> = candidates
             .iter()

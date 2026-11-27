@@ -385,14 +385,17 @@ impl SourceResolver {
 
     /// Whether the provider can report candidate upload times.
     ///
-    /// GitLab tags carry the commit's `created_at`; the GitHub tags API carries
-    /// no date. A PEP 691 index reports `upload-time` when its server chooses
-    /// to, so the host-dependent policy is applied by the cooldown stage.
+    /// GitLab tags carry both tag and commit timestamps and the GitHub tags API
+    /// carries no date. A PEP 691 index reports `upload-time` only when its
+    /// server chooses to, so only the `pypi.org` host is trusted to report it;
+    /// mirrors and caches are not.
     pub fn supports_upload_time(&self) -> bool {
         match self {
             Self::GithubTagGit { .. } | Self::GithubTagDownload { .. } => false,
             Self::GitlabTagGit { .. } | Self::GitlabTagDownload { .. } => true,
-            Self::PypiSdist { .. } | Self::PypiPrebuilt { .. } | Self::PypiDownload { .. } => true,
+            Self::PypiSdist { index_url, .. }
+            | Self::PypiPrebuilt { index_url, .. }
+            | Self::PypiDownload { index_url, .. } => index_supports_upload_time(index_url),
             Self::NotAvailable {} => false,
         }
     }
@@ -583,7 +586,7 @@ fn validate_api_url(api_url: &str) -> Result<()> {
     Ok(())
 }
 
-/// The host (including any port) of an absolute http(s) URL.
+/// Host (including any port) of an absolute http(s) URL.
 ///
 /// Userinfo is stripped, so `https://user@host/path` names `host`. The helper
 /// is used to bind a plan's archive URL to the configured provider host.
@@ -598,6 +601,42 @@ pub(crate) fn http_host(url: &str) -> Result<&str> {
         bail!("URL `{url}` must name a host");
     }
     Ok(host)
+}
+
+/// Host whose PEP 691 API reliably reports upload timestamps.
+const PYPI_HOST: &str = "pypi.org";
+/// Hostnames treated as a trusted local index.
+const LOCALHOST_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+
+/// Whether `index_url` names the `pypi.org` host, the only index assumed to
+/// report PEP 691 upload timestamps.
+pub fn index_supports_upload_time(index_url: &str) -> bool {
+    http_host(index_url)
+        .map(|host| host_without_port(host).eq_ignore_ascii_case(PYPI_HOST))
+        .unwrap_or(false)
+}
+
+/// Whether `index_url` names a trusted localhost index.
+///
+/// A local index serves packages built earlier in the same run and never
+/// reports timestamps, so the cooldown treats it as trusted.
+pub fn is_localhost_index(index_url: &str) -> bool {
+    http_host(index_url)
+        .map(|host| {
+            let host = host_without_port(host);
+            LOCALHOST_HOSTS
+                .iter()
+                .any(|name| host.eq_ignore_ascii_case(name))
+        })
+        .unwrap_or(false)
+}
+
+/// The host part of a URL authority, without a port or IPv6 brackets.
+fn host_without_port(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    host.split(':').next().unwrap_or(host)
 }
 
 /// Validate that `matcher` is a pattern with exactly one capture group.

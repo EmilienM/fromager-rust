@@ -1,6 +1,6 @@
 //! Client for the PEP 691 JSON simple index.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use reqwest::header::ACCEPT;
 use serde::{Deserialize, Serialize};
 
 use crate::config::IndexConfig;
+use crate::cooldown::{self, Cooldown};
 use crate::requirements::canonicalize;
 use crate::wheel::parse_wheel_filename;
 
@@ -127,6 +128,15 @@ impl UploadTime {
         (self.epoch_seconds - earlier.epoch_seconds).div_euclid(SECONDS_PER_DAY)
     }
 
+    /// The instant `days` whole days before `self`.
+    pub fn minus_days(self, days: u32) -> Self {
+        Self {
+            epoch_seconds: self
+                .epoch_seconds
+                .saturating_sub(i64::from(days) * SECONDS_PER_DAY),
+        }
+    }
+
     /// Format as `%Y-%m-%d %H:%M` in UTC.
     pub fn minute_string(self) -> String {
         let days = self.epoch_seconds.div_euclid(SECONDS_PER_DAY);
@@ -152,7 +162,8 @@ pub struct VersionRow {
     pub upload_time: String,
     /// Whole days from the upload time to now, or empty when unknown.
     pub age_days: String,
-    /// Cooldown status; always empty in M2, which has no cooldown policy.
+    /// Cooldown status: `""` (no cooldown), `skipped`, `blocked`, or
+    /// `available`; see [`crate::cooldown::status`].
     pub cooldown: String,
 }
 
@@ -187,25 +198,39 @@ pub fn parse_files(body: &str, canonical_name: &str) -> Result<Vec<IndexFile>> {
 ///
 /// The upload time of a version is the latest across all of its files.
 /// `age_days` counts whole days from that time to `reference`. Both are empty
-/// when the version has no known upload time.
+/// when the version has no known upload time. No cooldown is applied, so every
+/// `cooldown` field is empty.
 pub fn version_rows(package: &str, files: &[IndexFile], reference: UploadTime) -> Vec<VersionRow> {
-    let mut by_version: BTreeMap<Version, Option<UploadTime>> = BTreeMap::new();
-    for file in files {
-        let entry = by_version.entry(file.version.clone()).or_default();
-        *entry = match (*entry, file.upload_time) {
-            (Some(current), Some(candidate)) => Some(current.max(candidate)),
-            (current, candidate) => current.or(candidate),
-        };
-    }
-    by_version
+    version_rows_with_cooldown(package, files, reference, None, true)
+}
+
+/// Group `files` by version and build ascending rows with cooldown statuses.
+///
+/// `reference` is the command-run instant used for `age_days` and, because the
+/// cooldown is built from the same instant, for the cutoff. `cooldown` is
+/// `None` when no cooldown applies (including a trusted localhost index), and
+/// `supports_upload_time` says whether the provider reports timestamps; see
+/// [`crate::cooldown::status`].
+pub fn version_rows_with_cooldown(
+    package: &str,
+    files: &[IndexFile],
+    reference: UploadTime,
+    cooldown: Option<Cooldown>,
+    supports_upload_time: bool,
+) -> Vec<VersionRow> {
+    crate::cooldown::ages(files)
         .into_iter()
-        .map(|(version, upload_time)| VersionRow {
+        .map(|candidate| VersionRow {
             package: package.to_owned(),
-            version: version.to_string(),
-            upload_time: upload_time.map_or_else(String::new, UploadTime::minute_string),
-            age_days: upload_time
+            version: candidate.version.to_string(),
+            upload_time: candidate
+                .upload_time
+                .map_or_else(String::new, UploadTime::minute_string),
+            age_days: candidate
+                .upload_time
                 .map_or_else(String::new, |time| reference.days_since(time).to_string()),
-            cooldown: String::new(),
+            cooldown: cooldown::status(candidate.upload_time, cooldown, supports_upload_time)
+                .to_owned(),
         })
         .collect()
 }
@@ -364,6 +389,43 @@ pub fn select_prebuilt_wheel(
         url: file.url.clone(),
         sha256,
     })
+}
+
+/// Select a prebuilt wheel while enforcing a release-age cooldown.
+///
+/// `select_prebuilt_wheel` compares the compatibility and digest of the pinned
+/// version's wheels. This wrapper additionally checks that version's newest
+/// upload time: a version inside the cooldown, or one without a timestamp on a
+/// provider that reports them, is rejected. A provider that cannot report
+/// timestamps (or a trusted localhost index) skips the check.
+pub fn select_prebuilt_wheel_with_cooldown(
+    body: &str,
+    canonical_name: &str,
+    version: &Version,
+    python: &str,
+    cooldown: Option<Cooldown>,
+    supports_upload_time: bool,
+    localhost: bool,
+) -> Result<WheelFile> {
+    if let Some(cooldown) = cooldown {
+        let files = parse_files(body, canonical_name)?;
+        let upload_time = cooldown::ages(&files)
+            .into_iter()
+            .find(|candidate| candidate.version == *version)
+            .and_then(|candidate| candidate.upload_time);
+        match cooldown::verdict(Some(cooldown), upload_time, supports_upload_time, localhost) {
+            cooldown::Verdict::Blocked(cooldown::BlockKind::TooNew { age_days }) => bail!(
+                "prebuilt wheel for {canonical_name} {version} was published {age_days} day(s) ago, inside the {}-day release-age cooldown",
+                cooldown.min_age_days()
+            ),
+            cooldown::Verdict::Blocked(cooldown::BlockKind::MissingTimestamp) => bail!(
+                "prebuilt wheel for {canonical_name} {version} has no upload timestamp, required for the {}-day release-age cooldown",
+                cooldown.min_age_days()
+            ),
+            cooldown::Verdict::Skipped | cooldown::Verdict::Allowed => {}
+        }
+    }
+    select_prebuilt_wheel(body, canonical_name, version, python)
 }
 
 /// Score a wheel's `[python, abi, platform]` tags for the target `python`, or

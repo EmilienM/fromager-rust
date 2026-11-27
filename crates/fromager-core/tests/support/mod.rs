@@ -70,7 +70,17 @@ pub async fn serve<F>(build: F) -> MockServer
 where
     F: FnOnce(&str) -> Vec<MockResponse>,
 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_on("127.0.0.1:0", build).await
+}
+
+/// Start a server on `bind`. Tests that exercise cooldown statuses bind a
+/// non-localhost loopback such as `127.0.0.2`, which is not in the localhost
+/// carve-out, so the index behaves like an ordinary mirror.
+pub async fn serve_on<F>(bind: &str, build: F) -> MockServer
+where
+    F: FnOnce(&str) -> Vec<MockResponse>,
+{
+    let listener = TcpListener::bind(bind).await.unwrap();
     let address = listener.local_addr().unwrap();
     let url = format!("http://{address}");
     let responses = build(&url);

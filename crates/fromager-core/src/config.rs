@@ -58,6 +58,14 @@ pub struct Settings {
     /// Subprocess environment filtering accepted for fondue compatibility;
     /// consumed in M3.
     pub external_commands: Option<serde_yaml_ng::Value>,
+    /// Global release-age cooldown in days; `0` disables it.
+    ///
+    /// This is the `--min-release-age` CLI flag, not a settings-file field, so
+    /// it is skipped when a settings file is deserialized and set after
+    /// loading. It lives here so every stage receives it with the rest of the
+    /// run configuration.
+    #[serde(skip)]
+    pub min_release_age: u32,
 }
 
 impl Default for Settings {
@@ -74,6 +82,7 @@ impl Default for Settings {
             changelog: BTreeMap::new(),
             sbom: None,
             external_commands: None,
+            min_release_age: 0,
         }
     }
 }
