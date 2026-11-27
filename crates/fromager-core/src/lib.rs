@@ -15,6 +15,7 @@ pub mod patchops;
 pub mod plan;
 pub mod prepare;
 pub mod requirements;
+pub mod sbom;
 mod scheduler;
 pub mod source;
 pub mod tag;

@@ -788,12 +788,13 @@ pub(crate) async fn build_package(
     }
     let (root, wheel_file) = unpack_wheel(&artifact, &unpack_dir)
         .with_context(|| format!("unpacking {}", artifact.display()))?;
+    let dist_info = unpacked_dist_info(&root)?;
     // Dist-info-metadata patch operations run on the assembled wheel, before
     // the fromager metadata files are embedded and the wheel is repacked.
     let patch_ops = package_settings.patch_ops();
     apply_dist_info_patches(
         &patch_ops,
-        &unpacked_dist_info(&root)?,
+        &dist_info,
         &package.version,
         &context.constraints,
     )
@@ -808,6 +809,16 @@ pub(crate) async fn build_package(
         is_platform_tagged(&wheel_file.tags),
     )
     .context("embedding the build metadata")?;
+    // The SBOM is generated after the patches, so it reads the METADATA the
+    // wheel actually ships, and before the repack, so it lands in the wheel.
+    crate::sbom::write_sbom(
+        &dist_info,
+        settings,
+        &canonical,
+        &package.version,
+        &wheel_file.version,
+    )
+    .with_context(|| format!("writing the SBOM of {canonical}"))?;
     let tagged = repack_wheel(&root, &staging, &expected_tag)
         .with_context(|| format!("repacking {}", artifact.display()))?;
     fs::remove_dir_all(&unpack_dir)

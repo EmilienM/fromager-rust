@@ -50,12 +50,12 @@ pub struct Settings {
     /// regardless of the package version, in addition to that package's own
     /// per-version changelog. This matches fromager's global changelog format.
     pub changelog: BTreeMap<String, Vec<String>>,
-    /// SBOM settings accepted for fondue compatibility; consumed in M3.
+    /// SBOM generation settings.
     ///
-    /// Fondue's global settings file carries an `sbom` section. Fromager-rust
-    /// does not generate SBOMs yet, so the value is parsed as YAML and kept
-    /// unread.
-    pub sbom: Option<serde_yaml_ng::Value>,
+    /// Fondue's global settings file carries an `sbom` section. When present,
+    /// the build stage writes `.dist-info/sboms/fromager.spdx.json`; when
+    /// absent, no SBOM is generated.
+    pub sbom: Option<crate::sbom::SbomSettings>,
     /// Subprocess environment filtering accepted for fondue compatibility;
     /// consumed in M3.
     pub external_commands: Option<serde_yaml_ng::Value>,

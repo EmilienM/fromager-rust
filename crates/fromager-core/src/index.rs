@@ -146,6 +146,17 @@ impl UploadTime {
         let minute = (seconds_of_day % 3_600) / 60;
         format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
     }
+
+    /// Format as `%Y-%m-%dT%H:%M:%SZ` in UTC.
+    pub fn iso8601_string(self) -> String {
+        let days = self.epoch_seconds.div_euclid(SECONDS_PER_DAY);
+        let seconds_of_day = self.epoch_seconds.rem_euclid(SECONDS_PER_DAY);
+        let (year, month, day) = civil_from_days(days);
+        let hour = seconds_of_day / 3_600;
+        let minute = (seconds_of_day % 3_600) / 60;
+        let second = seconds_of_day % 60;
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    }
 }
 
 /// One row of `package list-versions --format json`.

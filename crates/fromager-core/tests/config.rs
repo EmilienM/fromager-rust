@@ -78,12 +78,39 @@ fn test_settings_fondue_global_file() {
     // Act
     let settings = load_settings(&fondue).expect("fondue's global settings must load");
 
-    // Assert: the accepted-but-unconsumed sections parse, the variant keeps
-    // its default, and the variant entries are a flat list.
-    assert!(settings.sbom.is_some());
+    // Assert: the accepted sections parse into their typed models, the
+    // variant keeps its default, and the variant entries are a flat list.
+    let sbom = settings.sbom.as_ref().expect("the sbom section must parse");
+    assert_eq!(sbom.supplier, "Organization: Red Hat");
+    assert_eq!(sbom.namespace, "https://www.redhat.com");
+    assert_eq!(sbom.creators, vec!["Organization: Red Hat"]);
+    assert_eq!(sbom.purl_type, "pypi");
+    assert_eq!(
+        sbom.repository_url.as_deref(),
+        Some("https://packages.redhat.com")
+    );
     assert!(settings.external_commands.is_some());
     assert_eq!(settings.variant, "cpu");
     assert_eq!(settings.changelog["cpu-ubi9"].len(), 1);
+}
+
+#[test]
+fn test_sbom_settings_defaults() {
+    // Arrange: an empty `sbom` section relies on every default.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.yaml");
+    fs::write(&path, "sbom: {}\n").unwrap();
+
+    // Act.
+    let settings = load_settings(&path).unwrap();
+
+    // Assert.
+    let sbom = settings.sbom.expect("the sbom section must parse");
+    assert_eq!(sbom.supplier, "NOASSERTION");
+    assert_eq!(sbom.namespace, "https://spdx.org/spdxdocs");
+    assert!(sbom.creators.is_empty());
+    assert_eq!(sbom.purl_type, "pypi");
+    assert_eq!(sbom.repository_url, None);
 }
 
 #[test]

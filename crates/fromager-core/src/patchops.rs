@@ -764,22 +764,22 @@ fn confined_path(root: &Path, relative: &str) -> Result<PathBuf> {
 }
 
 /// A logical header or raw line of an RFC 822-style metadata file.
-struct MetadataBlock {
+pub(crate) struct MetadataBlock {
     /// Header name; empty for a raw line.
-    name: String,
+    pub(crate) name: String,
     /// Unfolded header value; empty for a raw line.
-    value: String,
+    pub(crate) value: String,
     /// Physical lines, including their line endings.
     lines: Vec<String>,
     /// Whether the block is a header rather than a raw line.
-    is_header: bool,
+    pub(crate) is_header: bool,
 }
 
 /// Parse an RFC 822-style metadata file into logical headers and raw lines.
 ///
 /// The first blank line ends the header section; everything after it is kept
 /// verbatim, so a description containing colons is never mistaken for a header.
-fn parse_metadata_blocks(contents: &str) -> Vec<MetadataBlock> {
+pub(crate) fn parse_metadata_blocks(contents: &str) -> Vec<MetadataBlock> {
     let mut blocks: Vec<MetadataBlock> = Vec::new();
     let mut in_body = false;
     for physical in contents.split_inclusive('\n') {
