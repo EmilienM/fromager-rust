@@ -1,0 +1,8 @@
+# A legacy fondue-style settings file: a gitlab mirror download with a
+# renamed archive, the shape the migration tool converts to
+# gitlab-tag-download and reports the dropped destination_filename.
+download_source:
+  url: https://gitlab.example/mirror/numpy-cuda/-/archive/${version}/numpy-cuda-${version}.tar.gz
+  destination_filename: numpy-cuda-${version}.tar.gz
+resolver_dist:
+  sdist_server_url: https://mirror.example/pypi/simple

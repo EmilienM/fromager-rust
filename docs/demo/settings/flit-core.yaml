@@ -1,0 +1,3 @@
+# A plain settings file with no provider overrides: builds from PyPI
+# sdists, unchanged by the migration tool.
+{}

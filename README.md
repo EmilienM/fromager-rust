@@ -8,6 +8,25 @@ A fast, simple, reliable Rust tool that builds Python wheels from source. It rep
 
 This is a rewrite, not a port: fromager's architecture is not carried over where it does not fit. The resolver plans with a real solver before anything compiles, all customization is config-driven rather than plugin code, and supply-chain security (digest verification, index authority, environment filtering) is built into the core.
 
+## Demo
+
+![demo: settings migration, then one run building maturin for cp312 and cp314 with flit_core reused](docs/images/demo.gif)
+
+One `fromager run`: a legacy settings migration (dry run by default), then maturin 1.16.0 built for cp312 and cp314 in a single run while the pure-Python flit_core 4.2.0 builds once and is reused across targets.
+
+Replay the recording with [asciinema](https://asciinema.org):
+
+```bash
+asciinema play docs/demo/demo.cast
+```
+
+Re-record it and re-render the GIF:
+
+```bash
+asciinema rec --command "bash docs/demo/run-demo.sh" docs/demo/demo.cast
+agg --speed 3 --cols 100 --rows 30 docs/demo/demo.cast docs/images/demo.gif
+```
+
 ## How it works
 
 One binary, four resumable stages, a composite, and package inspection commands:
@@ -44,7 +63,10 @@ Both flows are exercised by the e2e suite (`cargo test -p fromager-cli --feature
 ## What is proven so far
 
 - M0 (complete): pure-Python wheels end to end, solver-planned resolution, safe unpacking, digest verification, offline builds.
-- M1 (this branch): compiled Rust wheels end to end, cargo vendoring for hermetic builds, fromager-compatible wheel metadata (`fromager-build-settings`, the three `fromager-*-requirements.txt` files), changelog-driven build tags with flat-index cache gating, per-package patches, PEP 517 config-settings passthrough, and a Rust builder Containerfile.
+- M1 (complete): compiled Rust wheels end to end, cargo vendoring for hermetic builds, fromager-compatible wheel metadata (`fromager-build-settings`, the three `fromager-*-requirements.txt` files), changelog-driven build tags with flat-index cache gating, per-package patches, PEP 517 config-settings passthrough, and a Rust builder Containerfile.
+- M2 (complete): continuous-dispatch parallel scheduler, `graph.json` / `build-order.json` parity with fromager, and the `fnd`-compatible bootstrap surface.
+- M3 (complete): provider profiles beyond PyPI (git, GitHub and GitLab tags, URL templates, prebuilt wheels), declarative patch operations, release cooldown with pin exemption, digest lineage, SPDX SBOM and elfdeps metadata.
+- M4 (complete): cp314 multi-target builds with per-target resolution and build environments (pure wheels reused across targets), the settings-corpus migration tool, OCI wheel artifact assembly, and the release workflow with Konflux wiring.
 
 The uv system-OpenSSL build was deferred pending upstream movement; see [ADR 0005](docs/adr/0005-defer-uv-system-openssl.md).
 

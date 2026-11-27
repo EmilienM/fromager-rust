@@ -1,0 +1,5 @@
+# A legacy prebuilt-wheel settings file: resolved from a private wheel
+# server instead of built from source, the shape the migration tool
+# converts to the pypi-prebuilt provider.
+pre_built: true
+wheel_server_url: https://wheelhouse.example/simple
