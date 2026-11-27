@@ -1729,9 +1729,53 @@ mod tests {
         assert!(is_platform_tagged(&abi3));
     }
 
-    /// Stage an unpacked platform wheel with one shared library.
+    /// Stage an unpacked platform wheel with one versioned shared library.
     #[cfg(target_os = "linux")]
     fn elf_wheel_root() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("stub-pkg-1.0.0");
+        fs::create_dir_all(root.join("stub-pkg-1.0.0.dist-info")).unwrap();
+        fs::create_dir_all(root.join("stub_pkg")).unwrap();
+        fs::write(
+            root.join("stub_pkg/libfoo.so.1"),
+            crate::elfdeps::fixtures::ElfBuilder::new()
+                .soname("libfoo.so.1")
+                .needed("libc.so.6")
+                .verneed("libc.so.6", &["GLIBC_2.17", "GLIBC_2.34"])
+                .verdef("libfoo.so.1", &["VER_1"])
+                .build(),
+        )
+        .unwrap();
+        (dir, root)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_embed_metadata_writes_elf_files_for_platform_wheels() {
+        // Arrange: the shared library carries GNU version need and definition
+        // sections, so the pinned output includes its symbol versions.
+        let (_dir, root) = elf_wheel_root();
+        let dist_info = root.join("stub-pkg-1.0.0.dist-info");
+
+        // Act
+        embed_metadata(&root, "stub-pkg", None, &[], &[], &[], true).unwrap();
+
+        // Assert
+        assert_eq!(
+            fs::read_to_string(dist_info.join("fromager-elf-requires.txt")).unwrap(),
+            "libc.so.6()(64bit)\nlibc.so.6(GLIBC_2.17)(64bit)\nlibc.so.6(GLIBC_2.34)(64bit)\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dist_info.join("fromager-elf-provides.txt")).unwrap(),
+            "libfoo.so.1()(64bit)\nlibfoo.so.1(VER_1)(64bit)\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_embed_metadata_keeps_unversioned_elf_entries() {
+        // Arrange: a shared library without version sections keeps the plain
+        // `name()(64bit)` entries.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("stub-pkg-1.0.0");
         fs::create_dir_all(root.join("stub-pkg-1.0.0.dist-info")).unwrap();
@@ -1744,14 +1788,6 @@ mod tests {
                 .build(),
         )
         .unwrap();
-        (dir, root)
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_embed_metadata_writes_elf_files_for_platform_wheels() {
-        // Arrange
-        let (_dir, root) = elf_wheel_root();
         let dist_info = root.join("stub-pkg-1.0.0.dist-info");
 
         // Act

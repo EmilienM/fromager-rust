@@ -8,11 +8,12 @@
 //! The output matches `elfdeps.SOInfo`'s display format,
 //! `{soname}({version}){marker}`, so one entry is written per line exactly as
 //! fromager writes it: for example `libz.so.1()(64bit)` or
-//! `libc.so.6(GLIBC_2.34)(64bit)`. The GNU version definition and version need
-//! sections are not parsed, so entries written here always carry an empty
-//! version; the marker is `(64bit)` for 64-bit ELF files. Requirements that a
-//! library in the same wheel provides are subtracted before writing,
-//! mirroring fromager's `requires.difference(provides)`.
+//! `libc.so.6(GLIBC_2.34)(64bit)`. The GNU version need (`.gnu.version_r`) and
+//! version definition (`.gnu.version_d`) sections are parsed, so entries carry
+//! the symbol versions Python elfdeps reports; the marker is `(64bit)` for
+//! 64-bit ELF files. Requirements that a library in the same wheel provides
+//! are subtracted before writing, mirroring fromager's
+//! `requires.difference(provides)`.
 //!
 //! Only little-endian ELF files are read. Big-endian objects are skipped like
 //! any other non-ELF file: the wheels fromager builds for Linux are
@@ -61,6 +62,20 @@ const EM_FAKE_ALPHA: u16 = 0x9027;
 const PT_INTERP: u32 = 3;
 /// `SHT_DYNAMIC`: the dynamic linking information section.
 const SHT_DYNAMIC: u32 = 6;
+/// `SHT_GNU_VERDEF`: the GNU symbol version definition section.
+const SHT_GNU_VERDEF: u32 = 0x6fff_fffd;
+/// `SHT_GNU_VERNEED`: the GNU symbol version requirement section.
+const SHT_GNU_VERNEED: u32 = 0x6fff_fffe;
+/// `VER_FLG_BASE` in `vd_flags`: the definition names the object itself.
+const VER_FLG_BASE: u16 = 0x1;
+/// Size of an `Elf_Verneed` entry.
+const VERNEED_SIZE: usize = 16;
+/// Size of an `Elf_Vernaux` entry.
+const VERNAUX_SIZE: usize = 16;
+/// Size of an `Elf_Verdef` entry.
+const VERDEF_SIZE: usize = 20;
+/// Size of an `Elf_Verdaux` entry.
+const VERDAUX_SIZE: usize = 8;
 /// `DT_NULL`: end of the dynamic section.
 const DT_NULL: i64 = 0;
 /// `DT_NEEDED`: a required shared object name.
@@ -172,8 +187,22 @@ impl ElfDependencies {
         for needed in &facts.needed {
             add_soinfo(&mut self.requires, needed, "", facts.marker);
         }
-        // Only dynamic shared objects provide a name, and `DT_DEBUG` marks an
-        // executable-like object even when its type is `ET_DYN`.
+        // elfdeps reports every vernaux of every verneed entry, each one in
+        // addition to the plain `DT_NEEDED` entry; requirements are only
+        // generated when the file is not an interpreted non-executable.
+        if gen_requires {
+            for (soname, version) in &facts.verneed {
+                add_soinfo(&mut self.requires, soname, version, facts.marker);
+            }
+        }
+        // Version definitions add one provide per defined version, whatever
+        // the ELF type, matching `elfdeps.process_verdef()`.
+        for (soname, version) in &facts.verdef {
+            add_soinfo(&mut self.provides, soname, version, facts.marker);
+        }
+        // Only dynamic shared objects provide their plain name, and
+        // `DT_DEBUG` marks an executable-like object even when its type is
+        // `ET_DYN`.
         if facts.is_dso && !facts.got_debug {
             let soname = facts.soname.as_deref().unwrap_or(&facts.file_name);
             add_soinfo(&mut self.provides, soname, "", facts.marker);
@@ -242,6 +271,10 @@ struct ElfFacts {
     soname: Option<String>,
     /// The `DT_NEEDED` values, in order and possibly duplicated.
     needed: Vec<String>,
+    /// Versioned requirements from `.gnu.version_r`, as `(soname, version)`.
+    verneed: Vec<(String, String)>,
+    /// Versioned provides from `.gnu.version_d`, as `(soname, version)`.
+    verdef: Vec<(String, String)>,
     /// The file's base name, used as the fake soname.
     file_name: String,
 }
@@ -306,9 +339,11 @@ fn analyze_file(path: &Path) -> Option<ElfFacts> {
         got_debug: false,
         soname: None,
         needed: Vec::new(),
+        verneed: Vec::new(),
+        verdef: Vec::new(),
         file_name,
     };
-    read_dynamic(&mut file, file_len, &layout, is64, &mut facts)?;
+    read_sections(&mut file, file_len, &layout, is64, &mut facts)?;
     Some(facts)
 }
 
@@ -363,8 +398,11 @@ fn read_interp(file: &mut File, file_len: u64, layout: &Layout, is64: bool) -> O
     Some(false)
 }
 
-/// Read every `SHT_DYNAMIC` section into `facts`.
-fn read_dynamic(
+/// Read the dynamic section and the GNU symbol version tables into `facts`.
+///
+/// The version tables are parsed by section type, like `elfdeps` does, not by
+/// following the `DT_VERNEED`/`DT_VERDEF` dynamic tags.
+fn read_sections(
     file: &mut File,
     file_len: u64,
     layout: &Layout,
@@ -384,7 +422,8 @@ fn read_dynamic(
     for index in 0..usize::from(layout.shnum) {
         let start = index * stride;
         let header = sections.get(start..start + expected_shdr)?;
-        if read_u32(header, 4)? != SHT_DYNAMIC {
+        let kind = read_u32(header, 4)?;
+        if !matches!(kind, SHT_DYNAMIC | SHT_GNU_VERNEED | SHT_GNU_VERDEF) {
             continue;
         }
         let offset = if is64 {
@@ -402,11 +441,16 @@ fn read_dynamic(
         } else {
             read_u32(header, 24)?
         };
-        let dynamic = read_at(file, file_len, offset, size)?;
-        let Some(dynstr) = read_string_table(file, file_len, &sections, layout, is64, link)? else {
+        let Some(strtab) = read_string_table(file, file_len, &sections, layout, is64, link)? else {
             continue;
         };
-        process_dynamic(&dynamic, is64, &dynstr, facts);
+        let data = read_at(file, file_len, offset, size)?;
+        match kind {
+            SHT_DYNAMIC => process_dynamic(&data, is64, &strtab, facts),
+            SHT_GNU_VERNEED => process_verneed(&data, &strtab, facts)?,
+            SHT_GNU_VERDEF => process_verdef(&data, &strtab, facts)?,
+            _ => {}
+        }
     }
     Some(())
 }
@@ -475,6 +519,89 @@ fn process_dynamic(entries: &[u8], is64: bool, dynstr: &[u8], facts: &mut ElfFac
             _ => {}
         }
     }
+}
+
+/// Interpret one `.gnu.version_r` section.
+///
+/// Each `verneed` entry names the required SONAME (`vn_file`) and links a
+/// chain of `vernaux` entries, one per symbol version. Every named version is
+/// recorded, matching `elfdeps.process_verneed()`.
+fn process_verneed(data: &[u8], strtab: &[u8], facts: &mut ElfFacts) -> Option<()> {
+    let mut offset = 0usize;
+    loop {
+        let end = offset.checked_add(VERNEED_SIZE)?;
+        let entry = data.get(offset..end)?;
+        let count = read_u16(entry, 2)?;
+        let file = read_u32(entry, 4)?;
+        let aux = read_u32(entry, 8)?;
+        let next = read_u32(entry, 12)?;
+        let soname = dynstr_string(strtab, u64::from(file));
+        let mut aux_offset = offset.checked_add(usize::try_from(aux).ok()?)?;
+        for _ in 0..count {
+            let end = aux_offset.checked_add(VERNAUX_SIZE)?;
+            let vernaux = data.get(aux_offset..end)?;
+            let name = read_u32(vernaux, 8)?;
+            let aux_next = read_u32(vernaux, 12)?;
+            if let (Some(soname), Some(version)) = (&soname, dynstr_string(strtab, u64::from(name)))
+                && !version.is_empty()
+            {
+                facts.verneed.push((soname.clone(), version));
+            }
+            if aux_next == 0 {
+                break;
+            }
+            aux_offset = aux_offset.checked_add(usize::try_from(aux_next).ok()?)?;
+        }
+        if next == 0 {
+            break;
+        }
+        offset = offset.checked_add(usize::try_from(next).ok()?)?;
+    }
+    Some(())
+}
+
+/// Interpret one `.gnu.version_d` section.
+///
+/// The `VER_FLG_BASE` definition names the object; each following definition
+/// adds one provided version under that name, matching
+/// `elfdeps.process_verdef()`.
+fn process_verdef(data: &[u8], strtab: &[u8], facts: &mut ElfFacts) -> Option<()> {
+    let mut offset = 0usize;
+    let mut soname: Option<String> = None;
+    loop {
+        let end = offset.checked_add(VERDEF_SIZE)?;
+        let entry = data.get(offset..end)?;
+        let flags = read_u16(entry, 2)?;
+        let count = read_u16(entry, 6)?;
+        let aux = read_u32(entry, 12)?;
+        let next = read_u32(entry, 16)?;
+        let mut aux_offset = offset.checked_add(usize::try_from(aux).ok()?)?;
+        for _ in 0..count {
+            let end = aux_offset.checked_add(VERDAUX_SIZE)?;
+            let verdaux = data.get(aux_offset..end)?;
+            let name = read_u32(verdaux, 0)?;
+            let aux_next = read_u32(verdaux, 4)?;
+            match dynstr_string(strtab, u64::from(name)) {
+                Some(name) if !name.is_empty() => {
+                    if flags & VER_FLG_BASE != 0 {
+                        soname = Some(name);
+                    } else if let Some(base) = &soname {
+                        facts.verdef.push((base.clone(), name));
+                    }
+                }
+                _ => break,
+            }
+            if aux_next == 0 {
+                break;
+            }
+            aux_offset = aux_offset.checked_add(usize::try_from(aux_next).ok()?)?;
+        }
+        if next == 0 {
+            break;
+        }
+        offset = offset.checked_add(usize::try_from(next).ok()?)?;
+    }
+    Some(())
 }
 
 /// Read a NUL-terminated string out of a dynamic string table.
@@ -585,6 +712,11 @@ fn read_i64(data: &[u8], offset: usize) -> Option<i64> {
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod fixtures {
+    use super::{
+        SHT_GNU_VERDEF, SHT_GNU_VERNEED, VER_FLG_BASE, VERDAUX_SIZE, VERDEF_SIZE, VERNAUX_SIZE,
+        VERNEED_SIZE,
+    };
+
     /// Size of an ELF header.
     const EHDR64: usize = 64;
     /// Size of a 32-bit ELF header.
@@ -609,6 +741,8 @@ pub(crate) mod fixtures {
         hash: bool,
         debug: bool,
         interp: bool,
+        verneeds: Vec<(String, Vec<String>)>,
+        verdef: Option<(String, Vec<String>)>,
     }
 
     impl Default for ElfBuilder {
@@ -630,6 +764,8 @@ pub(crate) mod fixtures {
                 hash: false,
                 debug: false,
                 interp: false,
+                verneeds: Vec::new(),
+                verdef: None,
             }
         }
 
@@ -688,6 +824,121 @@ pub(crate) mod fixtures {
             self
         }
 
+        /// Add a `.gnu.version_r` entry for `soname` with the given symbol
+        /// versions, mirroring a `verneed`/`vernaux` table.
+        pub(crate) fn verneed(mut self, soname: &str, versions: &[&str]) -> Self {
+            self.verneeds.push((
+                soname.to_owned(),
+                versions
+                    .iter()
+                    .map(|version| (*version).to_owned())
+                    .collect(),
+            ));
+            self
+        }
+
+        /// Add a `.gnu.version_d` section with a `VER_FLG_BASE` definition for
+        /// `soname` followed by one definition per version.
+        pub(crate) fn verdef(mut self, soname: &str, versions: &[&str]) -> Self {
+            self.verdef = Some((
+                soname.to_owned(),
+                versions
+                    .iter()
+                    .map(|version| (*version).to_owned())
+                    .collect(),
+            ));
+            self
+        }
+
+        /// Build a `.gnu.version_r` payload, interning its strings into
+        /// `dynstr`. Each entry is a `verneed` header followed by one
+        /// `vernaux` per version.
+        fn build_verneed(&self, dynstr: &mut Vec<u8>, mut index: u16) -> Option<Vec<u8>> {
+            if self.verneeds.is_empty() {
+                return None;
+            }
+            let specs: Vec<(u64, Vec<u64>)> = self
+                .verneeds
+                .iter()
+                .map(|(soname, versions)| {
+                    let soname = intern(dynstr, soname);
+                    let versions = versions
+                        .iter()
+                        .map(|version| intern(dynstr, version))
+                        .collect();
+                    (soname, versions)
+                })
+                .collect();
+            let mut data = Vec::new();
+            for (position, (soname, versions)) in specs.iter().enumerate() {
+                let aux_size = VERNAUX_SIZE * versions.len();
+                let base = data.len();
+                data.resize(base + VERNEED_SIZE + aux_size, 0);
+                let next = if position + 1 == specs.len() {
+                    0
+                } else {
+                    (VERNEED_SIZE + aux_size) as u32
+                };
+                put_u16(&mut data, base, 1);
+                put_u16(&mut data, base + 2, versions.len() as u16);
+                put_u32(&mut data, base + 4, *soname as u32);
+                put_u32(&mut data, base + 8, VERNEED_SIZE as u32);
+                put_u32(&mut data, base + 12, next);
+                for (position, version) in versions.iter().enumerate() {
+                    let aux = base + VERNEED_SIZE + position * VERNAUX_SIZE;
+                    let next = if position + 1 == versions.len() {
+                        0
+                    } else {
+                        VERNAUX_SIZE as u32
+                    };
+                    put_u32(&mut data, aux, 0);
+                    put_u16(&mut data, aux + 4, 0);
+                    put_u16(&mut data, aux + 6, index);
+                    put_u32(&mut data, aux + 8, *version as u32);
+                    put_u32(&mut data, aux + 12, next);
+                    index += 1;
+                }
+            }
+            Some(data)
+        }
+
+        /// Build a `.gnu.version_d` payload, interning its strings into
+        /// `dynstr`. The first definition is `VER_FLG_BASE` and names the
+        /// object; each version follows in its own definition.
+        fn build_verdef(&self, dynstr: &mut Vec<u8>) -> Option<Vec<u8>> {
+            let (soname, versions) = self.verdef.as_ref()?;
+            let soname = intern(dynstr, soname);
+            let versions: Vec<u64> = versions
+                .iter()
+                .map(|version| intern(dynstr, version))
+                .collect();
+            let count = 1 + versions.len();
+            let mut data = vec![0u8; count * (VERDEF_SIZE + VERDAUX_SIZE)];
+            for position in 0..count {
+                let base = position * (VERDEF_SIZE + VERDAUX_SIZE);
+                let (flags, index, name) = if position == 0 {
+                    (VER_FLG_BASE, 1u16, soname)
+                } else {
+                    (0, position as u16 + 1, versions[position - 1])
+                };
+                let next = if position + 1 == count {
+                    0
+                } else {
+                    (VERDEF_SIZE + VERDAUX_SIZE) as u32
+                };
+                put_u16(&mut data, base, 1);
+                put_u16(&mut data, base + 2, flags);
+                put_u16(&mut data, base + 4, index);
+                put_u16(&mut data, base + 6, 1);
+                put_u32(&mut data, base + 8, 0);
+                put_u32(&mut data, base + 12, VERDEF_SIZE as u32);
+                put_u32(&mut data, base + 16, next);
+                put_u32(&mut data, base + VERDEF_SIZE, name as u32);
+                put_u32(&mut data, base + VERDEF_SIZE + 4, 0);
+            }
+            Some(data)
+        }
+
         /// Assemble the file.
         pub(crate) fn build(&self) -> Vec<u8> {
             let (ehsize, shentsize, phentsize, dynent) = if self.class32 {
@@ -729,6 +980,26 @@ pub(crate) mod fixtures {
                 None
             };
 
+            // Build the GNU version tables. They intern their strings into
+            // `.dynstr` before the layout is computed.
+            let verdef = self.build_verdef(&mut dynstr);
+            let verneed_start = 2 + self
+                .verdef
+                .as_ref()
+                .map_or(0, |(_, versions)| versions.len() as u16);
+            let verneed = self.build_verneed(&mut dynstr, verneed_start);
+
+            let mut shstrtab = vec![0];
+            let dynstr_name = intern(&mut shstrtab, ".dynstr");
+            let dynamic_name = intern(&mut shstrtab, ".dynamic");
+            let shstrtab_name = intern(&mut shstrtab, ".shstrtab");
+            let verneed_name = verneed
+                .as_ref()
+                .map(|_| intern(&mut shstrtab, ".gnu.version_r"));
+            let verdef_name = verdef
+                .as_ref()
+                .map(|_| intern(&mut shstrtab, ".gnu.version_d"));
+
             let phnum = if interp.is_some() { 2 } else { 1 };
             let phoff = align8(ehsize);
             let mut cursor = phoff + phnum * phentsize;
@@ -737,11 +1008,23 @@ pub(crate) mod fixtures {
             let dynamic_offset = align8(cursor);
             let dynamic_size = entries.len() * dynent;
             cursor = dynamic_offset + dynamic_size;
-            let shstrtab: &[u8] = b"\0.dynstr\0.dynamic\0.shstrtab\0";
+            let mut verneed_offset = None;
+            if let Some(data) = &verneed {
+                let offset = align8(cursor);
+                cursor = offset + data.len();
+                verneed_offset = Some(offset);
+            }
+            let mut verdef_offset = None;
+            if let Some(data) = &verdef {
+                let offset = align8(cursor);
+                cursor = offset + data.len();
+                verdef_offset = Some(offset);
+            }
             let shstrtab_offset = align8(cursor);
             cursor = shstrtab_offset + shstrtab.len();
             let sections_offset = align8(cursor);
-            cursor = sections_offset + 4 * shentsize;
+            let section_count = 4 + usize::from(verneed.is_some()) + usize::from(verdef.is_some());
+            cursor = sections_offset + section_count * shentsize;
             let mut buffer = vec![0u8; align8(cursor)];
 
             buffer[..4].copy_from_slice(b"\x7fELF");
@@ -758,7 +1041,7 @@ pub(crate) mod fixtures {
                 put_u16(&mut buffer, 0x2a, phentsize as u16);
                 put_u16(&mut buffer, 0x2c, phnum as u16);
                 put_u16(&mut buffer, 0x2e, shentsize as u16);
-                put_u16(&mut buffer, 0x30, 4);
+                put_u16(&mut buffer, 0x30, section_count as u16);
                 put_u16(&mut buffer, 0x32, 3);
             } else {
                 put_u64(&mut buffer, 0x20, phoff as u64);
@@ -767,12 +1050,18 @@ pub(crate) mod fixtures {
                 put_u16(&mut buffer, 0x36, phentsize as u16);
                 put_u16(&mut buffer, 0x38, phnum as u16);
                 put_u16(&mut buffer, 0x3a, shentsize as u16);
-                put_u16(&mut buffer, 0x3c, 4);
+                put_u16(&mut buffer, 0x3c, section_count as u16);
                 put_u16(&mut buffer, 0x3e, 3);
             }
 
             buffer[dynstr_offset..dynstr_offset + dynstr.len()].copy_from_slice(&dynstr);
-            buffer[shstrtab_offset..shstrtab_offset + shstrtab.len()].copy_from_slice(shstrtab);
+            buffer[shstrtab_offset..shstrtab_offset + shstrtab.len()].copy_from_slice(&shstrtab);
+            if let (Some(offset), Some(data)) = (verneed_offset, &verneed) {
+                buffer[offset..offset + data.len()].copy_from_slice(data);
+            }
+            if let (Some(offset), Some(data)) = (verdef_offset, &verdef) {
+                buffer[offset..offset + data.len()].copy_from_slice(data);
+            }
 
             for (index, (tag, value)) in entries.iter().enumerate() {
                 let base = dynamic_offset + index * dynent;
@@ -824,38 +1113,72 @@ pub(crate) mod fixtures {
                 }
             }
 
-            let sections = [
+            let mut sections = vec![
                 Section {
-                    name: 1,
+                    name: dynstr_name as u32,
                     kind: 3,
                     flags: 0,
                     offset: dynstr_offset as u64,
                     size: dynstr.len() as u64,
                     link: 0,
+                    info: 0,
                     align: 1,
                     entsize: 0,
                 },
                 Section {
-                    name: 9,
+                    name: dynamic_name as u32,
                     kind: 6,
                     flags: 2,
                     offset: dynamic_offset as u64,
                     size: (entries.len() * dynent) as u64,
                     link: 1,
+                    info: 0,
                     align: 8,
                     entsize: dynent as u64,
                 },
                 Section {
-                    name: 18,
+                    name: shstrtab_name as u32,
                     kind: 3,
                     flags: 0,
                     offset: shstrtab_offset as u64,
                     size: shstrtab.len() as u64,
                     link: 0,
+                    info: 0,
                     align: 1,
                     entsize: 0,
                 },
             ];
+            if let (Some(name), Some(offset), Some(data)) = (verneed_name, verneed_offset, &verneed)
+            {
+                sections.push(Section {
+                    name: name as u32,
+                    kind: SHT_GNU_VERNEED,
+                    flags: 2,
+                    offset: offset as u64,
+                    size: data.len() as u64,
+                    link: 1,
+                    info: self.verneeds.len() as u32,
+                    align: 4,
+                    entsize: 0,
+                });
+            }
+            if let (Some(name), Some(offset), Some(data)) = (verdef_name, verdef_offset, &verdef) {
+                let entries = 1 + self
+                    .verdef
+                    .as_ref()
+                    .map_or(0, |(_, versions)| versions.len());
+                sections.push(Section {
+                    name: name as u32,
+                    kind: SHT_GNU_VERDEF,
+                    flags: 2,
+                    offset: offset as u64,
+                    size: data.len() as u64,
+                    link: 1,
+                    info: entries as u32,
+                    align: 4,
+                    entsize: 0,
+                });
+            }
             for (index, section) in sections.iter().enumerate() {
                 put_section(
                     &mut buffer,
@@ -877,6 +1200,7 @@ pub(crate) mod fixtures {
         offset: u64,
         size: u64,
         link: u32,
+        info: u32,
         align: u64,
         entsize: u64,
     }
@@ -889,6 +1213,7 @@ pub(crate) mod fixtures {
             put_u32(buffer, base + 16, section.offset as u32);
             put_u32(buffer, base + 20, section.size as u32);
             put_u32(buffer, base + 24, section.link);
+            put_u32(buffer, base + 28, section.info);
             put_u32(buffer, base + 32, section.align as u32);
             put_u32(buffer, base + 36, section.entsize as u32);
         } else {
@@ -896,6 +1221,7 @@ pub(crate) mod fixtures {
             put_u64(buffer, base + 24, section.offset);
             put_u64(buffer, base + 32, section.size);
             put_u32(buffer, base + 40, section.link);
+            put_u32(buffer, base + 44, section.info);
             put_u64(buffer, base + 48, section.align);
             put_u64(buffer, base + 56, section.entsize);
         }
@@ -1000,6 +1326,221 @@ mod tests {
         assert_eq!(
             dependencies.requires,
             BTreeSet::from([so("libbar.so.2"), so("libc.so.6")])
+        );
+    }
+
+    #[test]
+    fn test_verneed_adds_versioned_requirements() {
+        // Arrange: two GLIBC versions required from one SONAME. This is the
+        // output Python elfdeps produces: the unversioned DT_NEEDED entry
+        // plus one entry per vernaux.
+        let root = tempdir();
+        write(
+            root.path(),
+            "pkg/libfoo.so.1",
+            &ElfBuilder::new()
+                .soname("libfoo.so.1")
+                .needed("libc.so.6")
+                .verneed("libc.so.6", &["GLIBC_2.17", "GLIBC_2.34"])
+                .build(),
+        );
+
+        // Act
+        let dependencies = ElfDependencies::from_dirtree(root.path());
+
+        // Assert
+        assert_eq!(
+            dependencies.requires,
+            BTreeSet::from([
+                so("libc.so.6"),
+                info("libc.so.6", "GLIBC_2.17", "(64bit)"),
+                info("libc.so.6", "GLIBC_2.34", "(64bit)"),
+            ])
+        );
+        assert_eq!(dependencies.provides, BTreeSet::from([so("libfoo.so.1")]));
+    }
+
+    #[test]
+    fn test_verneed_handles_multiple_sonames() {
+        // Arrange: two verneed entries, each with its own versions.
+        let root = tempdir();
+        write(
+            root.path(),
+            "pkg/libfoo.so.1",
+            &ElfBuilder::new()
+                .soname("libfoo.so.1")
+                .needed("libc.so.6")
+                .needed("libm.so.6")
+                .verneed("libc.so.6", &["GLIBC_2.17"])
+                .verneed("libm.so.6", &["GLIBC_2.29"])
+                .build(),
+        );
+
+        // Act
+        let dependencies = ElfDependencies::from_dirtree(root.path());
+
+        // Assert
+        assert_eq!(
+            dependencies.requires,
+            BTreeSet::from([
+                so("libc.so.6"),
+                info("libc.so.6", "GLIBC_2.17", "(64bit)"),
+                so("libm.so.6"),
+                info("libm.so.6", "GLIBC_2.29", "(64bit)"),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_verdef_adds_versioned_provides() {
+        // Arrange: a library defining two symbol versions. Python elfdeps
+        // keeps the unversioned DT_SONAME provide and adds one per verdaux.
+        let root = tempdir();
+        write(
+            root.path(),
+            "pkg/libfoo.so.1",
+            &ElfBuilder::new()
+                .soname("libfoo.so.1")
+                .verdef("libfoo.so.1", &["VER_1", "VER_2"])
+                .build(),
+        );
+
+        // Act
+        let dependencies = ElfDependencies::from_dirtree(root.path());
+
+        // Assert
+        assert_eq!(
+            dependencies.provides,
+            BTreeSet::from([
+                so("libfoo.so.1"),
+                info("libfoo.so.1", "VER_1", "(64bit)"),
+                info("libfoo.so.1", "VER_2", "(64bit)"),
+            ])
+        );
+        assert!(dependencies.requires.is_empty());
+    }
+
+    #[test]
+    fn test_unversioned_needed_has_empty_version() {
+        // Arrange: libc is needed without a version table entry, libm has one.
+        let root = tempdir();
+        write(
+            root.path(),
+            "pkg/libfoo.so.1",
+            &ElfBuilder::new()
+                .soname("libfoo.so.1")
+                .needed("libc.so.6")
+                .needed("libm.so.6")
+                .verneed("libm.so.6", &["GLIBC_2.29"])
+                .build(),
+        );
+
+        // Act
+        let dependencies = ElfDependencies::from_dirtree(root.path());
+
+        // Assert: libc keeps an empty version; libm gets both the plain
+        // DT_NEEDED entry and its versioned entry, matching Python elfdeps.
+        assert_eq!(
+            dependencies.requires,
+            BTreeSet::from([
+                so("libc.so.6"),
+                so("libm.so.6"),
+                info("libm.so.6", "GLIBC_2.29", "(64bit)"),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_verneed_is_skipped_without_gen_requires() {
+        // Arrange: an ET_DYN with PT_INTERP and no executable bit never
+        // generates requirements from the version table.
+        let root = tempdir();
+        write(
+            root.path(),
+            "pkg/libinterp.so.1",
+            &ElfBuilder::new()
+                .soname("libinterp.so.1")
+                .interp()
+                .needed("libc.so.6")
+                .verneed("libc.so.6", &["GLIBC_2.17"])
+                .build(),
+        );
+
+        // Act
+        let dependencies = ElfDependencies::from_dirtree(root.path());
+
+        // Assert: only the plain DT_NEEDED entry remains.
+        assert_eq!(dependencies.requires, BTreeSet::from([so("libc.so.6")]));
+    }
+
+    #[test]
+    fn test_32bit_versioned_entries_have_empty_marker() {
+        // Arrange
+        let root = tempdir();
+        write(
+            root.path(),
+            "pkg/libfoo.so.1",
+            &ElfBuilder::new()
+                .class32()
+                .soname("libfoo.so.1")
+                .needed("libc.so.6")
+                .verneed("libc.so.6", &["GLIBC_2.0"])
+                .verdef("libfoo.so.1", &["VER_1"])
+                .build(),
+        );
+
+        // Act
+        let dependencies = ElfDependencies::from_dirtree(root.path());
+
+        // Assert
+        assert_eq!(
+            dependencies.requires,
+            BTreeSet::from([
+                info("libc.so.6", "", ""),
+                info("libc.so.6", "GLIBC_2.0", ""),
+            ])
+        );
+        assert_eq!(
+            dependencies.provides,
+            BTreeSet::from([
+                info("libfoo.so.1", "", ""),
+                info("libfoo.so.1", "VER_1", "")
+            ])
+        );
+    }
+
+    #[test]
+    fn test_write_renders_versioned_entries() {
+        // Arrange: one library with both a version need and a version
+        // definition.
+        let root = tempdir();
+        write(
+            root.path(),
+            "pkg/libfoo.so.1",
+            &ElfBuilder::new()
+                .soname("libfoo.so.1")
+                .needed("libc.so.6")
+                .verneed("libc.so.6", &["GLIBC_2.17", "GLIBC_2.34"])
+                .verdef("libfoo.so.1", &["VER_1"])
+                .build(),
+        );
+        let dependencies = ElfDependencies::from_dirtree(root.path());
+
+        // Act
+        dependencies
+            .write(root.path(), Path::new("pkg-1.0.0.dist-info"))
+            .unwrap();
+
+        // Assert
+        assert_eq!(
+            metadata(root.path(), ELF_REQUIRES_FILE).as_deref(),
+            Some(
+                "libc.so.6()(64bit)\nlibc.so.6(GLIBC_2.17)(64bit)\nlibc.so.6(GLIBC_2.34)(64bit)\n"
+            )
+        );
+        assert_eq!(
+            metadata(root.path(), ELF_PROVIDES_FILE).as_deref(),
+            Some("libfoo.so.1()(64bit)\nlibfoo.so.1(VER_1)(64bit)\n")
         );
     }
 
@@ -1306,6 +1847,33 @@ mod tests {
         // Assert
         assert!(dependencies.provides.is_empty());
         assert!(dependencies.requires.is_empty());
+    }
+
+    #[test]
+    fn test_verdef_provides_even_for_executables() {
+        // Arrange: an executable with a version definition and DT_DEBUG.
+        let root = tempdir();
+        let executable = write(
+            root.path(),
+            "pkg/tool",
+            &ElfBuilder::new()
+                .exec()
+                .soname("libfoo.so.1")
+                .debug()
+                .verdef("libfoo.so.1", &["VER_1"])
+                .build(),
+        );
+        set_executable(&executable);
+
+        // Act
+        let dependencies = ElfDependencies::from_dirtree(root.path());
+
+        // Assert: Python elfdeps reports versioned provides whatever the ELF
+        // type, but the plain soname provide stays suppressed.
+        assert_eq!(
+            dependencies.provides,
+            BTreeSet::from([info("libfoo.so.1", "VER_1", "(64bit)")])
+        );
     }
 
     #[test]
