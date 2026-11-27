@@ -12,7 +12,7 @@
 //! root. The graph already lives at `work-dir/graph.json`, which is where
 //! `fnd` reads it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use pep440_rs::Version;
@@ -21,6 +21,7 @@ use reqwest::StatusCode;
 use crate::finish::finish_into;
 use crate::index::{CachedWheel, IndexClient, select_cached_wheel};
 use crate::netrc::Netrc;
+use crate::prepare::{DownloadAuth, DownloadFailure, download_checked_with_auth};
 use crate::pytarget::PyTarget;
 
 /// Directory, relative to the output root, receiving the built wheels.
@@ -49,6 +50,8 @@ pub async fn finish_fromager_layout(work_dir: &Path, output_root: &Path) -> Resu
 pub struct WheelCache {
     client: IndexClient,
     base_url: String,
+    /// Credentials matched to the blob URL's own host at download time.
+    netrc: Netrc,
 }
 
 impl WheelCache {
@@ -62,8 +65,9 @@ impl WheelCache {
     /// Used by tests and by a caller that already holds a loaded [`Netrc`].
     pub fn with_netrc(base_url: String, netrc: Netrc) -> Self {
         Self {
-            client: IndexClient::with_netrc(Vec::new(), netrc),
+            client: IndexClient::with_netrc(Vec::new(), netrc.clone()),
             base_url,
+            netrc,
         }
     }
 
@@ -114,6 +118,26 @@ impl WheelCache {
                 Ok(None)
             }
         }
+    }
+
+    /// Download a cached wheel into `dest`, verifying its published digest.
+    ///
+    /// Credentials come from the netrc entry for the *blob URL's* host, never
+    /// from the cache page's host: a page may reference a third-party file host,
+    /// and the cache host's credentials must not leak to it. A blob host with
+    /// its own netrc entry, in turn, is authenticated normally.
+    pub async fn download(
+        &self,
+        cached: &CachedWheel,
+        dest: &Path,
+    ) -> Result<PathBuf, DownloadFailure> {
+        download_checked_with_auth(
+            &cached.url,
+            &cached.sha256,
+            dest,
+            &DownloadAuth::netrc(self.netrc.clone()),
+        )
+        .await
     }
 }
 

@@ -12,7 +12,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use pep440_rs::Version;
 use regex::Regex;
-use reqwest::header::{HeaderMap, LINK};
+use reqwest::header::{HeaderMap, LINK, LOCATION};
+use reqwest::redirect::Policy;
 use serde::Deserialize;
 
 use crate::index::UploadTime;
@@ -20,6 +21,11 @@ use crate::source::{ProjectUrl, SourceResolver};
 
 /// GitHub API base URL used when a profile does not override it.
 pub const DEFAULT_GITHUB_API: &str = "https://api.github.com";
+
+/// GitHub's recommended API version, sent with every GitHub API request.
+pub const GITHUB_API_VERSION: &str = "2022-11-28";
+/// Header carrying [`GITHUB_API_VERSION`].
+pub const GITHUB_API_VERSION_HEADER: &str = "X-GitHub-Api-Version";
 
 /// Timeout for one tag-listing request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -29,6 +35,27 @@ const ATTEMPTS: u32 = 5;
 const RETRY_BASE_DELAY: Duration = Duration::from_millis(200);
 /// Hard cap on pages, so a broken `Link` chain cannot loop forever.
 const MAX_PAGES: usize = 100;
+/// Hard cap on redirects for one request.
+const MAX_REDIRECTS: usize = 5;
+
+/// The GitHub token from the environment, preferring `GH_TOKEN` like the gh CLI.
+///
+/// An empty value is treated as unset. The token never leaves this process:
+/// only the HTTP client that calls the GitHub API reads it.
+pub fn github_token() -> Option<String> {
+    select_github_token(
+        std::env::var("GH_TOKEN").ok(),
+        std::env::var("GITHUB_TOKEN").ok(),
+    )
+}
+
+/// Pick the first non-empty token, preferring `GH_TOKEN` like the gh CLI.
+fn select_github_token(gh_token: Option<String>, github_token: Option<String>) -> Option<String> {
+    [gh_token, github_token]
+        .into_iter()
+        .flatten()
+        .find(|token| !token.trim().is_empty())
+}
 
 /// Which API a tag lister talks to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,19 +205,43 @@ pub struct TagLister {
     client: reqwest::Client,
     host: TagHost,
     matcher: Matcher,
+    /// Token sent to the GitHub API host only.
+    token: Option<String>,
+    /// Host of the GitHub API base, when this lister talks to GitHub.
+    api_host: Option<String>,
 }
 
 impl TagLister {
-    /// Build a lister for `host` using `matcher`.
+    /// Build a lister for `host` using `matcher` and the environment's token.
     pub fn new(host: TagHost, matcher: &str) -> Result<Self> {
+        Self::with_token(host, matcher, github_token())
+    }
+
+    /// Build a lister with an explicit token, for tests and callers that
+    /// already resolved one.
+    ///
+    /// The token is bound to the GitHub API host in `host`; a GitLab lister
+    /// ignores it, and a redirect target on another host never receives it.
+    pub fn with_token(host: TagHost, matcher: &str, token: Option<String>) -> Result<Self> {
+        // Redirects are followed by `request` so the token is re-evaluated for
+        // each host instead of being forwarded by the client.
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
+            .redirect(Policy::none())
             .build()
             .context("building the tag-listing HTTP client")?;
+        let api_host = match &host {
+            TagHost::Github { api_url, .. } => reqwest::Url::parse(api_url)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned)),
+            TagHost::Gitlab { .. } => None,
+        };
         Ok(Self {
             client,
             host,
             matcher: Matcher::new(matcher)?,
+            token,
+            api_host,
         })
     }
 
@@ -286,23 +337,85 @@ impl TagLister {
         Err(last_error.expect("at least one attempt is made"))
     }
 
-    /// Perform one request and return the body and headers.
+    /// Perform one request and return the final body and headers.
+    ///
+    /// Redirects are followed here, one hop at a time, so the token and the
+    /// GitHub API headers are decided per host: a redirect to another host is
+    /// requested unauthenticated.
     async fn request(&self, url: &str) -> Result<(String, HeaderMap)> {
-        let response = self
-            .client
-            .get(url)
-            .header("User-Agent", crate::USER_AGENT)
+        let mut current = url.to_owned();
+        for redirect in 0..=MAX_REDIRECTS {
+            let response = self.send_once(&current).await?;
+            if response.status().is_redirection() {
+                ensure!(
+                    redirect < MAX_REDIRECTS,
+                    "requesting {url} exceeded {MAX_REDIRECTS} redirects"
+                );
+                let location = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .with_context(|| {
+                        format!("the redirect from {current} carries no usable Location header")
+                    })?;
+                current = reqwest::Url::parse(&current)
+                    .with_context(|| format!("parsing {current}"))?
+                    .join(location)
+                    .with_context(|| format!("resolving the redirect location `{location}`"))?
+                    .to_string();
+                continue;
+            }
+            let response = response
+                .error_for_status()
+                .with_context(|| format!("requesting {current}"))?;
+            let headers = response.headers().clone();
+            let body = response
+                .text()
+                .await
+                .with_context(|| format!("reading response from {current}"))?;
+            return Ok((body, headers));
+        }
+        bail!("requesting {url} exceeded {MAX_REDIRECTS} redirects")
+    }
+
+    /// Send one request, attaching the GitHub token only to the API host.
+    async fn send_once(&self, url: &str) -> Result<reqwest::Response> {
+        let mut request = self.client.get(url).header("User-Agent", crate::USER_AGENT);
+        if self.host_is_api(url) {
+            request = request.header(GITHUB_API_VERSION_HEADER, GITHUB_API_VERSION);
+        }
+        if self.token_applies(url) {
+            let token = self
+                .token
+                .as_deref()
+                .expect("token_applies implies a configured token");
+            request = request.bearer_auth(token);
+        }
+        request
             .send()
             .await
-            .with_context(|| format!("requesting {url}"))?
-            .error_for_status()
-            .with_context(|| format!("requesting {url}"))?;
-        let headers = response.headers().clone();
-        let body = response
-            .text()
-            .await
-            .with_context(|| format!("reading response from {url}"))?;
-        Ok((body, headers))
+            .with_context(|| format!("requesting {url}"))
+    }
+
+    /// Whether `url` names the configured GitHub API host.
+    fn host_is_api(&self, url: &str) -> bool {
+        self.api_host.as_deref().is_some_and(|api_host| {
+            reqwest::Url::parse(url)
+                .ok()
+                .and_then(|url| {
+                    url.host_str()
+                        .map(|host| host.eq_ignore_ascii_case(api_host))
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    /// Whether the configured token may be sent to `url`.
+    ///
+    /// The token is bound to the GitHub API host. A GitLab host or a redirect
+    /// target on another host never qualifies.
+    fn token_applies(&self, url: &str) -> bool {
+        self.host_is_api(url) && self.token.as_deref().is_some_and(|token| !token.is_empty())
     }
 }
 
@@ -516,4 +629,58 @@ struct GitlabCommit {
     id: Option<String>,
     #[serde(default)]
     created_at: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_token_prefers_gh_token_like_the_gh_cli() {
+        // Assert: GH_TOKEN wins, then GITHUB_TOKEN, and an empty value is
+        // treated as unset.
+        assert_eq!(
+            select_github_token(Some("gh".to_owned()), Some("github".to_owned())).as_deref(),
+            Some("gh")
+        );
+        assert_eq!(
+            select_github_token(None, Some("github".to_owned())).as_deref(),
+            Some("github")
+        );
+        assert_eq!(
+            select_github_token(Some(String::new()), Some("github".to_owned())).as_deref(),
+            Some("github")
+        );
+        assert_eq!(select_github_token(None, None), None);
+        assert_eq!(
+            select_github_token(Some("  ".to_owned()), Some(String::new())),
+            None
+        );
+    }
+
+    #[test]
+    fn test_token_applies_only_to_the_github_api_host() {
+        // Arrange: a GitHub lister and a GitLab lister, each holding a token.
+        let github = TagLister::with_token(
+            TagHost::github("https://github.com/org/repo", Some("https://api.test")).unwrap(),
+            r"^(v?\d.*)$",
+            Some("secret".to_owned()),
+        )
+        .unwrap();
+        let gitlab = TagLister::with_token(
+            TagHost::gitlab("https://gitlab.test/group/repo", None).unwrap(),
+            r"^(v?\d.*)$",
+            Some("secret".to_owned()),
+        )
+        .unwrap();
+
+        // Act and assert: the token is bound to the API host and never applies
+        // to a GitLab request or another host.
+        assert!(github.token_applies("https://api.test/repos/org/repo/tags"));
+        assert!(!github.token_applies("https://codeload.test/tarball"));
+        assert!(
+            !gitlab
+                .token_applies("https://gitlab.test/api/v4/projects/group%2Frepo/repository/tags")
+        );
+    }
 }

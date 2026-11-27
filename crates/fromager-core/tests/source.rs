@@ -854,8 +854,17 @@ fn test_source_request_marks_tag_downloads_unverified_and_binds_the_host() {
     // Assert: the flag comes from the profile and the host is the provider's.
     assert!(github_request.unverified_download);
     assert_eq!(github_request.download_host.as_deref(), Some("api.test"));
+    assert_eq!(
+        github_request.github_api_host.as_deref(),
+        Some("api.test"),
+        "a GitHub tag download must record the API host for the token"
+    );
     assert!(gitlab_request.unverified_download);
     assert_eq!(gitlab_request.download_host.as_deref(), Some("gitlab.test"));
+    assert!(
+        gitlab_request.github_api_host.is_none(),
+        "a GitLab tag download must never carry the GitHub token host"
+    );
 }
 
 #[test]

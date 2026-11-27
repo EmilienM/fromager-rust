@@ -258,6 +258,7 @@ fn archive_request() -> SourceRequest {
         git_project_url: None,
         unverified_download: false,
         download_host: None,
+        github_api_host: None,
     }
 }
 
@@ -675,6 +676,7 @@ async fn test_stage_tag_archive_saves_a_canonical_file_name() {
         git_project_url: None,
         unverified_download: true,
         download_host: Some(host),
+        github_api_host: None,
     };
     let source_dir = dir.path().join("sources/demo-1.0.0");
     fs::create_dir_all(source_dir.parent().unwrap()).unwrap();
@@ -712,6 +714,7 @@ async fn test_stage_tag_archive_rejects_a_foreign_host() {
         git_project_url: None,
         unverified_download: true,
         download_host: Some("api.github.com".to_owned()),
+        github_api_host: None,
     };
 
     // Act
@@ -882,6 +885,7 @@ async fn test_stage_source_stages_both_download_kinds() {
             git_project_url: None,
             unverified_download: true,
             download_host: None,
+            github_api_host: None,
         };
         let source_dir = work.path().join("sources/sample-1.0.0");
 

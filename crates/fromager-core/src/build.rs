@@ -38,8 +38,7 @@ use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
 use crate::patchops::apply_dist_info_patches;
 use crate::plan::{PlanPackage, TargetSet, graph_key, read_plan, resolved_versions, verify_uv};
 use crate::prepare::{
-    BuildMetadata, DownloadFailure, download_checked, read_build_metadata,
-    read_existing_build_metadata,
+    BuildMetadata, DownloadFailure, read_build_metadata, read_existing_build_metadata,
 };
 use crate::provenance::{
     CACHE_REUSE, Lineage, PROVENANCE_FILE, ProvenanceIndex, UpstreamIdentity, hash_file,
@@ -733,7 +732,7 @@ pub(crate) async fn build_package(
             .file_name()
             .with_context(|| format!("cached wheel {} has no file name", cached.filename))?;
         let destination = index.join(cached_name);
-        match download_checked(&cached.url, &cached.sha256, &destination).await {
+        match cache.download(&cached, &destination).await {
             Ok(_) => {
                 println!(
                     "found cached wheel for {} {} with build tag {} serving {}",

@@ -422,6 +422,140 @@ fn test_source_resolver_reports_upload_time_support() {
     assert!(gitlab.supports_upload_time());
 }
 
+/// Whether the raw request head carries a header, optionally with `value`.
+fn has_header(raw: &str, name: &str, value: Option<&str>) -> bool {
+    raw.lines().any(|line| {
+        let Some((key, rest)) = line.split_once(':') else {
+            return false;
+        };
+        key.eq_ignore_ascii_case(name) && value.is_none_or(|expected| rest.trim() == expected)
+    })
+}
+
+#[tokio::test]
+async fn test_github_requests_carry_the_configured_token() {
+    // Arrange: a GitHub API mock and a lister with an explicit token.
+    let server = support::serve(|_| vec![MockResponse::json("[]")]).await;
+    let host = TagHost::github("https://github.com/org/repo", Some(&server.url)).unwrap();
+    let lister = TagLister::with_token(host, r"^(v?\d.*)$", Some("gh-secret".to_owned())).unwrap();
+
+    // Act
+    lister.candidates().await.unwrap();
+
+    // Assert: the API request carries the bearer token, GitHub's API version,
+    // and a User-Agent, none of which are secrets.
+    let raw = server.raw_requests.lock().unwrap().clone();
+    assert_eq!(raw.len(), 1);
+    assert!(
+        has_header(&raw[0], "authorization", Some("Bearer gh-secret")),
+        "the token must be sent as a bearer header, got:\n{}",
+        raw[0]
+    );
+    assert!(
+        has_header(&raw[0], "x-github-api-version", Some("2022-11-28")),
+        "the GitHub API version header is required, got:\n{}",
+        raw[0]
+    );
+    assert!(
+        has_header(&raw[0], "user-agent", None),
+        "GitHub requires a User-Agent, got:\n{}",
+        raw[0]
+    );
+}
+
+#[tokio::test]
+async fn test_github_requests_send_no_token_when_unset() {
+    // Arrange: a lister without a token.
+    let server = support::serve(|_| vec![MockResponse::json("[]")]).await;
+    let host = TagHost::github("https://github.com/org/repo", Some(&server.url)).unwrap();
+    let lister = TagLister::with_token(host, r"^(v?\d.*)$", None).unwrap();
+
+    // Act
+    lister.candidates().await.unwrap();
+
+    // Assert: an unset token must never produce an Authorization header.
+    let raw = server.raw_requests.lock().unwrap().clone();
+    assert_eq!(raw.len(), 1);
+    assert!(
+        !has_header(&raw[0], "authorization", None),
+        "an unset token must send no Authorization header, got:\n{}",
+        raw[0]
+    );
+}
+
+#[tokio::test]
+async fn test_gitlab_requests_never_carry_the_github_token() {
+    // Arrange: a GitLab host and a lister holding a GitHub token.
+    let server = support::serve(|_| vec![MockResponse::json("[]")]).await;
+    let host = TagHost::Gitlab {
+        server: server.url.clone(),
+        project_path: "group/repo".to_owned(),
+    };
+    let lister = TagLister::with_token(host, r"^(v?\d.*)$", Some("gh-secret".to_owned())).unwrap();
+
+    // Act
+    lister.candidates().await.unwrap();
+
+    // Assert: the GitHub token must never reach a GitLab request.
+    let raw = server.raw_requests.lock().unwrap().clone();
+    assert_eq!(raw.len(), 1);
+    assert!(
+        !has_header(&raw[0], "authorization", None),
+        "a GitLab request must not carry the GitHub token, got:\n{}",
+        raw[0]
+    );
+    assert!(
+        !has_header(&raw[0], "x-github-api-version", None),
+        "a GitLab request must not carry GitHub headers, got:\n{}",
+        raw[0]
+    );
+}
+
+#[tokio::test]
+async fn test_github_token_is_not_resent_to_a_redirect_target() {
+    // Arrange: the API host redirects to a different local host. The token
+    // must not follow the redirect, because the destination is another host.
+    let target = support::serve_on("127.0.0.2:0", |_| {
+        vec![MockResponse::json(
+            r#"[{"name":"v1.0.0","commit":{"sha":"aaa"}}]"#,
+        )]
+    })
+    .await;
+    let redirect = support::serve({
+        let target = target.url.clone();
+        move |_| {
+            vec![
+                MockResponse::json("")
+                    .status(302)
+                    .with_header("Location", format!("{target}/repos/org/repo/tags")),
+            ]
+        }
+    })
+    .await;
+    let host = TagHost::github("https://github.com/org/repo", Some(&redirect.url)).unwrap();
+    let lister = TagLister::with_token(host, r"^(v?\d.*)$", Some("gh-secret".to_owned())).unwrap();
+
+    // Act: the listing must still succeed through the redirect.
+    let candidates = lister.candidates().await.unwrap();
+
+    // Assert: the API host saw the token, the redirect target did not.
+    assert_eq!(candidates.len(), 1);
+    let first = redirect.raw_requests.lock().unwrap().clone();
+    let second = target.raw_requests.lock().unwrap().clone();
+    assert_eq!(first.len(), 1);
+    assert_eq!(second.len(), 1);
+    assert!(
+        has_header(&first[0], "authorization", Some("Bearer gh-secret")),
+        "the API host must receive the token, got:\n{}",
+        first[0]
+    );
+    assert!(
+        !has_header(&second[0], "authorization", None),
+        "a redirect target on another host must never receive the token, got:\n{}",
+        second[0]
+    );
+}
+
 /// A candidate at `tag` with version `version`.
 fn candidate(tag: &str, version: &str) -> fromager_core::tag::TagCandidate {
     fromager_core::tag::TagCandidate {

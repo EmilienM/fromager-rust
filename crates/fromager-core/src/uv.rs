@@ -246,6 +246,11 @@ mod tests {
                 OsString::from("/home/build/.netrc"),
             ),
             (OsString::from("SOME_OTHER_VAR"), OsString::from("dropped")),
+            (OsString::from("GH_TOKEN"), OsString::from("gh-secret")),
+            (
+                OsString::from("GITHUB_TOKEN"),
+                OsString::from("github-secret"),
+            ),
             (
                 OsString::from("UV_INDEX"),
                 OsString::from("https://attacker.test/simple/"),
@@ -282,6 +287,10 @@ mod tests {
             "UV_EXTRA_INDEX_URL",
             "UV_FIND_LINKS",
             "UV_OFFLINE",
+            // The GitHub token is read by our own HTTP client only; a build
+            // subprocess must never inherit it.
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
         ] {
             assert!(
                 !env.contains_key(key),

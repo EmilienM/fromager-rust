@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use pep440_rs::Version;
+use reqwest::header::LOCATION;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -14,6 +15,7 @@ use crate::config::{PackageSettings, Settings, is_plain_file_name, load_package_
 use crate::git;
 use crate::graph::{BuildGraph, GRAPH_FILE, ReqType, read_graph};
 use crate::index::{IndexClient, select_prebuilt_wheel_for_target_with_cooldown};
+use crate::netrc::Netrc;
 use crate::patchops::apply_sdist_patches_in;
 use crate::plan::{
     Plan, PlanPackage, TargetSet, graph_key, read_plan, resolved_versions, verify_uv,
@@ -25,6 +27,7 @@ use crate::source::{
     DownloadedSource, SourceKind, SourceRequest, effective_source, index_supports_upload_time,
     is_localhost_index,
 };
+use crate::tag::{GITHUB_API_VERSION, GITHUB_API_VERSION_HEADER, github_token};
 use crate::unpack::unpack_archive;
 use crate::uv::{
     UV_CACHE_DIR, filtered_parent_env, index_args_with_cache, installed_versions, uv_env_for_python,
@@ -95,11 +98,115 @@ impl std::fmt::Display for DownloadFailure {
 impl std::error::Error for DownloadFailure {}
 
 /// Build the HTTP client artifact downloads share.
+///
+/// Redirects are followed by [`download_and_hash`] rather than the client, so
+/// a credential is re-evaluated per host and never forwarded to a redirect
+/// target on another host.
 fn download_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(crate::USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("building a download HTTP client cannot fail")
+}
+
+/// Hard cap on redirects for one download.
+const MAX_DOWNLOAD_REDIRECTS: usize = 5;
+
+/// Authentication bound to a download request's own URL host.
+///
+/// Every credential is scoped to the host it belongs to: the GitHub token goes
+/// only to the configured API host, and each netrc entry only to its own
+/// `machine` host. Because redirects are followed one hop at a time, a
+/// credential is never forwarded to a target on another host.
+#[derive(Clone, Default)]
+pub(crate) struct DownloadAuth {
+    /// GitHub API host allowed to receive `github_token`.
+    github_api_host: Option<String>,
+    /// Token sent to `github_api_host`.
+    github_token: Option<String>,
+    /// Netrc credentials, matched to each request URL's own host.
+    netrc: Option<Netrc>,
+}
+
+/// Print the configuration without the token.
+///
+/// The derived `Debug` would print the token in a panic payload or a log line,
+/// so it is always redacted.
+impl std::fmt::Debug for DownloadAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DownloadAuth")
+            .field("github_api_host", &self.github_api_host)
+            .field("github_token", &self.github_token.as_ref().map(|_| "***"))
+            .field("netrc", &self.netrc)
+            .finish()
+    }
+}
+
+impl DownloadAuth {
+    /// No authentication.
+    pub(crate) fn none() -> Self {
+        Self::default()
+    }
+
+    /// The GitHub token from the environment, bound to `api_host`.
+    pub(crate) fn github_from_env(api_host: String) -> Self {
+        Self {
+            github_api_host: Some(api_host),
+            github_token: github_token(),
+            netrc: None,
+        }
+    }
+
+    /// An explicit GitHub token bound to `api_host`, for tests.
+    #[cfg(test)]
+    pub(crate) fn github(api_host: String, token: String) -> Self {
+        Self {
+            github_api_host: Some(api_host),
+            github_token: Some(token),
+            netrc: None,
+        }
+    }
+
+    /// Netrc credentials, scoped to each request URL's own host.
+    pub(crate) fn netrc(netrc: Netrc) -> Self {
+        Self {
+            netrc: Some(netrc),
+            ..Self::default()
+        }
+    }
+}
+
+/// Attach the credentials `auth` allows for `url`'s host.
+fn attach_auth(
+    mut request: reqwest::RequestBuilder,
+    url: &str,
+    auth: &DownloadAuth,
+) -> reqwest::RequestBuilder {
+    let Some(host) = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+    else {
+        return request;
+    };
+    if let (Some(api_host), Some(token)) = (
+        auth.github_api_host.as_deref(),
+        auth.github_token.as_deref(),
+    ) && host.eq_ignore_ascii_case(api_host)
+    {
+        request = request
+            .bearer_auth(token)
+            .header(GITHUB_API_VERSION_HEADER, GITHUB_API_VERSION);
+    }
+    if let Some((login, password)) = auth
+        .netrc
+        .as_ref()
+        .and_then(|netrc| netrc.credentials(&host))
+    {
+        request = request.basic_auth(login, Some(password));
+    }
+    request
 }
 
 /// Download `url` to `dest`, verifying its SHA-256 digest.
@@ -126,8 +233,17 @@ pub async fn download_with_digest(
 /// has no published digest to verify against. The observed SHA-256 is logged
 /// so the download can still be audited.
 pub async fn download_unverified(url: &str, dest: &Path) -> Result<PathBuf> {
+    download_unverified_with_auth(url, dest, &DownloadAuth::none()).await
+}
+
+/// [`download_unverified`] with an explicit, host-scoped authentication policy.
+async fn download_unverified_with_auth(
+    url: &str,
+    dest: &Path,
+    auth: &DownloadAuth,
+) -> Result<PathBuf> {
     let client = download_client();
-    let digest = download_and_hash(&client, url, dest).await?;
+    let digest = download_and_hash(&client, url, dest, auth).await?;
     eprintln!("downloaded {url} (sha256 {digest})");
     Ok(dest.to_path_buf())
 }
@@ -143,8 +259,18 @@ pub async fn download_checked(
     expected_sha256: &str,
     dest: &Path,
 ) -> std::result::Result<PathBuf, DownloadFailure> {
+    download_checked_with_auth(url, expected_sha256, dest, &DownloadAuth::none()).await
+}
+
+/// [`download_checked`] with an explicit, host-scoped authentication policy.
+pub(crate) async fn download_checked_with_auth(
+    url: &str,
+    expected_sha256: &str,
+    dest: &Path,
+    auth: &DownloadAuth,
+) -> std::result::Result<PathBuf, DownloadFailure> {
     let client = download_client();
-    match download_and_hash(&client, url, dest).await {
+    match download_and_hash(&client, url, dest, auth).await {
         Ok(actual) if actual.eq_ignore_ascii_case(expected_sha256) => Ok(dest.to_path_buf()),
         Ok(actual) => {
             remove_partial(dest).await;
@@ -161,19 +287,52 @@ pub async fn download_checked(
 }
 
 /// Stream `url` into `dest` and return the hex-encoded digest of its content.
-async fn download_and_hash(client: &reqwest::Client, url: &str, dest: &Path) -> Result<String> {
+///
+/// Redirects are followed one hop at a time so [`attach_auth`] re-evaluates
+/// the host on every request and a credential never crosses to another host.
+async fn download_and_hash(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    auth: &DownloadAuth,
+) -> Result<String> {
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .with_context(|| format!("creating directory {}", parent.display()))?;
     }
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .with_context(|| format!("requesting {url}"))?
-        .error_for_status()
-        .with_context(|| format!("requesting {url}"))?;
+    let mut current = url.to_owned();
+    let mut redirects = 0;
+    let mut response = loop {
+        let request = attach_auth(client.get(&current), &current, auth);
+        let response = request
+            .send()
+            .await
+            .with_context(|| format!("requesting {current}"))?;
+        if response.status().is_redirection() {
+            ensure!(
+                redirects < MAX_DOWNLOAD_REDIRECTS,
+                "downloading {url} exceeded {MAX_DOWNLOAD_REDIRECTS} redirects"
+            );
+            let location = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .with_context(|| {
+                    format!("the redirect from {current} carries no usable Location header")
+                })?;
+            current = reqwest::Url::parse(&current)
+                .with_context(|| format!("parsing {current}"))?
+                .join(location)
+                .with_context(|| format!("resolving the redirect location `{location}`"))?
+                .to_string();
+            redirects += 1;
+            continue;
+        }
+        break response
+            .error_for_status()
+            .with_context(|| format!("requesting {current}"))?;
+    };
     let mut file = tokio::fs::File::create(dest)
         .await
         .with_context(|| format!("creating {}", dest.display()))?;
@@ -181,7 +340,7 @@ async fn download_and_hash(client: &reqwest::Client, url: &str, dest: &Path) -> 
     while let Some(chunk) = response
         .chunk()
         .await
-        .with_context(|| format!("downloading {url}"))?
+        .with_context(|| format!("downloading {current}"))?
     {
         hasher.update(&chunk);
         file.write_all(&chunk)
@@ -558,7 +717,16 @@ async fn stage_tag_archive(
         "the tag archive destination `{file_name}` must be a plain file name"
     );
     let archive = work_dir.join(SDISTS_DIR).join(&file_name);
-    download_unverified(&package.sdist_url, &archive).await?;
+    // A GitHub tag archive comes from the API host and may need the token. The
+    // auth policy is bound to that host, so a redirect to codeload or anywhere
+    // else is fetched without it. GitLab archives carry no token.
+    let auth = source
+        .github_api_host
+        .as_deref()
+        .map_or_else(DownloadAuth::none, |api_host| {
+            DownloadAuth::github_from_env(api_host.to_owned())
+        });
+    download_unverified_with_auth(&package.sdist_url, &archive, &auth).await?;
     let observed_sha256 = provenance::hash_file(&archive)?;
     unpack_into_source(work_dir, &archive, source_dir, id)?;
     Ok(DownloadedSource {
@@ -1167,6 +1335,136 @@ fn pip_install_command(
 mod tests {
     use super::*;
     use crate::config::IndexConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Serve one canned response on `bind`, returning the base URL and the
+    /// captured request head.
+    async fn serve_once_response(
+        bind: &str,
+        status: &'static str,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> (String, tokio::sync::oneshot::Receiver<String>) {
+        let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            loop {
+                match socket.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        request.extend_from_slice(&buffer[..read]);
+                        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = sender.send(String::from_utf8_lossy(&request).into_owned());
+            let mut head = format!("HTTP/1.1 {status}\r\n");
+            for (name, value) in headers {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
+            head.push_str(&format!(
+                "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            ));
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&body).await;
+            let _ = socket.shutdown().await;
+        });
+        (format!("http://{address}"), receiver)
+    }
+
+    /// Whether the request head carries `name: value` (name case-insensitive).
+    fn has_header(head: &str, name: &str, value: &str) -> bool {
+        head.lines().any(|line| {
+            let Some((key, rest)) = line.split_once(':') else {
+                return false;
+            };
+            key.eq_ignore_ascii_case(name) && rest.trim() == value
+        })
+    }
+
+    #[tokio::test]
+    async fn test_github_authenticated_download_sends_the_token_to_the_api_host() {
+        // Arrange: a tarball served by the configured GitHub API host.
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("archive.tar.gz");
+        let body = b"archive bytes".to_vec();
+        let (base, request) =
+            serve_once_response("127.0.0.1:0", "200 OK", Vec::new(), body.clone()).await;
+        let api_host = reqwest::Url::parse(&base)
+            .unwrap()
+            .host_str()
+            .unwrap()
+            .to_owned();
+        let auth = DownloadAuth::github(api_host, "gh-secret".to_owned());
+
+        // Act
+        download_unverified_with_auth(&format!("{base}/tarball"), &dest, &auth)
+            .await
+            .unwrap();
+        let head = request.await.unwrap().to_ascii_lowercase();
+
+        // Assert: the token and API version go to the API host.
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), body);
+        assert!(
+            head.contains("authorization: bearer gh-secret"),
+            "the tarball download must carry the token, got:\n{head}"
+        );
+        assert!(
+            head.contains("x-github-api-version: 2022-11-28"),
+            "the tarball download must carry the API version, got:\n{head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_github_authenticated_download_drops_the_token_on_a_foreign_redirect() {
+        // Arrange: the API host redirects the tarball download to a different
+        // local host, which must never see the token.
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("archive.tar.gz");
+        let body = b"archive bytes".to_vec();
+        let (target, target_request) =
+            serve_once_response("127.0.0.2:0", "200 OK", Vec::new(), body.clone()).await;
+        let (redirect, redirect_request) = serve_once_response(
+            "127.0.0.1:0",
+            "302 Found",
+            vec![("Location".to_owned(), format!("{target}/archive.tar.gz"))],
+            Vec::new(),
+        )
+        .await;
+        let api_host = reqwest::Url::parse(&redirect)
+            .unwrap()
+            .host_str()
+            .unwrap()
+            .to_owned();
+        let auth = DownloadAuth::github(api_host, "gh-secret".to_owned());
+
+        // Act
+        download_unverified_with_auth(&format!("{redirect}/tarball"), &dest, &auth)
+            .await
+            .unwrap();
+
+        // Assert: the redirect followed, but the second host saw no token.
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), body);
+        let first = redirect_request.await.unwrap();
+        let second = target_request.await.unwrap();
+        assert!(
+            has_header(&first, "authorization", "Bearer gh-secret"),
+            "the API host must receive the token, got:\n{first}"
+        );
+        assert!(
+            !has_header(&second, "authorization", "Bearer gh-secret"),
+            "a redirect target on another host must never receive the token, got:\n{second}"
+        );
+    }
 
     fn arguments(command: &tokio::process::Command) -> Vec<String> {
         command
@@ -1210,6 +1508,7 @@ mod tests {
             git_project_url: Some("https://github.com/org/repo".to_owned()),
             unverified_download: false,
             download_host: None,
+            github_api_host: None,
         };
         let downloaded = DownloadedSource {
             path: PathBuf::from("/work/sources/demo-1.0.0"),

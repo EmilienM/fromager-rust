@@ -62,6 +62,8 @@ pub struct MockServer {
     pub url: String,
     /// Request lines received so far, such as `GET /path HTTP/1.1`.
     pub requests: Arc<Mutex<Vec<String>>>,
+    /// Full request heads received so far, headers included.
+    pub raw_requests: Arc<Mutex<Vec<String>>>,
 }
 
 /// Start a server on an ephemeral port. `build` receives the base URL so it can
@@ -86,6 +88,8 @@ where
     let responses = build(&url);
     let requests = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&requests);
+    let raw_requests = Arc::new(Mutex::new(Vec::new()));
+    let raw_recorded = Arc::clone(&raw_requests);
     tokio::spawn(async move {
         let mut queue: VecDeque<MockResponse> = responses.into();
         while let Ok((mut socket, _)) = listener.accept().await {
@@ -102,12 +106,10 @@ where
                     }
                 }
             }
-            let line = String::from_utf8_lossy(&request)
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_owned();
+            let head = String::from_utf8_lossy(&request).into_owned();
+            let line = head.lines().next().unwrap_or_default().to_owned();
             recorded.lock().unwrap().push(line);
+            raw_recorded.lock().unwrap().push(head);
             let Some(response) = queue.pop_front() else {
                 break;
             };
@@ -128,7 +130,11 @@ where
             let _ = socket.shutdown().await;
         }
     });
-    MockServer { url, requests }
+    MockServer {
+        url,
+        requests,
+        raw_requests,
+    }
 }
 
 /// The reason phrase for a status code.

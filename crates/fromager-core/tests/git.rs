@@ -163,6 +163,7 @@ async fn test_stage_source_refuses_a_git_url_that_disagrees_with_the_settings() 
         git_project_url: Some("https://github.com/other/repo".to_owned()),
         unverified_download: false,
         download_host: None,
+        github_api_host: None,
     };
 
     // Act
@@ -192,6 +193,7 @@ async fn test_stage_source_checks_out_the_git_url_from_the_plan() {
         git_project_url: Some(project_url),
         unverified_download: false,
         download_host: None,
+        github_api_host: None,
     };
     let source_dir = dir.path().join("source");
 

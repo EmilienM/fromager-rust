@@ -885,6 +885,12 @@ pub struct SourceRequest {
     /// exact URL instead (see [`download_url`](Self::download_url)); this field
     /// stays `None` there.
     pub download_host: Option<String>,
+    /// GitHub API host whose tarball download may carry the GitHub token.
+    ///
+    /// Set only for `github-tag-download`. The token is sent to this exact host
+    /// and never to a redirect target on another host. Every other provider
+    /// leaves it `None`, so a GitLab or URL-template download never sees it.
+    pub github_api_host: Option<String>,
 }
 
 impl SourceRequest {
@@ -921,10 +927,14 @@ impl SourceRequest {
                 | SourceResolver::GithubTagDownload { .. }
                 | SourceResolver::GitlabTagDownload { .. }
         );
-        let download_host = match &source {
+        let github_api_host = match &source {
             SourceResolver::GithubTagDownload { api_url, .. } => {
                 Some(http_host(api_url.as_deref().unwrap_or(DEFAULT_GITHUB_API))?.to_owned())
             }
+            _ => None,
+        };
+        let download_host = match &source {
+            SourceResolver::GithubTagDownload { .. } => github_api_host.clone(),
             SourceResolver::GitlabTagDownload { project_url, .. } => {
                 Some(ProjectUrl::parse(project_url)?.host().to_owned())
             }
@@ -938,6 +948,7 @@ impl SourceRequest {
             git_project_url: source.project_url().map(str::to_owned),
             unverified_download,
             download_host,
+            github_api_host,
         })
     }
 }
