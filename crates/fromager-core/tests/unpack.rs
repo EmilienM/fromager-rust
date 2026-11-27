@@ -18,6 +18,7 @@ fn fixture(name: &str) -> PathBuf {
 enum TarEntry<'a> {
     File(&'a str, &'a [u8]),
     Symlink(&'a str, &'a str),
+    GlobalHeader(&'a str, &'a [u8]),
 }
 
 fn write_tar_gz(archive: &Path, entries: &[TarEntry<'_>]) {
@@ -42,6 +43,15 @@ fn write_tar_gz(archive: &Path, entries: &[TarEntry<'_>]) {
                 header.set_cksum();
                 builder
                     .append_data(&mut header, *name, io::empty())
+                    .unwrap();
+            }
+            TarEntry::GlobalHeader(name, data) => {
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_entry_type(tar::EntryType::XGlobalHeader);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, *name, io::Cursor::new(*data))
                     .unwrap();
             }
         }
@@ -80,6 +90,29 @@ fn test_unpack_tar_gz() {
         "unpack_archive must return the archive's top-level directory"
     );
     assert!(root.join("MODULE.txt").is_file());
+}
+
+#[test]
+fn test_unpack_skips_a_pax_global_header() {
+    // Arrange: GitHub tag archives start with a pax global header entry.
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("tag.tar.gz");
+    let dest = dir.path().join("unpacked");
+    write_tar_gz(
+        &archive,
+        &[
+            TarEntry::GlobalHeader("pax_global_header", b"26 comment=from-git\n"),
+            TarEntry::File("sample-1.0.0/README", b"readme"),
+        ],
+    );
+
+    // Act
+    let root = unpack_archive(&archive, &dest).unwrap();
+
+    // Assert: the header is metadata, so only the archive root is extracted.
+    assert_eq!(root, dest.canonicalize().unwrap().join("sample-1.0.0"));
+    assert!(!root.join("pax_global_header").exists());
+    assert_eq!(fs::read(root.join("README")).unwrap(), b"readme");
 }
 
 #[test]

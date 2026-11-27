@@ -58,6 +58,42 @@ async fn serve_bytes(bytes: Vec<u8>) -> String {
     format!("{}/sample-1.0.0.tar.gz", serve_base(bytes).await)
 }
 
+/// Serve `bytes` once and return the base URL plus the request head.
+async fn serve_capturing_headers(
+    bytes: Vec<u8>,
+) -> (String, tokio::sync::oneshot::Receiver<String>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            match socket.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    request.extend_from_slice(&buffer[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = sender.send(String::from_utf8_lossy(&request).into_owned());
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        );
+        let _ = socket.write_all(header.as_bytes()).await;
+        let _ = socket.write_all(&bytes).await;
+        let _ = socket.shutdown().await;
+    });
+    (format!("http://{address}"), receiver)
+}
+
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/sdists")
@@ -92,6 +128,28 @@ async fn test_download_digest_mismatch() {
     assert!(
         !dest.exists(),
         "a rejected download must not leave a partial file"
+    );
+}
+
+#[tokio::test]
+async fn test_download_sends_a_user_agent() {
+    // Arrange: a server that records the request head.
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("sample-1.0.0.tar.gz");
+    let served = b"payload".to_vec();
+    let digest = sha256_hex(&served);
+    let (base, request) = serve_capturing_headers(served).await;
+
+    // Act
+    download_with_digest(&format!("{base}/sample-1.0.0.tar.gz"), &digest, &dest)
+        .await
+        .unwrap();
+    let head = request.await.unwrap().to_ascii_lowercase();
+
+    // Assert: the GitHub API rejects a download that carries no User-Agent.
+    assert!(
+        head.contains("user-agent: fromager/"),
+        "downloads must send a User-Agent, got:\n{head}"
     );
 }
 

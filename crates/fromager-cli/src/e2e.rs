@@ -37,6 +37,23 @@ mod tests {
         "fromager-build-backend-requirements.txt",
         "fromager-build-sdist-requirements.txt",
     ];
+    /// stevedore release built from its GitHub tag archive.
+    const GITHUB_PIN: &str = "stevedore==5.4.1";
+    /// Tag whose archive the GitHub provider downloads.
+    const GITHUB_TAG: &str = "5.4.1";
+    /// Repository behind the tag-download e2e.
+    const GITHUB_PROJECT_URL: &str = "https://github.com/python-wheel-build/stevedore-test-repo";
+    /// Prefix of the GitHub tag archive URL the build order records.
+    const GITHUB_TARBALL_PREFIX: &str =
+        "https://api.github.com/repos/python-wheel-build/stevedore-test-repo/tarball/";
+    /// Wheel built from the tag archive, carrying build tag 0.
+    const GITHUB_WHEEL: &str = "stevedore-5.4.1-0-py3-none-any.whl";
+    /// `.dist-info` directory of the built stevedore wheel.
+    const GITHUB_DIST_INFO: &str = "stevedore-5.4.1.dist-info";
+    /// Upstream flit_core wheel the prebuilt e2e adopts unchanged.
+    const PREBUILT_WHEEL: &str = "flit_core-4.2.0-py3-none-any.whl";
+    /// A release-age cooldown longer than any flit_core release's age.
+    const COOLDOWN_DAYS: &str = "3650";
 
     /// Locate the `fromager` binary built alongside the test harness.
     fn fromager_binary() -> PathBuf {
@@ -192,6 +209,87 @@ mod tests {
         assert!(
             contents.contains("directory = \"vendor\""),
             "the cargo config must point at the vendor directory, got:\n{contents}"
+        );
+    }
+
+    /// Write `<root>/settings/<package>.yaml` and return the settings directory.
+    ///
+    /// The file name is the canonical package name, matching
+    /// `load_package_settings`.
+    fn package_settings_dir(root: &Path, package: &str, contents: &str) -> PathBuf {
+        let dir = root.join("settings");
+        fs::create_dir_all(&dir).expect("creating the package settings directory");
+        fs::write(dir.join(format!("{package}.yaml")), contents)
+            .expect("writing the package settings file");
+        dir
+    }
+
+    /// Read a JSON document, naming the path when it is missing or invalid.
+    fn read_json(path: &Path) -> serde_json::Value {
+        let contents = fs::read_to_string(path)
+            .unwrap_or_else(|err| panic!("reading {}: {err}", path.display()));
+        serde_json::from_str(&contents)
+            .unwrap_or_else(|err| panic!("parsing {}: {err}", path.display()))
+    }
+
+    /// The single build-order entry recorded for `dist`.
+    fn build_order_entry(artifact_dir: &Path, dist: &str) -> serde_json::Value {
+        let entries = read_json(&artifact_dir.join("build-order.json"));
+        let entries = entries
+            .as_array()
+            .expect("build-order.json must be an array");
+        let mut matching = entries.iter().filter(|entry| entry["dist"] == dist);
+        let entry = matching
+            .next()
+            .unwrap_or_else(|| panic!("build-order.json must hold an entry for {dist}"))
+            .clone();
+        assert!(
+            matching.next().is_none(),
+            "build-order.json must hold exactly one entry for {dist}"
+        );
+        entry
+    }
+
+    /// The entry names of a wheel archive.
+    fn wheel_entries(wheel: &Path) -> Vec<String> {
+        let archive = zip::ZipArchive::new(fs::File::open(wheel).unwrap())
+            .expect("the wheel must be a valid zip");
+        archive
+            .file_names()
+            .filter_map(Result::ok)
+            .map(|name| name.into_owned())
+            .collect()
+    }
+
+    /// Assert that the built wheel `name` carries `entry` and the four
+    /// fromager metadata files in `dist_info`.
+    fn assert_built_wheel(artifact_dir: &Path, name: &str, dist_info: &str, entry: &str) {
+        let wheel = artifact_dir.join(name);
+        assert!(wheel.is_file(), "missing artifact {}", wheel.display());
+        let names = wheel_entries(&wheel);
+        assert!(
+            names.iter().any(|name| name == entry),
+            "{name} must contain {entry}"
+        );
+        for metadata in FROMAGER_METADATA {
+            let expected = format!("{dist_info}/{metadata}");
+            assert!(
+                names.iter().any(|name| name == &expected),
+                "{name} must contain {expected}"
+            );
+        }
+    }
+
+    /// Assert that the root graph node holds `key` as a top-level pin.
+    fn assert_toplevel_edge(graph: &serde_json::Value, key: &str) {
+        let edges = graph[""]["edges"]
+            .as_array()
+            .expect("graph.json must hold a root node with edges");
+        assert!(
+            edges
+                .iter()
+                .any(|edge| edge["key"] == key && edge["req_type"] == "toplevel"),
+            "the root must connect to {key} as a top-level pin: {edges:?}"
         );
     }
 
@@ -446,5 +544,197 @@ mod tests {
         .unwrap();
         assert_eq!(graph["flit-core==4.2.0"]["canonicalized_name"], "flit-core");
         assert_eq!(graph["flit-core==4.2.0"]["version"], "4.2.0");
+    }
+
+    #[test]
+    fn test_e2e_github_tag_download() {
+        // Arrange: route stevedore through the GitHub tag-download provider.
+        // The pbr backend derives its version from git metadata, which a tag
+        // archive does not carry, so the package env supplies PBR_VERSION.
+        let root = TempDir::new().unwrap();
+        let settings = package_settings_dir(
+            root.path(),
+            "stevedore",
+            &format!(
+                "source:\n  provider: github-tag-download\n  project_url: {GITHUB_PROJECT_URL}\nenv:\n  PBR_VERSION: \"{GITHUB_TAG}\"\n"
+            ),
+        );
+        let work = root.path().join("work");
+        let artifact = root.path().join("artifact");
+        let work_arg = work.display().to_string();
+        let artifact_arg = artifact.display().to_string();
+        let settings_arg = settings.display().to_string();
+
+        // Act: plan resolves the pin against the repository's tags, prepare
+        // downloads its archive, and build produces the wheel.
+        let output = run_cli(
+            root.path(),
+            &[
+                "run",
+                "--settings-dir",
+                &settings_arg,
+                "--work-dir",
+                &work_arg,
+                "--artifact-dir",
+                &artifact_arg,
+                GITHUB_PIN,
+            ],
+            "run.log",
+        );
+
+        // Assert: the wheel carries build tag 0 and the embedded metadata.
+        assert_success(&output, root.path(), "run.log");
+        assert_built_wheel(
+            &artifact,
+            GITHUB_WHEEL,
+            GITHUB_DIST_INFO,
+            "stevedore/__init__.py",
+        );
+
+        // Assert: the build order records the tag archive as the source.
+        let entry = build_order_entry(&artifact, "stevedore");
+        assert_eq!(entry["version"], GITHUB_TAG);
+        assert_eq!(entry["prebuilt"], false);
+        let source_url = entry["source_url"].as_str().expect("a source URL");
+        assert!(
+            source_url.starts_with(GITHUB_TARBALL_PREFIX) && source_url.ends_with(GITHUB_TAG),
+            "the build order must record the tag archive, got {source_url}"
+        );
+
+        // Assert: the graph closes over the single top-level pin.
+        let graph = read_json(&work.join("graph.json"));
+        assert_eq!(graph["stevedore==5.4.1"]["canonicalized_name"], "stevedore");
+        assert_eq!(graph["stevedore==5.4.1"]["version"], "5.4.1");
+        assert_toplevel_edge(&graph, "stevedore==5.4.1");
+    }
+
+    #[test]
+    fn test_e2e_prebuilt() {
+        // Arrange: flit_core resolves and stages as a published wheel.
+        let root = TempDir::new().unwrap();
+        let settings = package_settings_dir(
+            root.path(),
+            "flit-core",
+            "source:\n  provider: pypi-prebuilt\n",
+        );
+        let work = root.path().join("work");
+        let artifact = root.path().join("artifact");
+        let work_arg = work.display().to_string();
+        let artifact_arg = artifact.display().to_string();
+        let settings_arg = settings.display().to_string();
+
+        // Act: the pipeline adopts the wheel instead of building it.
+        let output = run_cli(
+            root.path(),
+            &[
+                "run",
+                "--settings-dir",
+                &settings_arg,
+                "--work-dir",
+                &work_arg,
+                "--artifact-dir",
+                &artifact_arg,
+                PIN,
+            ],
+            "run.log",
+        );
+        assert_success(&output, root.path(), "run.log");
+
+        // Assert: the upstream wheel lands in the artifact directory untouched,
+        // so an adopted wheel carries no fromager build metadata.
+        let wheel = artifact.join(PREBUILT_WHEEL);
+        assert!(wheel.is_file(), "missing artifact {}", wheel.display());
+        let names = wheel_entries(&wheel);
+        for metadata in FROMAGER_METADATA {
+            assert!(
+                !names.iter().any(|name| name.ends_with(metadata)),
+                "an adopted wheel must not carry {metadata}: {names:?}"
+            );
+        }
+
+        // Assert: the build order records the adoption and the upstream URL.
+        let entry = build_order_entry(&artifact, "flit-core");
+        assert_eq!(entry["version"], "4.2.0");
+        assert_eq!(entry["prebuilt"], true);
+        assert_eq!(entry["reused"], true);
+        assert_eq!(entry["source_url_type"], "prebuilt");
+        assert_eq!(entry["artifact_sha256"], sha256(&wheel).as_str());
+        let source_url = entry["source_url"].as_str().expect("a source URL");
+        assert!(
+            source_url.starts_with("https://files.pythonhosted.org/"),
+            "the build order must record PyPI's wheel URL, got {source_url}"
+        );
+
+        // Assert: no source tree was downloaded or unpacked.
+        let sources = work.join("sources");
+        let unpacked = fs::read_dir(&sources).map_or(0, |entries| entries.count());
+        assert_eq!(
+            unpacked, 0,
+            "a prebuilt package must not unpack a source tree"
+        );
+
+        // Assert: the graph marks the node prebuilt and roots it at the pin.
+        let graph = read_json(&work.join("graph.json"));
+        assert_eq!(graph["flit-core==4.2.0"]["pre_built"], true);
+        assert_eq!(graph["flit-core==4.2.0"]["version"], "4.2.0");
+        assert_toplevel_edge(&graph, "flit-core==4.2.0");
+    }
+
+    #[test]
+    fn test_e2e_cooldown() {
+        // Arrange: a cooldown longer than any flit_core release's age.
+        let root = TempDir::new().unwrap();
+
+        // Act: the audit view applies the cooldown to the index's candidates.
+        let output = run_cli(
+            root.path(),
+            &[
+                "--min-release-age",
+                COOLDOWN_DAYS,
+                "package",
+                "list-versions",
+                "--format",
+                "json",
+                "flit-core",
+            ],
+            "list-versions.log",
+        );
+        assert_success(&output, root.path(), "list-versions.log");
+
+        // Assert: the recent release is blocked on the non-exempt path.
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&output.stdout).expect("list-versions prints JSON");
+        let blocked = rows
+            .iter()
+            .find(|row| row["version"] == "4.2.0")
+            .expect("flit_core 4.2.0 must be listed");
+        assert_eq!(
+            blocked["cooldown"], "blocked",
+            "a ten-year cooldown must block flit_core 4.2.0"
+        );
+
+        // Act: the same release as a top-level exact pin is exempt.
+        let work = root.path().join("work");
+        let artifact = root.path().join("artifact");
+        let work_arg = work.display().to_string();
+        let artifact_arg = artifact.display().to_string();
+        let output = run_cli(
+            root.path(),
+            &[
+                "--min-release-age",
+                COOLDOWN_DAYS,
+                "run",
+                "--work-dir",
+                &work_arg,
+                "--artifact-dir",
+                &artifact_arg,
+                PIN,
+            ],
+            "run.log",
+        );
+
+        // Assert: the exempt pin builds normally.
+        assert_success(&output, root.path(), "run.log");
+        assert_flit_core_artifact(&artifact);
     }
 }

@@ -91,6 +91,20 @@ impl std::fmt::Display for DownloadFailure {
 
 impl std::error::Error for DownloadFailure {}
 
+/// `User-Agent` sent with every artifact download.
+///
+/// The GitHub API rejects a request that carries no `User-Agent`, and a
+/// `github-tag-download` source downloads its archive through these clients.
+const DOWNLOAD_USER_AGENT: &str = concat!("fromager/", env!("CARGO_PKG_VERSION"));
+
+/// Build the HTTP client artifact downloads share.
+fn download_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(DOWNLOAD_USER_AGENT)
+        .build()
+        .expect("building a download HTTP client cannot fail")
+}
+
 /// Download `url` to `dest`, verifying its SHA-256 digest.
 ///
 /// The digest is computed while streaming. A mismatch removes the partially
@@ -115,7 +129,7 @@ pub async fn download_with_digest(
 /// has no published digest to verify against. The observed SHA-256 is logged
 /// so the download can still be audited.
 pub async fn download_unverified(url: &str, dest: &Path) -> Result<PathBuf> {
-    let client = reqwest::Client::new();
+    let client = download_client();
     let digest = download_and_hash(&client, url, dest).await?;
     eprintln!("downloaded {url} (sha256 {digest})");
     Ok(dest.to_path_buf())
@@ -132,7 +146,7 @@ pub async fn download_checked(
     expected_sha256: &str,
     dest: &Path,
 ) -> std::result::Result<PathBuf, DownloadFailure> {
-    let client = reqwest::Client::new();
+    let client = download_client();
     match download_and_hash(&client, url, dest).await {
         Ok(actual) if actual.eq_ignore_ascii_case(expected_sha256) => Ok(dest.to_path_buf()),
         Ok(actual) => {

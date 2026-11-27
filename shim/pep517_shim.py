@@ -46,11 +46,16 @@ DEFAULT_BACKEND = "setuptools.build_meta:__legacy__"
 def load_backend(source_dir: str) -> Any:
     """Load the PEP 517 backend declared in ``source_dir/pyproject.toml``.
 
-    ``backend-path`` entries are resolved relative to the source tree, which the
-    shim has already changed into, and prepended to ``sys.path``.
+    A source tree without a ``pyproject.toml`` is a legacy setuptools project
+    and uses ``DEFAULT_BACKEND``. ``backend-path`` entries are resolved
+    relative to the source tree, which the shim has already changed into, and
+    prepended to ``sys.path``.
     """
-    with open(os.path.join(source_dir, "pyproject.toml"), "rb") as fh:
-        build_system = tomllib.load(fh).get("build-system", {})
+    build_system = {}
+    pyproject = os.path.join(source_dir, "pyproject.toml")
+    if os.path.exists(pyproject):
+        with open(pyproject, "rb") as fh:
+            build_system = tomllib.load(fh).get("build-system", {})
     backend_spec = build_system.get("build-backend", DEFAULT_BACKEND)
     backend_paths = build_system.get("backend-path", [])
     sys.path[0:0] = [os.path.abspath(entry) for entry in backend_paths]

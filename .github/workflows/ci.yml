@@ -59,7 +59,7 @@ jobs:
           else
             echo "containerfiles=false" >> "$GITHUB_OUTPUT"
           fi
-          if git diff --name-only "origin/${{ github.base_ref }}" HEAD | grep -Eq '^(crates/fromager-core/src/(build|prepare|vendor|wheel)\.rs|shim/)'; then
+          if git diff --name-only "origin/${{ github.base_ref }}" HEAD | grep -Eq '^(crates/fromager-core/src/(build|prepare|vendor|wheel|tag|source|cooldown)\.rs|crates/fromager-cli/src/e2e\.rs|shim/)'; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"
@@ -80,7 +80,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v10.4.0
-      - run: cargo test -p fromager-cli --features e2e -- --skip test_e2e_maturin
+      - run: cargo test -p fromager-cli --features e2e -- --skip test_e2e_maturin --skip test_e2e_github_tag_download --skip test_e2e_prebuilt --skip test_e2e_cooldown
 
   rust-e2e:
     name: rust-e2e
@@ -97,6 +97,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v10.4.0
       - run: cargo test -p fromager-cli --features e2e test_e2e_maturin -- --test-threads=1
+      - run: cargo test -p fromager-cli --features e2e test_e2e_ -- --skip test_e2e_maturin --skip test_e2e_flit_core --skip test_e2e_flit_core_offline_build --skip test_e2e_fnd_bootstrap_flit_core
 
   builder-image:
     name: builder-image

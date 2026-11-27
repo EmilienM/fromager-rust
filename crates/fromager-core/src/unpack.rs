@@ -73,6 +73,12 @@ fn unpack_tar(archive: &Path, dest: &Path, gzip: bool) -> Result<()> {
     {
         let mut entry =
             entry.with_context(|| format!("reading an entry of {}", archive.display()))?;
+        // A pax global header is metadata for the entries that follow, not a
+        // file. GitHub's tag archives carry one, and the tar reader applies
+        // local pax extensions itself.
+        if entry.header().entry_type() == EntryType::XGlobalHeader {
+            continue;
+        }
         let path = entry
             .path()
             .with_context(|| format!("reading an entry path of {}", archive.display()))?
