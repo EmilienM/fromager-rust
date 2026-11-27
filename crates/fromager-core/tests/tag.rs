@@ -433,8 +433,9 @@ fn has_header(raw: &str, name: &str, value: Option<&str>) -> bool {
 }
 
 #[tokio::test]
-async fn test_github_requests_carry_the_configured_token() {
-    // Arrange: a GitHub API mock and a lister with an explicit token.
+async fn test_github_requests_carry_the_required_headers_but_no_token_over_http() {
+    // Arrange: a GitHub API mock (plain http, as every local mock is) and a
+    // lister with an explicit token.
     let server = support::serve(|_| vec![MockResponse::json("[]")]).await;
     let host = TagHost::github("https://github.com/org/repo", Some(&server.url)).unwrap();
     let lister = TagLister::with_token(host, r"^(v?\d.*)$", Some("gh-secret".to_owned())).unwrap();
@@ -442,13 +443,16 @@ async fn test_github_requests_carry_the_configured_token() {
     // Act
     lister.candidates().await.unwrap();
 
-    // Assert: the API request carries the bearer token, GitHub's API version,
-    // and a User-Agent, none of which are secrets.
+    // Assert: the API request carries GitHub's API version and a User-Agent
+    // (neither is a secret), but never the token over plain http — the token
+    // is https-only. The positive bearer case over https is covered by the
+    // `token_applies` predicate test and the `attach_auth` unit test, which
+    // build requests without a live server.
     let raw = server.raw_requests.lock().unwrap().clone();
     assert_eq!(raw.len(), 1);
     assert!(
-        has_header(&raw[0], "authorization", Some("Bearer gh-secret")),
-        "the token must be sent as a bearer header, got:\n{}",
+        !has_header(&raw[0], "authorization", None),
+        "the token must never ride a plain http request, got:\n{}",
         raw[0]
     );
     assert!(
@@ -513,8 +517,9 @@ async fn test_gitlab_requests_never_carry_the_github_token() {
 
 #[tokio::test]
 async fn test_github_token_is_not_resent_to_a_redirect_target() {
-    // Arrange: the API host redirects to a different local host. The token
-    // must not follow the redirect, because the destination is another host.
+    // Arrange: the API host redirects to a different local host. Both are
+    // plain http, so the https-only token rule already keeps the token off
+    // both requests; the redirect must still be followed.
     let target = support::serve_on("127.0.0.2:0", |_| {
         vec![MockResponse::json(
             r#"[{"name":"v1.0.0","commit":{"sha":"aaa"}}]"#,
@@ -538,15 +543,15 @@ async fn test_github_token_is_not_resent_to_a_redirect_target() {
     // Act: the listing must still succeed through the redirect.
     let candidates = lister.candidates().await.unwrap();
 
-    // Assert: the API host saw the token, the redirect target did not.
+    // Assert: neither the API host nor the redirect target sees the token.
     assert_eq!(candidates.len(), 1);
     let first = redirect.raw_requests.lock().unwrap().clone();
     let second = target.raw_requests.lock().unwrap().clone();
     assert_eq!(first.len(), 1);
     assert_eq!(second.len(), 1);
     assert!(
-        has_header(&first[0], "authorization", Some("Bearer gh-secret")),
-        "the API host must receive the token, got:\n{}",
+        !has_header(&first[0], "authorization", None),
+        "the token must never ride a plain http request, got:\n{}",
         first[0]
     );
     assert!(

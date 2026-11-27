@@ -180,9 +180,12 @@ impl DownloadAuth {
 
 /// Attach the credentials `auth` allows for `url`'s host.
 ///
-/// Credentials are attached only over https, so a redirect that downgrades a
-/// same-host request to plain http never receives the GitHub token or netrc
-/// basic auth.
+/// The GitHub token is attached only over https, so a redirect that downgrades
+/// a same-host request to plain http never receives it. Netrc basic auth is
+/// also https-only, with one exception: plain http is allowed for loopback
+/// hosts (`localhost`, 127.0.0.0/8, ::1), which never leave the machine and
+/// are how local cache/index servers authenticate in development and test
+/// setups.
 fn attach_auth(
     mut request: reqwest::RequestBuilder,
     url: &str,
@@ -191,16 +194,20 @@ fn attach_auth(
     let Some(parsed) = reqwest::Url::parse(url).ok() else {
         return request;
     };
-    if parsed.scheme() != "https" {
+    let https = parsed.scheme() == "https";
+    let loopback = url_host_is_loopback(&parsed);
+    if !https && !loopback {
         return request;
     }
     let Some(host) = parsed.host_str().map(str::to_owned) else {
         return request;
     };
-    if let (Some(api_host), Some(token)) = (
-        auth.github_api_host.as_deref(),
-        auth.github_token.as_deref(),
-    ) && host.eq_ignore_ascii_case(api_host)
+    if https
+        && let (Some(api_host), Some(token)) = (
+            auth.github_api_host.as_deref(),
+            auth.github_token.as_deref(),
+        )
+        && host.eq_ignore_ascii_case(api_host)
     {
         request = request
             .bearer_auth(token)
@@ -214,6 +221,20 @@ fn attach_auth(
         request = request.basic_auth(login, Some(password));
     }
     request
+}
+
+/// True when `url`'s host is a loopback address (`localhost`, an IP in
+/// 127.0.0.0/8, or ::1). Requests to such hosts never leave the machine.
+pub(crate) fn url_host_is_loopback(url: &reqwest::Url) -> bool {
+    match url.host_str() {
+        Some(host) => {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+        None => false,
+    }
 }
 
 /// Download `url` to `dest`, verifying its SHA-256 digest.
@@ -1444,9 +1465,29 @@ mod tests {
         )
         .build()
         .unwrap();
+        let loopback_netrc = DownloadAuth::netrc(Netrc::parse(
+            "machine 127.0.0.2 login blobuser password blobpass\n",
+        ));
+        let http_loopback_basic = attach_auth(
+            client.get("http://127.0.0.2:8080/files/wheel"),
+            "http://127.0.0.2:8080/files/wheel",
+            &loopback_netrc,
+        )
+        .build()
+        .unwrap();
+        let http_loopback_token = attach_auth(
+            client.get("http://127.0.0.1/tarball"),
+            "http://127.0.0.1/tarball",
+            &github,
+        )
+        .build()
+        .unwrap();
 
         // Assert: credentials ride only on an https request to the bound host,
-        // so a same-host scheme downgrade to plain http gets none.
+        // so a same-host scheme downgrade to plain http gets none. Netrc basic
+        // auth is the one exception: plain http to a loopback host still
+        // authenticates (local cache/index servers), while the GitHub token
+        // never leaves https regardless of the host.
         assert_eq!(
             https_token.headers().get("authorization").unwrap(),
             "Bearer gh-secret"
@@ -1458,6 +1499,11 @@ mod tests {
             "Basic YWxpY2U6czNjcmV0"
         );
         assert!(http_basic.headers().get("authorization").is_none());
+        assert_eq!(
+            http_loopback_basic.headers().get("authorization").unwrap(),
+            "Basic YmxvYnVzZXI6YmxvYnBhc3M="
+        );
+        assert!(http_loopback_token.headers().get("authorization").is_none());
     }
 
     #[tokio::test]

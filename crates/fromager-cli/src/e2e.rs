@@ -64,17 +64,68 @@ mod tests {
     /// Locate the `fromager` binary built alongside the test harness.
     fn fromager_binary() -> PathBuf {
         let test_binary = std::env::current_exe().expect("locating the test executable");
-        let profile_dir = test_binary
-            .parent()
-            .and_then(Path::parent)
-            .expect("the test executable lives under target/<profile>/deps");
-        let binary = profile_dir.join("fromager");
-        assert!(
-            binary.is_file(),
-            "the fromager binary is missing at {}",
-            binary.display()
-        );
-        binary
+        find_fromager_binary(&test_binary).unwrap_or_else(|| {
+            panic!(
+                "the fromager binary is missing near the test executable at {}",
+                test_binary.display()
+            )
+        })
+    }
+
+    /// Find `target/<profile>/fromager` starting from the test executable.
+    ///
+    /// Cargo places unittest binaries at `target/<profile>/deps/<name>-<hash>`,
+    /// but the exact depth is not stable across toolchains (some nest them
+    /// under `target/<profile>/build/<pkg>/<hash>/deps/`), so walk up the
+    /// ancestors until a profile directory containing the `fromager` binary
+    /// is found.
+    fn find_fromager_binary(test_binary: &Path) -> Option<PathBuf> {
+        test_binary.ancestors().find_map(|dir| {
+            let name = dir.file_name()?.to_str()?;
+            if !matches!(name, "debug" | "release") {
+                return None;
+            }
+            let binary = dir.join("fromager");
+            binary.is_file().then_some(binary)
+        })
+    }
+
+    #[test]
+    fn test_find_fromager_binary_walks_up_to_the_profile_dir() {
+        let target =
+            std::env::temp_dir().join(format!("fromager-e2e-binary-test-{}", std::process::id()));
+        let cleanup = |path: &Path| {
+            let _ = std::fs::remove_dir_all(path);
+        };
+        cleanup(&target);
+
+        // The classic layout: target/debug/deps/fromager-<hash>.
+        let debug = target.join("debug");
+        std::fs::create_dir_all(debug.join("deps")).unwrap();
+        std::fs::write(debug.join("fromager"), b"#!/bin/true").unwrap();
+        let classic = debug.join("deps").join("fromager-abc123");
+        std::fs::write(&classic, b"").unwrap();
+        assert_eq!(find_fromager_binary(&classic), Some(debug.join("fromager")));
+
+        // The deeper layout seen on CI runners:
+        // target/debug/build/fromager-cli/<hash>/deps/fromager-<hash>.
+        let nested = debug
+            .join("build")
+            .join("fromager-cli")
+            .join("d6840968")
+            .join("deps")
+            .join("fromager-def456");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, b"").unwrap();
+        assert_eq!(find_fromager_binary(&nested), Some(debug.join("fromager")));
+
+        // No profile directory above the executable: not found.
+        let orphan = target.join("orphan");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("fromager-xyz"), b"").unwrap();
+        assert_eq!(find_fromager_binary(&orphan.join("fromager-xyz")), None);
+
+        cleanup(&target);
     }
 
     /// Run the CLI in `root`, writing the combined output to `log_name`.

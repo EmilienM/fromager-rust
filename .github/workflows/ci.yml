@@ -93,6 +93,7 @@ jobs:
     if: |
       !cancelled() && (
         github.event_name == 'workflow_dispatch' ||
+        github.event_name == 'push' ||
         contains(github.event.pull_request.labels.*.name, 'rust-e2e') ||
         needs.changes.outputs.rust == 'true'
       )
@@ -115,6 +116,7 @@ jobs:
     if: |
       !cancelled() && (
         github.event_name == 'workflow_dispatch' ||
+        github.event_name == 'push' ||
         contains(github.event.pull_request.labels.*.name, 'builder-image') ||
         needs.changes.outputs.containerfiles == 'true'
       )
