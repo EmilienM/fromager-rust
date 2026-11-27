@@ -58,6 +58,13 @@ use crate::wheel::{
 /// Name of the machine-readable failure report inside the work directory.
 pub const PARTIAL_FAILURES_FILE: &str = "partial-failures.json";
 
+/// Failure classification of an optional target resolution skipped.
+///
+/// A resolution-level skip contributes no packages, so every planned package
+/// still has a wheel and the run can be collected. A build-level skip uses
+/// `skipped-optional-target-build` instead and leaves an incomplete tree.
+pub const ERROR_SKIPPED_TARGET: &str = "skipped-optional-target";
+
 /// Default timeout of one PEP 517 hook subprocess: 30 minutes.
 ///
 /// A hook that hangs would otherwise pin a worker forever. Tests shrink it
@@ -345,6 +352,24 @@ pub enum BuildOutcome {
     Complete,
     /// A best-effort run finished with recorded failures, sorted by name.
     PartialFailures(Vec<FailureRecord>),
+}
+
+impl BuildOutcome {
+    /// Whether the artifact collection step can run on this outcome.
+    ///
+    /// A best-effort run is collectable when its only failures are
+    /// resolution-level optional-target skips: those targets contributed no
+    /// packages, so the remaining targets' wheels are complete. Any build-level
+    /// failure, including `skipped-optional-target-build`, leaves a half-built
+    /// dependency tree that must not be collected.
+    pub fn is_collectable(&self) -> bool {
+        match self {
+            BuildOutcome::Complete => true,
+            BuildOutcome::PartialFailures(failures) => failures
+                .iter()
+                .all(|failure| failure.error_type == ERROR_SKIPPED_TARGET),
+        }
+    }
 }
 
 /// Options controlling how the build stage runs.
@@ -1565,8 +1590,10 @@ struct BuildOrderEntry {
     reused: bool,
     /// Target the build or reuse served, as a tag such as `cp314`.
     ///
-    /// Absent for a target-shared package: one wheel serves every declared
-    /// target, so only a target-specific entry records a single target.
+    /// The effective target of the entry's `req` key. A multi-target plan keys
+    /// every package `name==version@target`, so this is always present there; a
+    /// single-target plan keeps the unsuffixed `name==version` key and leaves
+    /// this `None` because one wheel serves the only target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target: Option<String>,
     /// Hex-encoded SHA-256 of the wheel this entry records.

@@ -43,8 +43,8 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::build::{
-    BuildContext, BuildOutcome, FailureRecord, FailureReport, PARTIAL_FAILURES_FILE, SharedState,
-    build_package, write_atomic,
+    BuildContext, BuildOutcome, ERROR_SKIPPED_TARGET, FailureRecord, FailureReport,
+    PARTIAL_FAILURES_FILE, SharedState, build_package, write_atomic,
 };
 use crate::config::load_package_settings;
 use crate::graph::{BuildGraph, ReqType, planned_edge_keys};
@@ -57,8 +57,6 @@ const BUILD_PHASE: &str = "build";
 const ERROR_BUILD_FAILED: &str = "build-failed";
 /// Classification of a package skipped because a runtime dependency failed.
 const ERROR_SKIPPED_RUNTIME: &str = "skipped-runtime-dependent";
-/// Classification of an optional target resolution could not satisfy.
-const ERROR_SKIPPED_TARGET: &str = "skipped-optional-target";
 /// Classification of a package skipped because its optional target failed.
 const ERROR_SKIPPED_OPTIONAL: &str = "skipped-optional-target-build";
 
@@ -179,10 +177,11 @@ fn settle_rank(
 
 /// The dispatch rank of every package, raised to cover its build dependencies.
 ///
-/// A target-specific package starts in its target's phase and a shared package
-/// in the primary phase. When a package needs a later-phase package at build
-/// time, it moves to that phase too, so the primary-first barrier can never
-/// leave a package waiting on a phase that is itself waiting on it.
+/// A target-specific package starts in its target's phase; a shared package,
+/// which only a single-target plan produces, starts in the primary phase. When
+/// a package needs a later-phase package at build time, it moves to that phase
+/// too, so the primary-first barrier can never leave a package waiting on a
+/// phase that is itself waiting on it.
 ///
 /// A rank can rise at most once per declared target, so `packages * targets`
 /// passes cover the longest dependency chain whatever order the map is walked

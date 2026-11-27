@@ -4,7 +4,8 @@
 //! to authenticate to a simple index are interpreted: `machine`, `login`,
 //! `password`, and `default`. Everything else, including `account`, is ignored,
 //! and a file that cannot be read yields no credentials, so a missing netrc
-//! changes nothing.
+//! changes nothing. A `default` entry applies to every host, per standard netrc
+//! semantics, including the third-party blob hosts a cache page links to.
 
 use std::ffi::OsStr;
 use std::fs;

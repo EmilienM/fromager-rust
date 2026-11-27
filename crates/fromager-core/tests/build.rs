@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use fromager_core::build::{
-    BuildOptions, BuildOutcome, ShimHook, ShimOutput, build, build_with_cache, build_with_options,
-    default_build_sdist, run_shim,
+    BuildOptions, BuildOutcome, ERROR_SKIPPED_TARGET, FailureRecord, ShimHook, ShimOutput, build,
+    build_with_cache, build_with_options, default_build_sdist, run_shim,
 };
 use fromager_core::config::Settings;
 use fromager_core::finish::finish;
@@ -3412,4 +3412,37 @@ async fn test_provenance_records_prebuilt_wheel_digests() {
         serde_json::json!(["cache-reuse"])
     );
     assert_eq!(read_build_order(&work)[0]["artifact_sha256"], wheel_sha256);
+}
+
+/// A failure row carrying `error_type`, for outcome-classification tests.
+fn failure(error_type: &str) -> FailureRecord {
+    FailureRecord {
+        name: "demo==1.0.0".to_owned(),
+        version: Some("1.0.0".to_owned()),
+        phase: "build".to_owned(),
+        error_type: error_type.to_owned(),
+        message: String::new(),
+    }
+}
+
+#[test]
+fn test_only_resolution_level_optional_skips_are_collectable() {
+    // Arrange and act: a complete run, a resolution-only skip, and a build-level
+    // optional skip that leaves a half-built dependency tree.
+    let complete = BuildOutcome::Complete;
+    let resolution_skip = BuildOutcome::PartialFailures(vec![failure(ERROR_SKIPPED_TARGET)]);
+    let build_skip = BuildOutcome::PartialFailures(vec![failure("skipped-optional-target-build")]);
+    let build_failure = BuildOutcome::PartialFailures(vec![failure("build-failed")]);
+    let mixed = BuildOutcome::PartialFailures(vec![
+        failure(ERROR_SKIPPED_TARGET),
+        failure("skipped-optional-target-build"),
+    ]);
+
+    // Assert: only the complete run and the resolution-only skip can be
+    // collected; any build-level failure suppresses finish.
+    assert!(complete.is_collectable());
+    assert!(resolution_skip.is_collectable());
+    assert!(!build_skip.is_collectable());
+    assert!(!build_failure.is_collectable());
+    assert!(!mixed.is_collectable());
 }

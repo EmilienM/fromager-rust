@@ -179,15 +179,22 @@ impl DownloadAuth {
 }
 
 /// Attach the credentials `auth` allows for `url`'s host.
+///
+/// Credentials are attached only over https, so a redirect that downgrades a
+/// same-host request to plain http never receives the GitHub token or netrc
+/// basic auth.
 fn attach_auth(
     mut request: reqwest::RequestBuilder,
     url: &str,
     auth: &DownloadAuth,
 ) -> reqwest::RequestBuilder {
-    let Some(host) = reqwest::Url::parse(url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))
-    else {
+    let Some(parsed) = reqwest::Url::parse(url).ok() else {
+        return request;
+    };
+    if parsed.scheme() != "https" {
+        return request;
+    }
+    let Some(host) = parsed.host_str().map(str::to_owned) else {
         return request;
     };
     if let (Some(api_host), Some(token)) = (
@@ -672,11 +679,11 @@ pub async fn stage_source(
 ///
 /// A target-specific entry carries its target tag, so the two variants of a
 /// divergent distribution never share an archive or unpack staging directory.
-/// A shared entry has no variant to collide with, so it keeps the plain id.
-/// This deliberately differs from `TargetSet::work_id`, which suffixes a
-/// shared package with the primary target under a multi-target plan: a shared
-/// entry and a per-target entry for the same name/version never coexist
-/// (`merge_targets` emits one or the other), so the archive name cannot clash.
+/// A shared entry keeps the plain id. `merge_targets` can emit a shared entry,
+/// but `expand_shared_packages` turns every entry of a multi-target plan into a
+/// per-target entry, so a shared entry survives only in a single-target plan.
+/// There the plain id matches `TargetSet::work_id`, which suffixes only
+/// multi-target or target-specific packages.
 fn stage_id(package: &PlanPackage) -> String {
     match package.target {
         Some(target) => format!("{}-{}-{target}", package.name, package.version),
@@ -1391,43 +1398,75 @@ mod tests {
         })
     }
 
-    #[tokio::test]
-    async fn test_github_authenticated_download_sends_the_token_to_the_api_host() {
-        // Arrange: a tarball served by the configured GitHub API host.
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("archive.tar.gz");
-        let body = b"archive bytes".to_vec();
-        let (base, request) =
-            serve_once_response("127.0.0.1:0", "200 OK", Vec::new(), body.clone()).await;
-        let api_host = reqwest::Url::parse(&base)
-            .unwrap()
-            .host_str()
-            .unwrap()
-            .to_owned();
-        let auth = DownloadAuth::github(api_host, "gh-secret".to_owned());
+    #[test]
+    fn test_attach_auth_sends_credentials_only_over_https_to_the_bound_host() {
+        // Arrange: a GitHub token bound to api.test and netrc credentials for
+        // the same host.
+        let client = download_client();
+        let github = DownloadAuth::github("api.test".to_owned(), "gh-secret".to_owned());
+        let netrc = DownloadAuth::netrc(Netrc::parse(
+            "machine api.test login alice password s3cret\n",
+        ));
 
-        // Act
-        download_unverified_with_auth(&format!("{base}/tarball"), &dest, &auth)
-            .await
-            .unwrap();
-        let head = request.await.unwrap().to_ascii_lowercase();
+        // Act: build the requests without sending them.
+        let https_token = attach_auth(
+            client.get("https://api.test/tarball"),
+            "https://api.test/tarball",
+            &github,
+        )
+        .build()
+        .unwrap();
+        let http_token = attach_auth(
+            client.get("http://api.test/tarball"),
+            "http://api.test/tarball",
+            &github,
+        )
+        .build()
+        .unwrap();
+        let foreign_token = attach_auth(
+            client.get("https://files.test/tarball"),
+            "https://files.test/tarball",
+            &github,
+        )
+        .build()
+        .unwrap();
+        let https_basic = attach_auth(
+            client.get("https://api.test/tarball"),
+            "https://api.test/tarball",
+            &netrc,
+        )
+        .build()
+        .unwrap();
+        let http_basic = attach_auth(
+            client.get("http://api.test/tarball"),
+            "http://api.test/tarball",
+            &netrc,
+        )
+        .build()
+        .unwrap();
 
-        // Assert: the token and API version go to the API host.
-        assert_eq!(tokio::fs::read(&dest).await.unwrap(), body);
-        assert!(
-            head.contains("authorization: bearer gh-secret"),
-            "the tarball download must carry the token, got:\n{head}"
+        // Assert: credentials ride only on an https request to the bound host,
+        // so a same-host scheme downgrade to plain http gets none.
+        assert_eq!(
+            https_token.headers().get("authorization").unwrap(),
+            "Bearer gh-secret"
         );
-        assert!(
-            head.contains("x-github-api-version: 2022-11-28"),
-            "the tarball download must carry the API version, got:\n{head}"
+        assert!(http_token.headers().get("authorization").is_none());
+        assert!(foreign_token.headers().get("authorization").is_none());
+        assert_eq!(
+            https_basic.headers().get("authorization").unwrap(),
+            "Basic YWxpY2U6czNjcmV0"
         );
+        assert!(http_basic.headers().get("authorization").is_none());
     }
 
     #[tokio::test]
-    async fn test_github_authenticated_download_drops_the_token_on_a_foreign_redirect() {
+    async fn test_plain_http_redirect_never_receives_credentials() {
         // Arrange: the API host redirects the tarball download to a different
-        // local host, which must never see the token.
+        // local host. Both are plain http, so the token must never be attached;
+        // the redirect must still be followed. A full https mock is impractical
+        // here, so `attach_auth` is exercised directly above for the scheme and
+        // host guards.
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("archive.tar.gz");
         let body = b"archive bytes".to_vec();
@@ -1452,17 +1491,17 @@ mod tests {
             .await
             .unwrap();
 
-        // Assert: the redirect followed, but the second host saw no token.
+        // Assert: the redirect followed, and neither request saw the token.
         assert_eq!(tokio::fs::read(&dest).await.unwrap(), body);
         let first = redirect_request.await.unwrap();
         let second = target_request.await.unwrap();
         assert!(
-            has_header(&first, "authorization", "Bearer gh-secret"),
-            "the API host must receive the token, got:\n{first}"
+            !has_header(&first, "authorization", "Bearer gh-secret"),
+            "a plain http request must never receive the token, got:\n{first}"
         );
         assert!(
             !has_header(&second, "authorization", "Bearer gh-secret"),
-            "a redirect target on another host must never receive the token, got:\n{second}"
+            "a plain http redirect target must never receive the token, got:\n{second}"
         );
     }
 

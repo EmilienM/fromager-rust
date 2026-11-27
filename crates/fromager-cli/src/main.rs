@@ -816,9 +816,11 @@ fn print_rows(rows: &[VersionRow]) -> Result<()> {
 
 /// Run every stage in sequence, printing a one-line summary per stage.
 ///
-/// A best-effort build that recorded failures cannot be collected: `finish`
-/// requires a wheel for every planned package. The build outcome is returned
-/// unchanged so the composite propagates exit code 3.
+/// A best-effort build is normally not collectable: `finish` requires a wheel
+/// for every planned package. A run whose only failures are resolution-level
+/// optional-target skips still built every remaining target, so it is
+/// collected; exit code 3 still tells the caller the run was partial. The
+/// build outcome is returned unchanged so the composite propagates exit code 3.
 async fn run_pipeline(args: RunArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
     let settings_file = global.settings_file(args.settings_file.as_deref());
     let mut settings = load_cli_settings(settings_file.as_deref())?;
@@ -874,7 +876,12 @@ async fn run_pipeline(args: RunArgs, global: &GlobalArgs) -> Result<BuildOutcome
                 plan.packages.len(),
                 failures.len()
             );
-            println!("finish: skipped because the build recorded failures");
+            if outcome.is_collectable() {
+                finish(&args.work_dir, &args.artifact_dir).await?;
+                println!("finish: artifacts in {}", args.artifact_dir.display());
+            } else {
+                println!("finish: skipped because the build recorded failures");
+            }
         }
     }
     Ok(outcome)
@@ -886,8 +893,10 @@ async fn run_pipeline(args: RunArgs, global: &GlobalArgs) -> Result<BuildOutcome
 /// fromager's repository layout under the current directory, which fnd uses as
 /// the output directory. The remote wheel cache, when given, is consulted
 /// before each build and layered onto build-requirement installs. A best-effort
-/// run that recorded failures exits 3 and skips collection, because the
-/// collector requires a wheel for every planned package.
+/// run that recorded failures exits 3 and normally skips collection; when its
+/// only failures are resolution-level optional-target skips, every remaining
+/// target built, so collection still runs. Exit 3 still tells the caller the
+/// run was partial.
 async fn run_bootstrap(args: BootstrapArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
     let settings_file = global.settings_file(None);
     let mut settings = load_cli_settings(settings_file.as_deref())?;
@@ -945,7 +954,12 @@ async fn run_bootstrap(args: BootstrapArgs, global: &GlobalArgs) -> Result<Build
                 plan.packages.len(),
                 failures.len()
             );
-            println!("finish: skipped because the build recorded failures");
+            if outcome.is_collectable() {
+                finish_fromager_layout(&args.work_dir, Path::new(".")).await?;
+                println!("finish: artifacts in {WHEELS_DOWNLOADS_DIR}");
+            } else {
+                println!("finish: skipped because the build recorded failures");
+            }
         }
     }
     Ok(outcome)

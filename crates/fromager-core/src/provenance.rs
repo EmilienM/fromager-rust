@@ -83,11 +83,12 @@ pub struct Lineage {
     pub wheel_sha256: String,
     /// Target the build or reuse served, as a tag such as `cp314`.
     ///
-    /// A target-specific package records its own target; a target-shared
-    /// package records the primary target it was built for, while its
-    /// unsuffixed key carries the fact that the wheel serves every declared
-    /// target. Omitted when reading a lineage written before the target axis
-    /// existed.
+    /// The effective target: a target-specific entry records its own target and
+    /// a shared entry records the primary. A multi-target plan gives every
+    /// package a per-target `name==version@target` key, so a pure wheel the
+    /// primary builds and a later target reuses records the reuse under that
+    /// later target. Omitted when reading a lineage written before the target
+    /// axis existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// Ordered labels of the steps applied to this build.

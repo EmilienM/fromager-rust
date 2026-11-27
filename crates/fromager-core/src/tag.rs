@@ -412,10 +412,13 @@ impl TagLister {
 
     /// Whether the configured token may be sent to `url`.
     ///
-    /// The token is bound to the GitHub API host. A GitLab host or a redirect
-    /// target on another host never qualifies.
+    /// The token is bound to the GitHub API host and sent only over https, so a
+    /// redirect that downgrades to plain http never receives it. A GitLab host
+    /// or a redirect target on another host never qualifies.
     fn token_applies(&self, url: &str) -> bool {
-        self.host_is_api(url) && self.token.as_deref().is_some_and(|token| !token.is_empty())
+        self.host_is_api(url)
+            && self.token.as_deref().is_some_and(|token| !token.is_empty())
+            && reqwest::Url::parse(url).is_ok_and(|url| url.scheme() == "https")
     }
 }
 
@@ -674,9 +677,11 @@ mod tests {
         )
         .unwrap();
 
-        // Act and assert: the token is bound to the API host and never applies
-        // to a GitLab request or another host.
+        // Act and assert: the token is bound to the API host and sent only over
+        // https; it never applies to a plain http request, a GitLab request, or
+        // another host.
         assert!(github.token_applies("https://api.test/repos/org/repo/tags"));
+        assert!(!github.token_applies("http://api.test/repos/org/repo/tags"));
         assert!(!github.token_applies("https://codeload.test/tarball"));
         assert!(
             !gitlab

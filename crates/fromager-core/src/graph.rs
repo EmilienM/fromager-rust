@@ -70,8 +70,10 @@ pub struct GraphNode {
     pub constraint: Option<String>,
     /// Target the node is specific to, as a tag such as `cp314`.
     ///
-    /// `None` is a target-shared node. A target-specific node is keyed
-    /// `name==version@cp314`, the additive extension of the fromager key shape.
+    /// A multi-target plan gives every package a per-target node keyed
+    /// `name==version@cp314`, the additive extension of the fromager key shape;
+    /// `None` is a node shared across targets, which only a single-target plan
+    /// produces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// Outgoing edges, in insertion order.
