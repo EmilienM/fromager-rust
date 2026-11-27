@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # Match the toolchain containerfiles/builder-rust.Containerfile pins, so the
+  # release binary is built by the same compiler as the builder image.
+  RUSTUP_TOOLCHAIN: "1.100.0"
+  # The fondue builder image is UBI9 (glibc 2.34). A binary built against the
+  # runner's newer glibc would not load there, so ship a static musl build.
+  TARGET: x86_64-unknown-linux-musl
+  CC_x86_64_unknown_linux_musl: musl-gcc
+
+jobs:
+  release:
+    name: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+          targets: x86_64-unknown-linux-musl
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build static release binary
+        run: cargo build --release --locked --target "$TARGET" -p fromager-cli
+      - name: Package tarball and checksum
+        run: |
+          set -euo pipefail
+          # The fondue builder Containerfile installs the binary as
+          # `fromager-rust`; name it that way inside the tarball. The PEP 517
+          # shim ships alongside it because a packaged binary cannot find the
+          # crate source tree.
+          install -m 0755 "target/${TARGET}/release/fromager" fromager-rust
+          tarball="fromager-rust-${GITHUB_REF_NAME}-${TARGET}.tar.gz"
+          tar -czf "$tarball" \
+            --sort=name \
+            --mtime='UTC 1970-01-01' \
+            --owner=0 --group=0 --numeric-owner \
+            fromager-rust \
+            shim/pep517_shim.py
+          sha256sum "$tarball" > "${tarball}.sha256"
+          cat "${tarball}.sha256"
+      - name: Smoke-test binary
+        run: |
+          set -euo pipefail
+          file fromager-rust
+          ./fromager-rust --version
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          assets=(fromager-rust-"${tag}"-"${TARGET}".tar.gz \
+                  fromager-rust-"${tag}"-"${TARGET}".tar.gz.sha256)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --clobber
+          else
+            gh release create "$tag" "${assets[@]}" \
+              --title "$tag" \
+              --generate-notes
+          fi
