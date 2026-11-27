@@ -216,6 +216,7 @@ fn package(url: &str) -> PlanPackage {
         sdist_url: url.to_owned(),
         sdist_sha256: String::new(),
         requires: Vec::new(),
+        target: None,
     }
 }
 

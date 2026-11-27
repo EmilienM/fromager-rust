@@ -6,7 +6,9 @@ use std::process::ExitCode;
 use anyhow::{Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use fromager_core::build::{BuildOptions, BuildOutcome, PARTIAL_FAILURES_FILE, build_with_cache};
-use fromager_core::config::{PackageSettings, Settings, load_package_settings, load_settings};
+use fromager_core::config::{
+    PackageSettings, Settings, load_package_settings, load_settings, parse_targets,
+};
 use fromager_core::cooldown::{index_supports_upload_time, is_localhost_index, package_cooldown};
 use fromager_core::finish::finish;
 use fromager_core::fndcompat::{WHEELS_DOWNLOADS_DIR, WheelCache, finish_fromager_layout};
@@ -146,6 +148,12 @@ struct PlanArgs {
     /// Build variant; overrides the variant from the settings file.
     #[arg(long)]
     variant: Option<String>,
+    /// Python target as `cpXY[t]`, optionally `:required` or `:optional`.
+    ///
+    /// May be repeated; the first target is primary and always required.
+    /// Overrides the target list from the settings file.
+    #[arg(long = "target", value_name = "TARGET")]
+    targets: Vec<String>,
     /// Constraint file in pip format; may be repeated.
     #[arg(short = 'c', long = "constraint")]
     constraints: Vec<PathBuf>,
@@ -177,6 +185,12 @@ struct PrepareArgs {
     /// Build variant; overrides the variant from the settings file.
     #[arg(long)]
     variant: Option<String>,
+    /// Python target as `cpXY[t]`, optionally `:required` or `:optional`.
+    ///
+    /// May be repeated; the first target is primary and always required.
+    /// Overrides the target list from the settings file.
+    #[arg(long = "target", value_name = "TARGET")]
+    targets: Vec<String>,
     /// Work directory shared by all stages.
     #[arg(long, default_value = "work")]
     work_dir: PathBuf,
@@ -200,6 +214,12 @@ struct BuildArgs {
     /// Build variant; overrides the variant from the settings file.
     #[arg(long)]
     variant: Option<String>,
+    /// Python target as `cpXY[t]`, optionally `:required` or `:optional`.
+    ///
+    /// May be repeated; the first target is primary and always required.
+    /// Overrides the target list from the settings file.
+    #[arg(long = "target", value_name = "TARGET")]
+    targets: Vec<String>,
     /// Work directory shared by all stages.
     #[arg(long, default_value = "work")]
     work_dir: PathBuf,
@@ -250,6 +270,12 @@ struct RunArgs {
     /// Build variant; overrides the variant from the settings file.
     #[arg(long)]
     variant: Option<String>,
+    /// Python target as `cpXY[t]`, optionally `:required` or `:optional`.
+    ///
+    /// May be repeated; the first target is primary and always required.
+    /// Overrides the target list from the settings file.
+    #[arg(long = "target", value_name = "TARGET")]
+    targets: Vec<String>,
     /// Work directory shared by all stages.
     #[arg(long, default_value = "work")]
     work_dir: PathBuf,
@@ -295,6 +321,12 @@ struct BootstrapArgs {
     /// Build variant; overrides the variant from the settings file.
     #[arg(long)]
     variant: Option<String>,
+    /// Python target as `cpXY[t]`, optionally `:required` or `:optional`.
+    ///
+    /// May be repeated; the first target is primary and always required.
+    /// Overrides the target list from the settings file.
+    #[arg(long = "target", value_name = "TARGET")]
+    targets: Vec<String>,
     /// Work directory shared by all stages.
     #[arg(long, default_value = "work-dir")]
     work_dir: PathBuf,
@@ -401,6 +433,7 @@ async fn run_plan(args: PlanArgs, global: &GlobalArgs) -> Result<BuildOutcome> {
     let settings_file = global.settings_file(args.settings_file.as_deref());
     let mut settings = load_cli_settings(settings_file.as_deref())?;
     apply_variant(&mut settings, args.variant.as_deref());
+    apply_targets(&mut settings, &args.targets)?;
     global.apply_min_release_age(&mut settings);
     let settings_dir = global.settings_dir(args.settings_dir.as_deref());
     ensure_settings_dir(settings_dir.as_deref())?;
@@ -426,6 +459,7 @@ async fn run_prepare(args: PrepareArgs, global: &GlobalArgs) -> Result<BuildOutc
     let settings_file = global.settings_file(args.settings_file.as_deref());
     let mut settings = load_cli_settings(settings_file.as_deref())?;
     apply_variant(&mut settings, args.variant.as_deref());
+    apply_targets(&mut settings, &args.targets)?;
     global.apply_min_release_age(&mut settings);
     let settings_dir = global.settings_dir(args.settings_dir.as_deref());
     ensure_settings_dir(settings_dir.as_deref())?;
@@ -446,6 +480,7 @@ async fn run_build(args: BuildArgs, global: &GlobalArgs) -> Result<BuildOutcome>
     let settings_file = global.settings_file(args.settings_file.as_deref());
     let mut settings = load_cli_settings(settings_file.as_deref())?;
     apply_variant(&mut settings, args.variant.as_deref());
+    apply_targets(&mut settings, &args.targets)?;
     global.apply_min_release_age(&mut settings);
     let settings_dir = global.settings_dir(args.settings_dir.as_deref());
     ensure_settings_dir(settings_dir.as_deref())?;
@@ -558,6 +593,7 @@ async fn run_pipeline(args: RunArgs, global: &GlobalArgs) -> Result<BuildOutcome
     let settings_file = global.settings_file(args.settings_file.as_deref());
     let mut settings = load_cli_settings(settings_file.as_deref())?;
     apply_variant(&mut settings, args.variant.as_deref());
+    apply_targets(&mut settings, &args.targets)?;
     global.apply_min_release_age(&mut settings);
     let settings_dir = global.settings_dir(args.settings_dir.as_deref());
     ensure_settings_dir(settings_dir.as_deref())?;
@@ -626,6 +662,7 @@ async fn run_bootstrap(args: BootstrapArgs, global: &GlobalArgs) -> Result<Build
     let settings_file = global.settings_file(None);
     let mut settings = load_cli_settings(settings_file.as_deref())?;
     apply_variant(&mut settings, args.variant.as_deref());
+    apply_targets(&mut settings, &args.targets)?;
     global.apply_min_release_age(&mut settings);
     let settings_dir = global.settings_dir(None);
     ensure_settings_dir(settings_dir.as_deref())?;
@@ -732,6 +769,19 @@ fn apply_variant(settings: &mut Settings, variant: Option<&str>) {
     if let Some(variant) = variant {
         settings.variant = variant.to_owned();
     }
+}
+
+/// Apply a stage's repeatable `--target` flags, which override the settings.
+///
+/// The declarations are validated before they replace the settings list, so an
+/// invalid target fails the command instead of reaching resolution.
+fn apply_targets(settings: &mut Settings, targets: &[String]) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    parse_targets(targets)?;
+    settings.targets = targets.to_vec();
+    Ok(())
 }
 
 /// Load settings from an explicit file, the default file, or the defaults.
@@ -940,5 +990,74 @@ mod tests {
             // Assert
             assert_eq!(variant.as_deref(), Some("cuda"), "stage {stage}");
         }
+    }
+
+    #[test]
+    fn test_target_flag_is_repeatable_and_overrides_settings_targets() {
+        // Arrange: two declared targets, the second marked required.
+        let mut settings = Settings::default();
+        let Cli { command, .. } = Cli::try_parse_from([
+            "fromager",
+            "plan",
+            "--target",
+            "cp312",
+            "--target",
+            "cp314:required",
+            "pkg==1.0",
+        ])
+        .expect("--target must be repeatable");
+
+        // Act
+        let Command::Plan(args) = command else {
+            panic!("the plan subcommand must be selected");
+        };
+        apply_targets(&mut settings, &args.targets).expect("the target list must validate");
+
+        // Assert: the CLI list replaces the settings one, primary first.
+        assert_eq!(
+            settings.targets,
+            vec!["cp312".to_owned(), "cp314:required".to_owned()]
+        );
+    }
+
+    #[test]
+    fn test_target_flag_parses_on_every_settings_stage() {
+        // Arrange and act: every stage that takes a variant also takes targets.
+        for stage in ["plan", "prepare", "build", "run", "bootstrap"] {
+            let mut arguments = vec!["fromager", stage, "--target", "cp314"];
+            if matches!(stage, "plan" | "run" | "bootstrap") {
+                arguments.push("pkg==1.0");
+            }
+            let parsed = Cli::try_parse_from(arguments);
+            let cli = parsed.unwrap_or_else(|err| panic!("{stage} must accept --target: {err}"));
+            let targets = match cli.command {
+                Command::Plan(args) => args.targets,
+                Command::Prepare(args) => args.targets,
+                Command::Build(args) => args.targets,
+                Command::Run(args) => args.targets,
+                Command::Bootstrap(args) => args.targets,
+                other => panic!("unexpected command for {stage}: {other:?}"),
+            };
+
+            // Assert
+            assert_eq!(targets, vec!["cp314".to_owned()], "stage {stage}");
+        }
+    }
+
+    #[test]
+    fn test_apply_targets_rejects_an_optional_primary() {
+        // Arrange: the first target is primary and cannot be optional.
+        let mut settings = Settings::default();
+
+        // Act
+        let err = apply_targets(
+            &mut settings,
+            &["cp312:optional".to_owned(), "cp314".to_owned()],
+        )
+        .expect_err("an optional primary must be rejected");
+
+        // Assert: the settings are left untouched and the error is actionable.
+        assert_eq!(settings.targets, vec!["cp312".to_owned()]);
+        assert!(format!("{err:#}").contains("first target"), "got: {err:#}");
     }
 }

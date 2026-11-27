@@ -107,6 +107,7 @@ fn test_write_matches_expected_shape() {
         version: "1.0".to_owned(),
         canonicalized_name: "a".to_owned(),
         constraint: Some("a<2".to_owned()),
+        target: None,
         edges: Vec::new(),
     });
     graph.add_node(GraphNode {
@@ -115,6 +116,7 @@ fn test_write_matches_expected_shape() {
         version: "2.0".to_owned(),
         canonicalized_name: "b".to_owned(),
         constraint: None,
+        target: None,
         edges: Vec::new(),
     });
     graph
@@ -308,6 +310,7 @@ async fn test_build_dep_edges_recorded() {
                 sdist_url: format!("http://{address}/files/stub_install-1.0.0.tar.gz"),
                 sdist_sha256: sha256_hex(&install_sdist),
                 requires: Vec::new(),
+                target: None,
             },
             PlanPackage {
                 name: "stub-pkg".to_owned(),
@@ -315,8 +318,10 @@ async fn test_build_dep_edges_recorded() {
                 sdist_url: format!("http://{address}/files/stub_pkg-1.0.0.tar.gz"),
                 sdist_sha256: sha256_hex(&pkg_sdist),
                 requires: vec!["stub-install==1.0.0".to_owned()],
+                target: None,
             },
         ],
+        targets: Vec::new(),
     };
     write_plan(&plan, &work.join("plan.lock")).unwrap();
     write_wheel(&work.join("index"), "stub_sys", "stub-sys", "1.0.0");
@@ -462,6 +467,7 @@ async fn test_hook_edges_survive_failed_build_and_reuse() {
                 sdist_url: format!("http://{address}/files/stub_install-1.0.0.tar.gz"),
                 sdist_sha256: sha256_hex(&install_sdist),
                 requires: Vec::new(),
+                target: None,
             },
             PlanPackage {
                 name: "stub-pkg".to_owned(),
@@ -469,8 +475,10 @@ async fn test_hook_edges_survive_failed_build_and_reuse() {
                 sdist_url: format!("http://{address}/files/stub_pkg-1.0.0.tar.gz"),
                 sdist_sha256: sha256_hex(&pkg_sdist),
                 requires: vec!["stub-install==1.0.0".to_owned()],
+                target: None,
             },
         ],
+        targets: Vec::new(),
     };
     write_plan(&plan, &work.join("plan.lock")).unwrap();
     write_wheel(&work.join("index"), "stub_dep", "stub-dep", "1.0.0");

@@ -20,6 +20,7 @@ fn node(name: &str, version: &str) -> GraphNode {
         version: version.to_owned(),
         canonicalized_name: name.to_owned(),
         constraint: None,
+        target: None,
         edges: Vec::new(),
     }
 }
@@ -78,6 +79,7 @@ fn stage_plan(work: &Path, packages: Vec<PlanPackage>) {
         variant: "cpu".to_owned(),
         mode: PlanMode::PerPackage,
         packages,
+        targets: Vec::new(),
     };
     write_plan(&plan, &work.join("plan.lock")).unwrap();
 }
@@ -89,6 +91,7 @@ fn plan_package(name: &str) -> PlanPackage {
         sdist_url: format!("https://files.test/{name}-1.0.0.tar.gz"),
         sdist_sha256: "0".repeat(64),
         requires: Vec::new(),
+        target: None,
     }
 }
 

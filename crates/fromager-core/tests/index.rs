@@ -6,9 +6,10 @@ use std::path::Path;
 
 use fromager_core::index::{
     IndexFile, UploadTime, VersionRow, parse_files, rows_to_json, select_cached_wheel,
-    select_prebuilt_wheel, select_prebuilt_wheel_with_cooldown, select_sdist, version_rows,
-    version_rows_with_cooldown,
+    select_prebuilt_wheel, select_prebuilt_wheel_for_target, select_prebuilt_wheel_with_cooldown,
+    select_sdist, version_rows, version_rows_with_cooldown,
 };
+use fromager_core::pytarget::PyTarget;
 use fromager_core::requirements::canonicalize;
 use pep440_rs::Version;
 
@@ -836,4 +837,87 @@ fn test_prebuilt_selection_skips_the_check_for_localhost() {
 
     // Assert
     assert_eq!(wheel.filename, "demo-1.0.0-py3-none-any.whl");
+}
+
+/// A PEP 691 body built from `(filename, sha256)` wheel entries.
+fn wheel_body(files: &[(&str, &str)]) -> String {
+    let files: Vec<serde_json::Value> = files
+        .iter()
+        .map(|(filename, digest)| {
+            serde_json::json!({
+                "filename": filename,
+                "url": format!("https://files.test/{filename}"),
+                "hashes": {"sha256": digest},
+            })
+        })
+        .collect();
+    serde_json::json!({"files": files}).to_string()
+}
+
+#[test]
+fn test_select_prebuilt_wheel_for_target_prefers_the_target_specific_wheel() {
+    // Arrange: a GIL-specific, a stable-ABI, and a pure wheel for cp314.
+    let body = wheel_body(&[
+        ("demo-1.0.0-cp314-cp314-linux_x86_64.whl", "interpreter"),
+        (
+            "demo-1.0.0-cp314-abi3-manylinux_2_17_x86_64.whl",
+            "stable-abi",
+        ),
+        ("demo-1.0.0-py3-none-any.whl", "pure"),
+    ]);
+    let target = PyTarget::parse("cp314").unwrap();
+
+    // Act
+    let wheel =
+        select_prebuilt_wheel_for_target(&body, &canonicalize("demo"), &version("1.0.0"), target)
+            .unwrap();
+
+    // Assert: the interpreter-specific wheel outranks stable and pure.
+    assert_eq!(wheel.filename, "demo-1.0.0-cp314-cp314-linux_x86_64.whl");
+}
+
+#[test]
+fn test_select_prebuilt_wheel_for_a_free_threaded_target_rejects_gil_wheels() {
+    // Arrange: only GIL-specific and stable-ABI (GIL) wheels, plus a pure one.
+    let body = wheel_body(&[
+        ("demo-1.0.0-cp314-cp314-linux_x86_64.whl", "gil-specific"),
+        (
+            "demo-1.0.0-cp314-abi3-manylinux_2_17_x86_64.whl",
+            "gil-stable-abi",
+        ),
+        ("demo-1.0.0-py3-none-any.whl", "pure"),
+    ]);
+    let target = PyTarget::parse("cp314t").unwrap();
+
+    // Act
+    let wheel =
+        select_prebuilt_wheel_for_target(&body, &canonicalize("demo"), &version("1.0.0"), target)
+            .unwrap();
+
+    // Assert: neither GIL wheel serves a free-threaded target, so pure wins.
+    assert_eq!(wheel.filename, "demo-1.0.0-py3-none-any.whl");
+}
+
+#[test]
+fn test_select_prebuilt_wheel_for_a_free_threaded_target_prefers_abi3t() {
+    // Arrange: a free-threaded stable-ABI wheel next to a GIL-specific one.
+    let body = wheel_body(&[
+        ("demo-1.0.0-cp314-cp314-linux_x86_64.whl", "gil-specific"),
+        (
+            "demo-1.0.0-cp314-abi3t-manylinux_2_17_x86_64.whl",
+            "ft-stable-abi",
+        ),
+    ]);
+    let target = PyTarget::parse("cp314t").unwrap();
+
+    // Act
+    let wheel =
+        select_prebuilt_wheel_for_target(&body, &canonicalize("demo"), &version("1.0.0"), target)
+            .unwrap();
+
+    // Assert: the free-threaded stable-ABI wheel is the only compatible one.
+    assert_eq!(
+        wheel.filename,
+        "demo-1.0.0-cp314-abi3t-manylinux_2_17_x86_64.whl"
+    );
 }

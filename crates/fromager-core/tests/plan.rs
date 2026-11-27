@@ -12,6 +12,7 @@ use fromager_core::plan::{
     Plan, PlanMode, PlanPackage, parse_uv_lock, parse_uv_lock_with_prebuilt, read_plan,
     requirements_not_resolved_note, resolve, resolve_provider_pin, write_plan,
 };
+use fromager_core::pytarget::PyTarget;
 use fromager_core::requirements::{Constraints, load_constraints, parse_pin};
 use fromager_core::source::{SourceResolver, effective_source};
 use pep440_rs::Version;
@@ -42,7 +43,9 @@ fn sample_plan() -> Plan {
             sdist_sha256: "84e4e4d8fdd45ba2613800a3ebc6834de26d47ec9746efc3719f94181137b460"
                 .to_owned(),
             requires: vec!["packaging>=20".to_owned()],
+            target: None,
         }],
+        targets: vec![PyTarget::parse("cp312").unwrap()],
     }
 }
 
@@ -268,10 +271,44 @@ fn test_plan_roundtrip() {
 
     // Act
     write_plan(&plan, &path).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
     let read = read_plan(&path).unwrap();
 
-    // Assert
+    // Assert: the plan round-trips and carries its targets as tag strings.
     assert_eq!(read, plan);
+    assert!(
+        text.contains("targets = [\"cp312\"]"),
+        "targets must serialize as tag strings, got:\n{text}"
+    );
+}
+
+#[test]
+fn test_read_plan_without_targets_defaults_to_the_legacy_target() {
+    // Arrange: a plan.lock written before the multi-target axis existed.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plan.lock");
+    fs::write(
+        &path,
+        r#"variant = "cpu"
+mode = "per-package"
+
+[[packages]]
+name = "flit-core"
+version = "4.2.0"
+sdist_url = "https://files.test/flit_core-4.2.0.tar.gz"
+sdist_sha256 = "00"
+requires = []
+"#,
+    )
+    .unwrap();
+
+    // Act
+    let plan = read_plan(&path).unwrap();
+
+    // Assert: the missing list reads as the legacy cp312 target, and the
+    // package is target-shared.
+    assert_eq!(plan.targets, vec![PyTarget::parse("cp312").unwrap()]);
+    assert_eq!(plan.packages[0].target, None);
 }
 
 #[tokio::test]

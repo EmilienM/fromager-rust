@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{IndexConfig, is_plain_file_name};
 use crate::cooldown::{self, Cooldown};
 use crate::netrc::Netrc;
+use crate::pytarget::{PyTarget, WheelTag, default_platforms, serves_with_platforms};
 use crate::requirements::canonicalize;
 use crate::wheel::parse_wheel_filename;
 
@@ -424,6 +425,110 @@ pub fn select_prebuilt_wheel_with_cooldown(
     supports_upload_time: bool,
     localhost: bool,
 ) -> Result<WheelFile> {
+    check_prebuilt_cooldown(
+        body,
+        canonical_name,
+        version,
+        cooldown,
+        supports_upload_time,
+        localhost,
+    )?;
+    select_prebuilt_wheel(body, canonical_name, version, python)
+}
+
+/// Select the best prebuilt wheel for a declared Python target.
+///
+/// This is the target-aware form of [`select_prebuilt_wheel`]: compatibility
+/// and ranking use [`crate::pytarget::serves_with_platforms`] and the target's
+/// accepted tag order, so a free-threaded target rejects a GIL-specific wheel
+/// and a stable-ABI wheel serves any later target.
+pub fn select_prebuilt_wheel_for_target(
+    body: &str,
+    canonical_name: &str,
+    version: &Version,
+    target: PyTarget,
+) -> Result<WheelFile> {
+    select_prebuilt_wheel_for_target_with_cooldown(
+        body,
+        canonical_name,
+        version,
+        target,
+        None,
+        true,
+        false,
+    )
+}
+
+/// [`select_prebuilt_wheel_for_target`] with a release-age cooldown.
+pub fn select_prebuilt_wheel_for_target_with_cooldown(
+    body: &str,
+    canonical_name: &str,
+    version: &Version,
+    target: PyTarget,
+    cooldown: Option<Cooldown>,
+    supports_upload_time: bool,
+    localhost: bool,
+) -> Result<WheelFile> {
+    check_prebuilt_cooldown(
+        body,
+        canonical_name,
+        version,
+        cooldown,
+        supports_upload_time,
+        localhost,
+    )?;
+    let index: SimpleIndex = serde_json::from_str(body)
+        .with_context(|| format!("parsing simple index response for {canonical_name}"))?;
+    let platforms = default_platforms();
+    let mut candidates: Vec<(u32, &SimpleFile, String)> = Vec::new();
+    for file in &index.files {
+        if !file.filename.ends_with(WHEEL_EXTENSION) {
+            continue;
+        }
+        let Ok(parsed) = parse_wheel_filename(Path::new(&file.filename)) else {
+            continue;
+        };
+        if canonicalize(&parsed.dist_name) != canonical_name || parsed.version != *version {
+            continue;
+        }
+        let Ok(wheel_tags) = WheelTag::from_filename_fields(&parsed.tags) else {
+            continue;
+        };
+        let Some(score) = target_compatibility_score(&wheel_tags, target, &platforms) else {
+            continue;
+        };
+        let Some(sha256) = file.hashes.get("sha256") else {
+            continue;
+        };
+        candidates.push((score, file, sha256.clone()));
+    }
+    candidates.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| left.1.filename.cmp(&right.1.filename))
+    });
+    let Some((_, file, sha256)) = candidates.into_iter().next() else {
+        bail!(
+            "no prebuilt wheel found for {canonical_name} {version} compatible with target {target}"
+        );
+    };
+    Ok(WheelFile {
+        filename: file.filename.clone(),
+        url: file.url.clone(),
+        sha256,
+    })
+}
+
+/// Reject a prebuilt version that violates the release-age cooldown.
+fn check_prebuilt_cooldown(
+    body: &str,
+    canonical_name: &str,
+    version: &Version,
+    cooldown: Option<Cooldown>,
+    supports_upload_time: bool,
+    localhost: bool,
+) -> Result<()> {
     if let Some(cooldown) = cooldown {
         let files = parse_files(body, canonical_name)?;
         let upload_time = cooldown::ages(&files)
@@ -442,7 +547,63 @@ pub fn select_prebuilt_wheel_with_cooldown(
             cooldown::Verdict::Skipped | cooldown::Verdict::Allowed => {}
         }
     }
-    select_prebuilt_wheel(body, canonical_name, version, python)
+    Ok(())
+}
+
+/// Score `wheel_tags` against `target`'s accepted tags, or `None` when the
+/// wheel does not serve the target.
+///
+/// [`crate::pytarget::serves_with_platforms`] decides compatibility. Among
+/// compatible wheels, an interpreter-specific tag outranks a generic one, an
+/// exact ABI outranks the stable ABI and `none`, and a platform-specific wheel
+/// outranks `any`.
+fn target_compatibility_score(
+    wheel_tags: &[WheelTag],
+    target: PyTarget,
+    platforms: &[String],
+) -> Option<u32> {
+    if !serves_with_platforms(target, wheel_tags, platforms) {
+        return None;
+    }
+    let interpreter = format!("cp{}{}", target.version.0, target.version.1);
+    let abi = if target.free_threaded {
+        format!("{interpreter}t")
+    } else {
+        interpreter.clone()
+    };
+    let stable_abi = if target.free_threaded {
+        "abi3t"
+    } else {
+        "abi3"
+    };
+    let generic = format!("py{}{}", target.version.0, target.version.1);
+    let major = format!("py{}", target.version.0);
+    let interpreter_score = wheel_tags
+        .iter()
+        .map(|tag| match tag.python.as_str() {
+            python if python == interpreter => 50,
+            python if python == generic => 20,
+            python if python == major => 10,
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0);
+    let abi_score = wheel_tags
+        .iter()
+        .map(|tag| match tag.abi.as_str() {
+            wheel_abi if wheel_abi == abi => 30,
+            wheel_abi if wheel_abi == stable_abi => 20,
+            "none" => 5,
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0);
+    let platform_score = wheel_tags
+        .iter()
+        .map(|tag| u32::from(tag.platform != "any") * 20)
+        .max()
+        .unwrap_or(0);
+    Some(interpreter_score + abi_score + platform_score)
 }
 
 /// Score a wheel's `[python, abi, platform]` tags for the target `python`, or

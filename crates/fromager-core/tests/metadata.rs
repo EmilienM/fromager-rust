@@ -64,7 +64,9 @@ fn setup() -> Fixture {
             sdist_url: format!("https://files.test/{NAME}-{VERSION}.tar.gz"),
             sdist_sha256: "0".repeat(64),
             requires: Vec::new(),
+            target: None,
         }],
+        targets: Vec::new(),
     };
     write_plan(&plan, &work.join("plan.lock")).unwrap();
     write_source(&work);

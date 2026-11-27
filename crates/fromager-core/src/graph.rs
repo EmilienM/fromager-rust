@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
+use pep440_rs::Version;
 use pep508_rs::{Requirement, VerbatimUrl};
 use serde::{Deserialize, Serialize};
 
@@ -67,17 +68,29 @@ pub struct GraphNode {
     /// Active version constraint, if any.
     #[serde(default)]
     pub constraint: Option<String>,
+    /// Target the node is specific to, as a tag such as `cp314`.
+    ///
+    /// `None` is a target-shared node. A target-specific node is keyed
+    /// `name==version@cp314`, the additive extension of the fromager key shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     /// Outgoing edges, in insertion order.
     pub edges: Vec<GraphEdge>,
 }
 
 impl GraphNode {
     /// The node's key: `""` for the root, `"<name>==<version>"` otherwise.
+    ///
+    /// A target-specific node appends `@<target>`.
     pub fn key(&self) -> String {
         if self.canonicalized_name.is_empty() {
             ROOT_KEY.to_owned()
         } else {
-            format!("{}=={}", self.canonicalized_name, self.version)
+            node_key(
+                &self.canonicalized_name,
+                &self.version,
+                self.target.as_deref(),
+            )
         }
     }
 
@@ -89,6 +102,7 @@ impl GraphNode {
             version: "0".to_owned(),
             canonicalized_name: String::new(),
             constraint: None,
+            target: None,
             edges: Vec::new(),
         }
     }
@@ -101,9 +115,71 @@ impl GraphNode {
             version,
             canonicalized_name: name,
             constraint: None,
+            target: None,
             edges: Vec::new(),
         }
     }
+}
+
+/// Build a graph key from its parts, appending the target when present.
+fn node_key(name: &str, version: &str, target: Option<&str>) -> String {
+    match target {
+        Some(target) => format!("{name}=={version}@{target}"),
+        None => format!("{name}=={version}"),
+    }
+}
+
+/// The graph key of a planned package.
+fn plan_package_key(package: &crate::plan::PlanPackage) -> String {
+    node_key(
+        &canonicalize(&package.name),
+        &package.version.to_string(),
+        package.target.as_ref().map(ToString::to_string).as_deref(),
+    )
+}
+
+/// The graph keys of a `(name, version)` pair, each with its target.
+type PlannedVariants = BTreeMap<(String, Version), Vec<(String, Option<String>)>>;
+
+/// Select the graph key(s) a requirement from a parent targets.
+///
+/// A target-specific parent links to the variant of its own target, falling
+/// back to a shared variant. A shared parent links to a shared child, or to
+/// every target variant when the child itself diverges, so no requirement is
+/// dropped from the graph.
+fn resolve_child_keys(
+    candidates: Option<&Vec<(String, Option<String>)>>,
+    parent_target: Option<&str>,
+    spec: &str,
+    parent_name: &str,
+    child_name: &str,
+    child_version: &Version,
+) -> Result<Vec<String>> {
+    let Some(candidates) = candidates else {
+        bail!(
+            "package {parent_name} requires {child_name} {child_version}, which is missing from the plan"
+        );
+    };
+    let matching = |target: Option<&str>| {
+        candidates
+            .iter()
+            .find(|(_, candidate_target)| candidate_target.as_deref() == target)
+            .map(|(key, _)| key.clone())
+    };
+    if let Some(parent_target) = parent_target
+        && let Some(key) = matching(Some(parent_target))
+    {
+        return Ok(vec![key]);
+    }
+    if let Some(key) = matching(None) {
+        return Ok(vec![key]);
+    }
+    let keys: Vec<String> = candidates.iter().map(|(key, _)| key.clone()).collect();
+    ensure!(
+        !keys.is_empty(),
+        "requirement `{spec}` of package {parent_name} targets a package missing from the plan"
+    );
+    Ok(keys)
 }
 
 /// One outgoing edge of a [`GraphNode`].
@@ -227,11 +303,7 @@ impl BuildGraph {
     /// from disk does not try to build the unplanned build dependencies it
     /// carries.
     pub fn set_planned_from_plan(&mut self, plan: &Plan) {
-        self.planned = plan
-            .packages
-            .iter()
-            .map(|package| format!("{}=={}", canonicalize(&package.name), package.version))
-            .collect();
+        self.planned = plan.packages.iter().map(plan_package_key).collect();
     }
 
     /// Build a graph from `plan`, inferring the top-level pins.
@@ -250,15 +322,22 @@ impl BuildGraph {
     ///
     /// Requirements whose markers do not apply to the M0 target are dropped.
     /// Install edges are recorded for every planned requirement and top-level
-    /// edges either from `pins` or, when absent, inferred.
+    /// edges either from `pins` or, when absent, inferred. A target-specific
+    /// package is keyed with its `@target` suffix, and a requirement from a
+    /// target-specific package links to the variant of its own target (or the
+    /// shared variant) rather than to another target's entry.
     fn from_plan_inner(plan: &Plan, pins: Option<&[Pin]>) -> Result<BuildGraph> {
         let environment = marker_environment(DEFAULT_TARGET_PYTHON)?;
         let mut graph = BuildGraph::new();
         let mut keys: BTreeSet<String> = BTreeSet::new();
+        // Planned keys grouped by `(name, version)`, with their target, so a
+        // requirement can select the variant matching its parent's target.
+        let mut variants: PlannedVariants = BTreeMap::new();
         for package in &plan.packages {
             let name = canonicalize(&package.name);
             let version = package.version.to_string();
-            let key = format!("{name}=={version}");
+            let target = package.target.as_ref().map(ToString::to_string);
+            let key = node_key(&name, &version, target.as_deref());
             ensure!(
                 keys.insert(key.clone()),
                 "package {key} appears more than once in the plan"
@@ -267,17 +346,27 @@ impl BuildGraph {
                 download_url: package.sdist_url.clone(),
                 pre_built: false,
                 version,
-                canonicalized_name: name,
+                canonicalized_name: name.clone(),
                 constraint: None,
+                target: target.clone(),
                 edges: Vec::new(),
             });
+            variants
+                .entry((name, package.version.clone()))
+                .or_default()
+                .push((key, target));
         }
 
         let planned = planned_versions(&plan.packages);
         let mut required: BTreeSet<String> = BTreeSet::new();
         for package in &plan.packages {
             let parent_name = canonicalize(&package.name);
-            let parent_key = format!("{parent_name}=={}", package.version);
+            let parent_target = package.target.as_ref().map(ToString::to_string);
+            let parent_key = node_key(
+                &parent_name,
+                &package.version.to_string(),
+                parent_target.as_deref(),
+            );
             for spec in &package.requires {
                 let requirement: Requirement<VerbatimUrl> = spec.parse().with_context(|| {
                     format!("parsing requirement `{spec}` of package {parent_name}")
@@ -291,33 +380,49 @@ impl BuildGraph {
                         .with_context(|| {
                             format!("resolving requirement `{spec}` of package {parent_name}")
                         })?;
-                let child_key = format!("{child_name}=={child_version}");
-                ensure!(
-                    graph.nodes.contains_key(&child_key),
-                    "package {parent_name} requires {child_name} {child_version}, which is missing from the plan"
-                );
-                required.insert(child_key.clone());
-                graph.add_edge(
-                    &parent_key,
-                    GraphEdge {
-                        key: child_key,
-                        req_type: ReqType::Install,
-                        req: spec.clone(),
-                    },
+                let child_keys = resolve_child_keys(
+                    variants.get(&(child_name.clone(), child_version.clone())),
+                    parent_target.as_deref(),
+                    spec,
+                    &parent_name,
+                    &child_name,
+                    &child_version,
                 )?;
+                for child_key in child_keys {
+                    required.insert(child_key.clone());
+                    graph.add_edge(
+                        &parent_key,
+                        GraphEdge {
+                            key: child_key,
+                            req_type: ReqType::Install,
+                            req: spec.clone(),
+                        },
+                    )?;
+                }
             }
         }
 
         let top_level: Vec<String> = match pins {
-            Some(pins) => pins
-                .iter()
-                .map(|pin| format!("{}=={}", pin.name, pin.version))
-                .collect(),
+            Some(pins) => {
+                let mut keys = Vec::new();
+                for pin in pins {
+                    let pin_name = canonicalize(&pin.name);
+                    let Some(matches) = variants.get(&(pin_name.clone(), pin.version.clone()))
+                    else {
+                        bail!(
+                            "top-level pin {}=={} is missing from the plan",
+                            pin.name,
+                            pin.version
+                        );
+                    };
+                    keys.extend(matches.iter().map(|(key, _)| key.clone()));
+                }
+                keys
+            }
             None => plan
                 .packages
                 .iter()
-                .map(|package| (canonicalize(&package.name), package))
-                .map(|(name, package)| format!("{name}=={}", package.version))
+                .map(plan_package_key)
                 .filter(|key| !required.contains(key))
                 .collect(),
         };

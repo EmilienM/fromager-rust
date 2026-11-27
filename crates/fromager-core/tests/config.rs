@@ -517,3 +517,136 @@ fn test_patch_file_traversal_is_rejected_at_load() {
         "got: {err:#}"
     );
 }
+
+// Python targets: `settings.targets` declares the target axis, while `python`
+// remains the derived default target for a legacy settings file.
+
+use fromager_core::config::{DeclaredTarget, parse_targets};
+use fromager_core::pytarget::PyTarget;
+
+fn target(text: &str) -> PyTarget {
+    PyTarget::parse(text).unwrap()
+}
+
+#[test]
+fn test_settings_default_target_is_cp312() {
+    // Arrange: an empty settings file carries the built-in defaults.
+    let empty = fixture("settings_empty.yaml");
+
+    // Act
+    let settings = load_settings(&empty).unwrap();
+
+    // Assert: the default target is cp312, primary and required.
+    assert_eq!(settings.targets, vec!["cp312".to_owned()]);
+    assert_eq!(
+        parse_targets(&settings.targets).unwrap(),
+        vec![DeclaredTarget {
+            target: target("cp312"),
+            required: true,
+        }]
+    );
+}
+
+#[test]
+fn test_settings_python_derives_the_default_target() {
+    // Arrange: a legacy settings file names only the Python version.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.yaml");
+    fs::write(&path, "python: \"3.13\"\n").unwrap();
+
+    // Act
+    let settings = load_settings(&path).unwrap();
+
+    // Assert: the declared Python version becomes the default target.
+    assert_eq!(settings.targets, vec!["cp313".to_owned()]);
+    assert_eq!(settings.python, "3.13");
+}
+
+#[test]
+fn test_settings_explicit_targets_are_kept() {
+    // Arrange: a settings file declares the target list with suffixes.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.yaml");
+    fs::write(
+        &path,
+        "targets:\n  - cp312\n  - \"cp314:required\"\n  - \"cp314t:optional\"\n",
+    )
+    .unwrap();
+
+    // Act
+    let settings = load_settings(&path).unwrap();
+
+    // Assert: the raw declarations survive for the parser.
+    assert_eq!(
+        settings.targets,
+        vec![
+            "cp312".to_owned(),
+            "cp314:required".to_owned(),
+            "cp314t:optional".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn test_parse_targets_first_is_primary_and_required() {
+    // Arrange and act: a bare list, and one with explicit suffixes.
+    let bare = parse_targets(&["cp312".to_owned(), "cp314".to_owned()]).unwrap();
+    let suffixed = parse_targets(&[
+        "cp312".to_owned(),
+        "cp314:required".to_owned(),
+        "cp314t:optional".to_owned(),
+    ])
+    .unwrap();
+
+    // Assert: the first target is always required, later ones default optional.
+    assert_eq!(
+        bare,
+        vec![
+            DeclaredTarget {
+                target: target("cp312"),
+                required: true,
+            },
+            DeclaredTarget {
+                target: target("cp314"),
+                required: false,
+            },
+        ]
+    );
+    assert!(
+        suffixed[0].required,
+        "the primary target is always required"
+    );
+    assert!(suffixed[1].required);
+    assert!(!suffixed[2].required);
+}
+
+#[test]
+fn test_parse_targets_rejects_an_optional_primary() {
+    // Arrange: an explicit `:optional` on the first target contradicts the
+    // primary-is-required rule.
+    let err = parse_targets(&["cp312:optional".to_owned(), "cp314".to_owned()])
+        .expect_err("the primary target cannot be optional");
+
+    // Assert
+    assert!(format!("{err:#}").contains("first target"), "got: {err:#}");
+}
+
+#[test]
+fn test_parse_targets_rejects_invalid_declarations() {
+    // Act and assert: empty lists, bad tags, bad suffixes, and extra fields
+    // are all rejected.
+    assert!(parse_targets(&[]).is_err());
+    for bad in [
+        "",
+        "cp",
+        "pp310",
+        "cp312:bogus",
+        "cp312:required:extra",
+        "cp312:",
+    ] {
+        assert!(
+            parse_targets(&[bad.to_owned()]).is_err(),
+            "{bad:?} must be rejected"
+        );
+    }
+}

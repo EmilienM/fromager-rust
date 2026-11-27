@@ -569,7 +569,9 @@ mod tests {
                 sdist_url: format!("https://files.test/{name}-1.0.0.tar.gz"),
                 sdist_sha256: "0".repeat(64),
                 requires: Vec::new(),
+                target: None,
             }],
+            targets: Vec::new(),
         }
     }
 

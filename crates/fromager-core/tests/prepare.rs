@@ -194,7 +194,9 @@ async fn test_prepare_end_to_end_local() {
             sdist_url: url.clone(),
             sdist_sha256: digest.clone(),
             requires: Vec::new(),
+            target: None,
         }],
+        targets: Vec::new(),
     };
     write_plan(&plan, &work.path().join("plan.lock")).unwrap();
 
@@ -241,6 +243,7 @@ fn planned_package(url: &str) -> PlanPackage {
         sdist_url: url.to_owned(),
         sdist_sha256: "0".repeat(64),
         requires: Vec::new(),
+        target: None,
     }
 }
 
@@ -357,7 +360,9 @@ fn write_plan_with_url(work: &Path, name: &str, package_version: &str, sdist_url
             sdist_url: sdist_url.to_owned(),
             sdist_sha256: "0".repeat(64),
             requires: Vec::new(),
+            target: None,
         }],
+        targets: Vec::new(),
     };
     write_plan(&plan, &work.join("plan.lock")).unwrap();
 }
@@ -659,6 +664,7 @@ async fn test_stage_tag_archive_saves_a_canonical_file_name() {
         sdist_url: format!("{base}/repos/org/repo/tarball/v1.0.0"),
         sdist_sha256: String::new(),
         requires: Vec::new(),
+        target: None,
     };
     let request = SourceRequest {
         kind: SourceKind::Tarball,
@@ -695,6 +701,7 @@ async fn test_stage_tag_archive_rejects_a_foreign_host() {
         sdist_url: "https://evil.test/repos/org/repo/tarball/v1.0.0".to_owned(),
         sdist_sha256: String::new(),
         requires: Vec::new(),
+        target: None,
     };
     let request = SourceRequest {
         kind: SourceKind::Tarball,
@@ -736,7 +743,9 @@ async fn test_prepare_rejects_a_tampered_tag_archive_host() {
             sdist_url: "https://evil.test/archive.tar.gz".to_owned(),
             sdist_sha256: String::new(),
             requires: Vec::new(),
+            target: None,
         }],
+        targets: Vec::new(),
     };
     write_plan(&plan, &work.path().join("plan.lock")).unwrap();
     fs::write(
@@ -862,6 +871,7 @@ async fn test_stage_source_stages_both_download_kinds() {
             sdist_url: url.clone(),
             sdist_sha256: String::new(),
             requires: Vec::new(),
+            target: None,
         };
         let source = SourceRequest {
             kind,
@@ -904,7 +914,9 @@ async fn test_prepare_applies_sdist_patch_operations() {
             sdist_url: url,
             sdist_sha256: digest,
             requires: Vec::new(),
+            target: None,
         }],
+        targets: Vec::new(),
     };
     write_plan(&plan, &work.path().join("plan.lock")).unwrap();
     let settings_dir = tempfile::tempdir().unwrap();
@@ -982,7 +994,9 @@ async fn test_prepare_records_provenance_for_a_patched_vendored_source() {
             sdist_url: url.clone(),
             sdist_sha256: digest.clone(),
             requires: Vec::new(),
+            target: None,
         }],
+        targets: Vec::new(),
     };
     write_plan(&plan, &work.path().join("plan.lock")).unwrap();
     let patches = tempfile::tempdir().unwrap();

@@ -12,11 +12,12 @@ use pep508_rs::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::config::{PackageSettings, Settings, load_package_settings};
+use crate::config::{PackageSettings, Settings, load_package_settings, parse_targets};
 use crate::cooldown::{
     self, Cooldown, CooldownContext, CooldownWarnings, ProviderKind, effective_cooldown,
 };
 use crate::index::{IndexClient, UploadTime, parse_files};
+use crate::pytarget::PyTarget;
 use crate::requirements::{Constraints, Pin, canonicalize};
 use crate::source::{
     DEFAULT_INDEX_URL, SourceKind, SourceResolver, effective_source, index_supports_upload_time,
@@ -53,6 +54,18 @@ pub struct PlanPackage {
     pub sdist_sha256: String,
     /// Marker-evaluated PEP 508 requirements of the package.
     pub requires: Vec<String>,
+    /// Target this entry is specific to, when targets diverge.
+    ///
+    /// `None` is a target-shared entry: every declared target resolves it
+    /// identically. `Some(target)` marks an entry whose resolution differs per
+    /// target; the graph keys it as `name==version@cp314`, while a shared entry
+    /// keeps `name==version`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_target"
+    )]
+    pub target: Option<PyTarget>,
 }
 
 /// How the plan was resolved.
@@ -72,8 +85,73 @@ pub struct Plan {
     pub variant: String,
     /// Resolution mode.
     pub mode: PlanMode,
+    /// Declared Python targets, primary first.
+    ///
+    /// Serialized as tag strings such as `cp312` and `cp314t`. A plan written
+    /// before the multi-target axis existed has no list and reads as the
+    /// legacy single `cp312` target.
+    #[serde(default = "legacy_targets", with = "target_list")]
+    pub targets: Vec<PyTarget>,
     /// Planned packages, in resolution order.
     pub packages: Vec<PlanPackage>,
+}
+
+/// The target list of a plan written before the multi-target axis existed.
+fn legacy_targets() -> Vec<PyTarget> {
+    vec![PyTarget {
+        version: (3, 12),
+        free_threaded: false,
+    }]
+}
+
+/// Serialize the plan's targets as their tag strings.
+mod target_list {
+    use super::PyTarget;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        targets: &[PyTarget],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        targets
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<PyTarget>, D::Error> {
+        let tags = Vec::<String>::deserialize(deserializer)?;
+        tags.iter()
+            .map(|tag| PyTarget::parse(tag).map_err(serde::de::Error::custom))
+            .collect()
+    }
+}
+
+/// Serialize an optional per-package target as its tag string.
+mod optional_target {
+    use super::PyTarget;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        target: &Option<PyTarget>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        target
+            .as_ref()
+            .map(ToString::to_string)
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<PyTarget>, D::Error> {
+        let tag = Option::<String>::deserialize(deserializer)?;
+        tag.map(|tag| PyTarget::parse(&tag).map_err(serde::de::Error::custom))
+            .transpose()
+    }
 }
 
 /// Map the canonical name of every planned package to its resolved version.
@@ -129,6 +207,19 @@ pub fn read_plan(path: &Path) -> Result<Plan> {
 /// its own solver project only, and a package whose effective variant is
 /// prebuilt may be wheel-only in `uv.lock`; see
 /// [`parse_uv_lock_with_prebuilt`].
+///
+/// Resolution runs once per `(pin, target)`. The ephemeral solver project pins
+/// `requires-python` to the target's `X.Y` version, so uv's universal lock
+/// holds only the packages valid for that interpreter range, and `UV_PYTHON`
+/// selects a matching interpreter. Each lock's markers are then evaluated
+/// against the target's marker environment. uv-closure packages that every
+/// target resolves identically are deduplicated into one target-shared entry;
+/// an entry whose requirements or source differ, or that only some targets
+/// resolve, is emitted once per target with `target: Some(..)`, which the graph
+/// keys as `name==version@cp314`. Provider-resolved pins do not depend on the
+/// target, so they resolve once and are shared.
+///
+/// Cooldown and version-listing remain display paths and are target-agnostic.
 pub async fn resolve(
     pins: &[Pin],
     constraints: &Constraints,
@@ -153,6 +244,10 @@ pub async fn resolve(
             pin.version
         );
     }
+    let declared =
+        parse_targets(&settings.targets).context("validating the declared Python targets")?;
+    let targets: Vec<PyTarget> = declared.iter().map(|declared| declared.target).collect();
+    let multi_target = targets.len() > 1;
 
     let cache_dir = work_dir.join(UV_CACHE_DIR);
     fs::create_dir_all(&cache_dir)
@@ -162,7 +257,12 @@ pub async fn resolve(
     let bootstrap_time = UploadTime::now();
     let mut warnings = CooldownWarnings::default();
     let mut uv_verified = false;
-    let mut sub_plans = Vec::with_capacity(pins.len());
+    // Provider-resolved pins bypass uv and do not depend on the target, so they
+    // resolve once and are shared by every target's plan.
+    let mut provider_sub_plans: Vec<Vec<PlanPackage>> = Vec::new();
+    // uv sub-plans per target, in declaration order.
+    let mut uv_sub_plans: Vec<Vec<(SubPlanOrigin, Vec<PlanPackage>)>> =
+        targets.iter().map(|_| Vec::new()).collect();
     for (index, pin) in pins.iter().enumerate() {
         let canonical = canonicalize(&pin.name);
         let package_settings = match &settings_dir {
@@ -192,37 +292,59 @@ pub async fn resolve(
         // `wheel_server_url` or `resolver_dist.sdist_server_url`) resolves
         // there without widening the indexes of every other pin.
         let per_package_index = source.index_url().filter(|url| *url != DEFAULT_INDEX_URL);
-        let sub_plan = match resolve_provider_pin_with(pin, &source, cooldown, &mut warnings)
+        let provider = resolve_provider_pin_with(pin, &source, cooldown, &mut warnings)
             .await
-            .with_context(|| format!("resolving pin {}=={}", pin.name, pin.version))?
-        {
-            Some(sub_plan) => (SubPlanOrigin::Provider, sub_plan),
-            None => {
-                if !uv_verified {
-                    verify_uv().await?;
-                    uv_verified = true;
-                }
-                let sub_plan = resolve_pin(
-                    pin,
-                    index,
-                    constraints,
-                    settings,
-                    settings_dir.as_deref(),
-                    &work_dir,
-                    per_package_index,
+            .with_context(|| format!("resolving pin {}=={}", pin.name, pin.version))?;
+        if let Some(sub_plan) = provider {
+            provider_sub_plans.push(sub_plan);
+            continue;
+        }
+        if !uv_verified {
+            verify_uv().await?;
+            uv_verified = true;
+        }
+        for (target_index, target) in targets.iter().enumerate() {
+            let sub_plan = resolve_pin(
+                pin,
+                index,
+                *target,
+                multi_target,
+                constraints,
+                settings,
+                settings_dir.as_deref(),
+                &work_dir,
+                per_package_index,
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "resolving pin {}=={} for target {target}",
+                    pin.name, pin.version
                 )
-                .await
-                .with_context(|| format!("resolving pin {}=={}", pin.name, pin.version))?;
-                (SubPlanOrigin::Uv, sub_plan)
-            }
-        };
-        sub_plans.push(sub_plan);
+            })?;
+            uv_sub_plans[target_index].push((SubPlanOrigin::Uv, sub_plan));
+        }
+    }
+
+    let mut per_target = Vec::with_capacity(targets.len());
+    for (target, mut sub_plans) in targets.iter().zip(uv_sub_plans) {
+        // Provider entries participate in every target's merge so a provider
+        // pin outranks a uv-closure entry of the same distribution, exactly as
+        // in a single-target plan.
+        let mut merged_inputs: Vec<(SubPlanOrigin, Vec<PlanPackage>)> = provider_sub_plans
+            .iter()
+            .cloned()
+            .map(|sub_plan| (SubPlanOrigin::Provider, sub_plan))
+            .collect();
+        merged_inputs.append(&mut sub_plans);
+        per_target.push((*target, merge_packages(merged_inputs)));
     }
 
     Ok(Plan {
         variant: settings.variant.clone(),
         mode: PlanMode::PerPackage,
-        packages: merge_packages(sub_plans),
+        targets,
+        packages: merge_targets(per_target),
     })
 }
 
@@ -385,6 +507,7 @@ async fn resolve_download_pin(
         sdist_url: url,
         sdist_sha256: String::new(),
         requires: Vec::new(),
+        target: None,
     }])
 }
 
@@ -483,28 +606,41 @@ async fn resolve_git_pin(
         sdist_url: url,
         sdist_sha256: String::new(),
         requires: Vec::new(),
+        target: None,
     }])
 }
 
-/// Resolve one pin into its own closure.
+/// Resolve one pin for one Python target into its own closure.
 ///
 /// `index` keeps each pin's ephemeral project and lock distinct, even when the
-/// same pin is passed twice. `per_package_index` is added to that project's
-/// index set only. `settings_dir` and the active variant decide which lock
-/// packages are prebuilt and may therefore be wheel-only.
+/// same pin is passed twice; a multi-target run also appends the target tag to
+/// the directory so one target's lock never overwrites another's. The solver
+/// project pins `requires-python` to the target version, which narrows uv's
+/// universal lock to that target: a dependency excluded by `Requires-Python`
+/// or by a marker for that range is absent from the lock. The lock's markers
+/// are then evaluated against the target's marker environment. `index` and
+/// `multi_target` only name the solver directory. `settings_dir` and the active
+/// variant decide which lock packages are prebuilt and may therefore be
+/// wheel-only.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_pin(
     pin: &Pin,
     index: usize,
+    target: PyTarget,
+    multi_target: bool,
     constraints: &Constraints,
     settings: &Settings,
     settings_dir: Option<&Path>,
     work_dir: &Path,
     per_package_index: Option<&str>,
 ) -> Result<Vec<PlanPackage>> {
-    let uv_src = work_dir
-        .join(UV_SRC_DIR)
-        .join(format!("{index}-{}-{}", pin.name, pin.version));
+    let dir_name = if multi_target {
+        format!("{index}-{}-{}-{}", pin.name, pin.version, target)
+    } else {
+        // Keep the single-target directory name stable for existing work dirs.
+        format!("{index}-{}-{}", pin.name, pin.version)
+    };
+    let uv_src = work_dir.join(UV_SRC_DIR).join(dir_name);
     fs::create_dir_all(&uv_src)
         .with_context(|| format!("creating solver directory {}", uv_src.display()))?;
     write_solver_project(
@@ -513,16 +649,31 @@ async fn resolve_pin(
         constraints,
         settings,
         per_package_index,
+        &target_python_version(target),
     )?;
-    run_uv_lock(&uv_src, work_dir, settings).await?;
+    run_uv_lock(&uv_src, work_dir, settings, target).await?;
 
     let lock_path = uv_src.join("uv.lock");
     let lock_text = fs::read_to_string(&lock_path)
         .with_context(|| format!("reading {}", lock_path.display()))?;
     let prebuilt = prebuilt_packages(&lock_text, settings_dir, &settings.variant)?;
-    let mut packages = parse_uv_lock_with_prebuilt(&lock_text, &prebuilt)?;
+    let packages = lock_packages_for_target(&lock_text, target, &prebuilt)?;
+    retain_reachable(packages, std::slice::from_ref(pin))
+}
 
-    let environment = marker_environment(&settings.python)?;
+/// Convert a `uv.lock` into plan packages evaluated for one Python target.
+///
+/// The lock is universal, but `requires-python` narrowed it to the target.
+/// Each dependency marker is then evaluated against the target's marker
+/// environment, dropping the branches that do not apply, so two targets can
+/// produce different closures from the same textual lock.
+fn lock_packages_for_target(
+    lock_text: &str,
+    target: PyTarget,
+    prebuilt: &BTreeSet<String>,
+) -> Result<Vec<PlanPackage>> {
+    let mut packages = parse_uv_lock_with_prebuilt(lock_text, prebuilt)?;
+    let environment = marker_environment_for_target(target)?;
     for package in &mut packages {
         let mut requires = Vec::with_capacity(package.requires.len());
         for spec in &package.requires {
@@ -532,7 +683,96 @@ async fn resolve_pin(
         }
         package.requires = requires;
     }
-    retain_reachable(packages, std::slice::from_ref(pin))
+    Ok(packages)
+}
+
+/// Merge per-target plans into the final plan.
+///
+/// A package that every target resolves identically (same sdist, digest, and
+/// requirements) becomes one target-shared entry with no target suffix. A
+/// package whose resolution differs, or that only some targets resolve, is
+/// emitted once per target that has it with `target: Some(target)`, which the
+/// graph renders as `name==version@cp314`.
+///
+/// Output order follows the declared target order and, within a target, its
+/// resolution order, so the primary target reads first and any package absent
+/// from the primary is appended when its first target reaches it.
+fn merge_targets(per_target: Vec<(PyTarget, Vec<PlanPackage>)>) -> Vec<PlanPackage> {
+    let targets: Vec<PyTarget> = per_target.iter().map(|(target, _)| *target).collect();
+    let maps: Vec<BTreeMap<(String, Version), PlanPackage>> = per_target
+        .iter()
+        .map(|(_, packages)| {
+            packages
+                .iter()
+                .map(|package| {
+                    (
+                        (canonicalize(&package.name), package.version.clone()),
+                        package.clone(),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut merged = Vec::new();
+    let mut seen: BTreeSet<(String, Version)> = BTreeSet::new();
+    for packages in per_target.iter().map(|(_, packages)| packages) {
+        for package in packages {
+            let key = (canonicalize(&package.name), package.version.clone());
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let shared = maps.iter().all(|map| {
+                map.get(&key)
+                    .is_some_and(|entry| same_resolution(entry, package))
+            });
+            if shared {
+                let mut entry = package.clone();
+                entry.target = None;
+                merged.push(entry);
+            } else {
+                for (target, map) in targets.iter().zip(&maps) {
+                    if let Some(entry) = map.get(&key) {
+                        let mut entry = entry.clone();
+                        entry.target = Some(*target);
+                        merged.push(entry);
+                    }
+                }
+            }
+        }
+    }
+    merged
+}
+
+/// Whether two plan entries describe the same resolution, ignoring the target.
+fn same_resolution(left: &PlanPackage, right: &PlanPackage) -> bool {
+    canonicalize(&left.name) == canonicalize(&right.name)
+        && left.version == right.version
+        && left.sdist_url == right.sdist_url
+        && left.sdist_sha256 == right.sdist_sha256
+        && sorted_requirements(&left.requires) == sorted_requirements(&right.requires)
+}
+
+/// Sort and deduplicate requirements so order alone never marks divergence.
+fn sorted_requirements(requires: &[String]) -> Vec<&str> {
+    let mut sorted: Vec<&str> = requires.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted
+}
+
+/// The `X.Y` Python version of `target`, e.g. `3.14`.
+fn target_python_version(target: PyTarget) -> String {
+    format!("{}.{}", target.version.0, target.version.1)
+}
+
+/// The interpreter selector uv understands for `target`, e.g. `3.14` or `3.14t`.
+fn target_python_selector(target: PyTarget) -> String {
+    let mut selector = target_python_version(target);
+    if target.free_threaded {
+        selector.push('t');
+    }
+    selector
 }
 
 /// Which resolution path produced a per-pin sub-plan.
@@ -766,6 +1006,16 @@ pub(crate) fn marker_environment(python: &str) -> Result<MarkerEnvironment> {
     .with_context(|| format!("building a marker environment for Python {python}"))
 }
 
+/// Build the marker environment for a declared Python target.
+///
+/// This generalizes [`marker_environment`] to the multi-target axis: the
+/// interpreter version comes from the target, while the rest of the M0
+/// environment (Linux, CPython) stays as fromager assumes.
+pub(crate) fn marker_environment_for_target(target: PyTarget) -> Result<MarkerEnvironment> {
+    marker_environment(&target_python_version(target))
+        .with_context(|| format!("building a marker environment for target {target}"))
+}
+
 /// Evaluate `spec` for `environment`, returning it without its marker when
 /// the marker applies.
 pub(crate) fn evaluate_requirement(
@@ -783,12 +1033,16 @@ pub(crate) fn evaluate_requirement(
 }
 
 /// Write the ephemeral solver project to `path`.
+///
+/// `python` is the target's `X.Y` version: it becomes `requires-python`, which
+/// narrows uv's universal lock to the target's interpreter range.
 fn write_solver_project(
     path: &Path,
     pins: &[Pin],
     constraints: &Constraints,
     settings: &Settings,
     per_package_index: Option<&str>,
+    python: &str,
 ) -> Result<()> {
     let mut indexes: Vec<SolverIndex> = settings
         .indexes
@@ -821,7 +1075,7 @@ fn write_solver_project(
         project: SolverMetadata {
             name: SOLVER_PROJECT_NAME,
             version: "0",
-            requires_python: format!("=={}.*", settings.python),
+            requires_python: format!("=={python}.*"),
             dependencies: pins
                 .iter()
                 .map(|pin| format!("{}=={}", pin.name, pin.version))
@@ -859,12 +1113,23 @@ fn constraint_dependencies(constraints: &Constraints) -> Vec<String> {
 }
 
 /// Run `uv lock` in `uv_src`, logging stdout and stderr.
-async fn run_uv_lock(uv_src: &Path, work_dir: &Path, settings: &Settings) -> Result<()> {
+///
+/// `UV_PYTHON` is set to the target's interpreter so uv can satisfy the
+/// project's `requires-python`; without it uv would fall back to the ambient
+/// interpreter and reject a target whose version differs.
+async fn run_uv_lock(
+    uv_src: &Path,
+    work_dir: &Path,
+    settings: &Settings,
+    target: PyTarget,
+) -> Result<()> {
+    let mut env = uv_env(work_dir, settings, false);
+    env.insert("UV_PYTHON".to_owned(), target_python_selector(target));
     let output = tokio::process::Command::new("uv")
         .arg("lock")
         .current_dir(uv_src)
         .env_clear()
-        .envs(uv_env(work_dir, settings, false))
+        .envs(env)
         .output()
         .await
         .context("running `uv lock`; uv must be installed and on PATH")?;
@@ -989,6 +1254,7 @@ pub fn parse_uv_lock_with_prebuilt(
             sdist_url,
             sdist_sha256,
             requires,
+            target: None,
         });
     }
     pin_requirements(&mut packages);
@@ -1132,6 +1398,11 @@ struct UvDependency {
 mod tests {
     use super::*;
     use crate::config::IndexConfig;
+    use crate::pytarget::PyTarget;
+
+    fn target(text: &str) -> PyTarget {
+        PyTarget::parse(text).unwrap()
+    }
 
     fn package(name: &str, requires: &[&str]) -> PlanPackage {
         package_at(name, "1.0", requires)
@@ -1144,6 +1415,7 @@ mod tests {
             sdist_url: format!("https://files.test/{name}-{package_version}.tar.gz"),
             sdist_sha256: "0".repeat(64),
             requires: requires.iter().map(|spec| (*spec).to_owned()).collect(),
+            target: None,
         }
     }
 
@@ -1154,6 +1426,7 @@ mod tests {
             sdist_url: format!("git+https://git.test/org/{name}@v{package_version}"),
             sdist_sha256: String::new(),
             requires: Vec::new(),
+            target: None,
         }
     }
 
@@ -1294,6 +1567,7 @@ mod tests {
         let plan = Plan {
             variant: "cpu".to_owned(),
             mode: PlanMode::PerPackage,
+            targets: vec![target("cp312")],
             packages: merge_packages(sub_plans),
         };
         let pins = vec![
@@ -1387,6 +1661,15 @@ mod tests {
         settings: &Settings,
         per_package_index: Option<&str>,
     ) -> toml::Value {
+        let python = settings.python.clone();
+        wrote_solver_project_with_python(settings, per_package_index, &python)
+    }
+
+    fn wrote_solver_project_with_python(
+        settings: &Settings,
+        per_package_index: Option<&str>,
+        python: &str,
+    ) -> toml::Value {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pyproject.toml");
         write_solver_project(
@@ -1395,6 +1678,7 @@ mod tests {
             &Constraints::default(),
             settings,
             per_package_index,
+            python,
         )
         .unwrap();
         toml::from_str(&fs::read_to_string(path).unwrap()).unwrap()
@@ -1478,5 +1762,200 @@ mod tests {
 
         // Assert: the index is not duplicated.
         assert_eq!(project["tool"]["uv"]["index"].as_array().unwrap().len(), 1);
+    }
+
+    // Per-target resolution: each target gets its own marker environment and
+    // solver project, and the merged plan keeps only divergent entries
+    // target-specific.
+
+    #[test]
+    fn test_marker_environment_uses_the_target_version() {
+        // Arrange: two environments built from the declared targets.
+        let old = marker_environment_for_target(target("cp312")).unwrap();
+        let new = marker_environment_for_target(target("cp314")).unwrap();
+
+        // Act and assert: a python_version marker selects the matching target.
+        let below = "foo; python_version < \"3.14\"";
+        assert!(evaluate_requirement(below, &old).unwrap().is_some());
+        assert!(evaluate_requirement(below, &new).unwrap().is_none());
+
+        let at_least = "bar; python_version >= \"3.14\"";
+        assert!(evaluate_requirement(at_least, &old).unwrap().is_none());
+        assert!(evaluate_requirement(at_least, &new).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_lock_packages_are_evaluated_per_target() {
+        // Arrange: a universal lock whose root depends on foo before 3.14 and
+        // bar from 3.14, the marker-splitting shape uv emits.
+        let lock = r#"
+version = 1
+
+[[package]]
+name = "root"
+version = "1.0"
+source = { registry = "https://pypi.test/simple" }
+sdist = { url = "https://files.test/root-1.0.tar.gz", hash = "sha256:aa" }
+dependencies = [
+    { name = "foo", version = "1.0", marker = "python_full_version < '3.14'" },
+    { name = "bar", version = "1.0", marker = "python_full_version >= '3.14'" },
+]
+
+[[package]]
+name = "foo"
+version = "1.0"
+source = { registry = "https://pypi.test/simple" }
+sdist = { url = "https://files.test/foo-1.0.tar.gz", hash = "sha256:bb" }
+
+[[package]]
+name = "bar"
+version = "1.0"
+source = { registry = "https://pypi.test/simple" }
+sdist = { url = "https://files.test/bar-1.0.tar.gz", hash = "sha256:cc" }
+"#;
+        let pin = Pin {
+            name: "root".to_owned(),
+            version: "1.0".parse().unwrap(),
+        };
+
+        // Act: evaluate the lock for each target and keep its closure.
+        let closure = |target| {
+            let packages = lock_packages_for_target(lock, target, &BTreeSet::new()).unwrap();
+            retain_reachable(packages, std::slice::from_ref(&pin))
+                .unwrap()
+                .into_iter()
+                .map(|package| package.name)
+                .collect::<Vec<String>>()
+        };
+        let cp312 = closure(target("cp312"));
+        let cp314 = closure(target("cp314"));
+
+        // Assert: each target's marker environment selects its own branch.
+        assert_eq!(cp312, vec!["root".to_owned(), "foo".to_owned()]);
+        assert_eq!(cp314, vec!["root".to_owned(), "bar".to_owned()]);
+    }
+
+    #[test]
+    fn test_merge_targets_dedupes_identical_packages() {
+        // Arrange: the same package resolved identically for both targets.
+        let per_target = vec![
+            (
+                target("cp312"),
+                vec![package_at("shared", "1.0", &["dep==1.0"])],
+            ),
+            (
+                target("cp314"),
+                vec![package_at("shared", "1.0", &["dep==1.0"])],
+            ),
+        ];
+
+        // Act
+        let merged = merge_targets(per_target);
+
+        // Assert: one target-shared entry, with no target suffix.
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].target, None);
+    }
+
+    #[test]
+    fn test_merge_targets_marks_only_divergent_entries_with_a_target() {
+        // Arrange: root resolves a different dependency per target, and each
+        // branch dependency exists in only one target.
+        let per_target = vec![
+            (
+                target("cp312"),
+                vec![
+                    package_at("root", "1.0", &["foo==1.0"]),
+                    package_at("foo", "1.0", &[]),
+                ],
+            ),
+            (
+                target("cp314"),
+                vec![
+                    package_at("root", "1.0", &["bar==1.0"]),
+                    package_at("bar", "1.0", &[]),
+                ],
+            ),
+        ];
+
+        // Act
+        let merged = merge_targets(per_target);
+
+        // Assert: each divergent package appears once per target it serves.
+        let keys: Vec<(String, String, Option<PyTarget>)> = merged
+            .iter()
+            .map(|package| {
+                (
+                    package.name.clone(),
+                    package.version.to_string(),
+                    package.target,
+                )
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("root".to_owned(), "1.0".to_owned(), Some(target("cp312"))),
+                ("root".to_owned(), "1.0".to_owned(), Some(target("cp314"))),
+                ("foo".to_owned(), "1.0".to_owned(), Some(target("cp312"))),
+                ("bar".to_owned(), "1.0".to_owned(), Some(target("cp314"))),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_merge_targets_single_target_stays_shared() {
+        // Arrange: the default single-target plan.
+        let per_target = vec![(
+            target("cp312"),
+            vec![
+                package_at("root", "1.0", &["dep==1.0"]),
+                package_at("dep", "1.0", &[]),
+            ],
+        )];
+
+        // Act
+        let merged = merge_targets(per_target);
+
+        // Assert: nothing is target-specific, so the plan shape is unchanged.
+        assert!(merged.iter().all(|package| package.target.is_none()));
+    }
+
+    #[test]
+    fn test_plan_roundtrip_serializes_targets_as_tag_strings() {
+        // Arrange: a plan with two targets and one target-specific entry.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan.lock");
+        let mut plan = Plan {
+            variant: "cpu".to_owned(),
+            mode: PlanMode::PerPackage,
+            targets: vec![target("cp312"), target("cp314")],
+            packages: vec![package_at("demo", "1.0", &[])],
+        };
+        plan.packages[0].target = Some(target("cp314"));
+
+        // Act
+        write_plan(&plan, &path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let read = read_plan(&path).unwrap();
+
+        // Assert: the tag strings appear in the file and round-trip.
+        assert!(text.contains("cp314"), "got:\n{text}");
+        assert_eq!(read, plan);
+    }
+
+    #[test]
+    fn test_solver_project_pins_the_target_python() {
+        // Arrange: the default settings, solved for cp314.
+        let settings = Settings::default();
+
+        // Act
+        let project = wrote_solver_project_with_python(&settings, None, "3.14");
+
+        // Assert: requires-python narrows the universal lock to the target.
+        assert_eq!(
+            project["project"]["requires-python"].as_str(),
+            Some("==3.14.*")
+        );
     }
 }

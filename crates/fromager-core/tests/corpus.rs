@@ -291,7 +291,9 @@ async fn test_build_dir_redirects_the_source_root_through_the_pipeline() {
             sdist_url: format!("{base}/files/nested_demo-1.0.0.tar.gz"),
             sdist_sha256: digest.clone(),
             requires: Vec::new(),
+            target: None,
         }],
+        targets: Vec::new(),
     };
     fs::create_dir_all(&work).unwrap();
     write_plan(&plan, &work.join("plan.lock")).unwrap();
@@ -420,7 +422,9 @@ async fn test_finish_ignores_a_non_file_sdist_filename() {
             sdist_url: "https://files.test/demo-1.0.0.tar.gz".to_owned(),
             sdist_sha256: "0".repeat(64),
             requires: Vec::new(),
+            target: None,
         }],
+        targets: Vec::new(),
     };
     fromager_core::plan::write_plan(&plan, &work.join("plan.lock")).unwrap();
     fs::write(work.join("index/demo-1.0.0-py3-none-any.whl"), b"wheel").unwrap();

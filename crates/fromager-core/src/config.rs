@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::patchops::{PatchOp, ProjectOverride};
+use crate::pytarget::PyTarget;
 use crate::source::SourceResolver;
 
 /// A package index: a short name and the URL of its simple API.
@@ -38,7 +39,20 @@ pub struct Settings {
     /// Build variant, such as `cpu` or `cuda`.
     pub variant: String,
     /// Python version to build for, such as `3.12`.
+    ///
+    /// This is the legacy single-target knob. When [`Settings::targets`] is
+    /// declared, the targets are authoritative and this value is left as it
+    /// was loaded; when only `python` is declared, it derives the default
+    /// target (`3.12` becomes `cp312`).
     pub python: String,
+    /// Python targets to build for, primary first.
+    ///
+    /// Each entry is a CPython tag such as `cp312` or `cp314t`, optionally
+    /// followed by `:required` or `:optional`. The first target is primary and
+    /// always required; later targets default to optional. An absent list is
+    /// derived from [`Settings::python`], so a legacy settings file keeps
+    /// building a single target.
+    pub targets: Vec<String>,
     /// Indexes consulted when resolving packages.
     pub indexes: Vec<IndexConfig>,
     /// Ordered indexes consulted before upstream, serving cached wheels.
@@ -75,6 +89,7 @@ impl Default for Settings {
         Self {
             variant: "cpu".to_owned(),
             python: "3.12".to_owned(),
+            targets: vec!["cp312".to_owned()],
             indexes: vec![IndexConfig {
                 name: "pypi".to_owned(),
                 url: "https://pypi.org/simple/".to_owned(),
@@ -531,9 +546,93 @@ fn is_valid_build_tag_segment(segment: &str) -> bool {
 
 /// Load global settings from `path`.
 ///
-/// An empty file yields the defaults.
+/// An empty file yields the defaults. When the file declares Python targets,
+/// they are kept verbatim; otherwise the legacy `python` value derives a
+/// single default target, so existing settings files keep working.
 pub fn load_settings(path: &Path) -> Result<Settings> {
-    load_yaml_or_default(path)
+    let contents = fs::read_to_string(path)
+        .with_context(|| format!("reading settings file {}", path.display()))?;
+    if contents.trim().is_empty() {
+        return Ok(Settings::default());
+    }
+    let mut settings: Settings = serde_yaml_ng::from_str(&contents)
+        .with_context(|| format!("parsing settings file {}", path.display()))?;
+    if !declares_targets(&contents) {
+        settings.targets = vec![default_target_tag(&settings.python)];
+    }
+    Ok(settings)
+}
+
+/// Whether a settings document carries an explicit `targets:` list.
+fn declares_targets(contents: &str) -> bool {
+    let Ok(serde_yaml_ng::Value::Mapping(mapping)) = serde_yaml_ng::from_str(contents) else {
+        return false;
+    };
+    mapping.contains_key("targets")
+}
+
+/// The single default target tag derived from a legacy Python version.
+///
+/// `3.12` and `3.12.1` both become `cp312`; a malformed value yields a tag
+/// that the target parser rejects with a clear message.
+fn default_target_tag(python: &str) -> String {
+    let compact: String = python.split('.').take(2).collect();
+    format!("cp{compact}")
+}
+
+/// A declared Python target and whether its build is required.
+///
+/// The first declared target is primary and always required; later targets
+/// default to optional, matching fromager's multi-target semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeclaredTarget {
+    /// The parsed CPython target.
+    pub target: PyTarget,
+    /// Whether a build failure for this target is a hard failure.
+    pub required: bool,
+}
+
+/// Parse the target declarations of a settings file or `--target` flags.
+///
+/// Each declaration is a CPython tag such as `cp312` or `cp314t`, optionally
+/// suffixed with `:required` or `:optional`. The first declaration is primary
+/// and cannot be optional; later declarations default to optional.
+pub fn parse_targets(specs: &[String]) -> Result<Vec<DeclaredTarget>> {
+    ensure!(!specs.is_empty(), "at least one Python target is required");
+    specs
+        .iter()
+        .enumerate()
+        .map(|(index, spec)| parse_target_declaration(spec, index == 0))
+        .collect()
+}
+
+/// Parse one target declaration.
+fn parse_target_declaration(spec: &str, primary: bool) -> Result<DeclaredTarget> {
+    let mut parts = spec.split(':');
+    let tag = parts.next().unwrap_or_default();
+    let explicit = match parts.next() {
+        None => None,
+        Some("required") => Some(true),
+        Some("optional") => Some(false),
+        Some(other) => {
+            bail!("invalid target {spec:?}: suffix `{other}` must be `required` or `optional`")
+        }
+    };
+    ensure!(
+        parts.next().is_none(),
+        "invalid target {spec:?}: expected `cpXY[t]` with an optional `:required` or `:optional` suffix"
+    );
+    if primary {
+        ensure!(
+            explicit != Some(false),
+            "the first target is primary and must be required; remove `:optional` from {spec:?}"
+        );
+    }
+    let target = PyTarget::parse(tag).with_context(|| format!("parsing Python target {spec:?}"))?;
+    Ok(DeclaredTarget {
+        target,
+        required: primary || explicit.unwrap_or(false),
+    })
 }
 
 /// Load per-package settings from `<dir>/<canonical_name>.yaml`.

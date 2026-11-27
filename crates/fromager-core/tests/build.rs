@@ -74,6 +74,7 @@ fn plan_package_at(name: &str, package_version: &str, requires: &[&str]) -> Plan
         sdist_url: format!("https://files.test/{name}-{package_version}.tar.gz"),
         sdist_sha256: "0".repeat(64),
         requires: requires.iter().map(|spec| (*spec).to_owned()).collect(),
+        target: None,
     }
 }
 
@@ -86,6 +87,7 @@ fn setup(specs: &[PackageSpec<'_>]) -> Fixture {
         variant: "cpu".to_owned(),
         mode: PlanMode::PerPackage,
         packages: specs.iter().map(plan_package).collect(),
+        targets: Vec::new(),
     };
     write_plan(&plan, &work.join("plan.lock")).unwrap();
     for spec in specs {
@@ -115,6 +117,7 @@ fn setup_versioned(specs: &[(&str, &str, &[&str])]) -> Fixture {
                 plan_package_at(name, package_version, requires)
             })
             .collect(),
+        targets: Vec::new(),
     };
     write_plan(&plan, &work.join("plan.lock")).unwrap();
     for (name, package_version, _) in specs {
@@ -1857,6 +1860,7 @@ async fn test_build_prebuilt_wheel_skips_the_build() {
         variant: "cpu".to_owned(),
         mode: PlanMode::PerPackage,
         packages: vec![plan_package_at("demo", "1.0.0", &[])],
+        targets: Vec::new(),
     };
     write_plan(&plan, &work.join("plan.lock")).unwrap();
     write_wheel(&work.join("index"), "demo", "demo", "1.0.0");
@@ -2016,6 +2020,7 @@ async fn test_build_prebuilt_without_a_staged_wheel_errors() {
         variant: "cpu".to_owned(),
         mode: PlanMode::PerPackage,
         packages: vec![plan_package_at("demo", "1.0.0", &[])],
+        targets: Vec::new(),
     };
     write_plan(&plan, &work.join("plan.lock")).unwrap();
     let settings_dir = TempDir::new().unwrap();
@@ -2210,6 +2215,7 @@ async fn test_provenance_records_prebuilt_wheel_digests() {
         variant: "cpu".to_owned(),
         mode: PlanMode::PerPackage,
         packages: vec![plan_package_at("demo", "1.0.0", &[])],
+        targets: Vec::new(),
     };
     write_plan(&plan, &work.join("plan.lock")).unwrap();
     write_wheel(&work.join("index"), "demo", "demo", "1.0.0");

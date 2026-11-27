@@ -1151,6 +1151,7 @@ mod tests {
             sdist_url: "git+https://github.com/org/repo@v1.0.0".to_owned(),
             sdist_sha256: String::new(),
             requires: Vec::new(),
+            target: None,
         };
         let source = SourceRequest {
             kind: SourceKind::GitCheckout,

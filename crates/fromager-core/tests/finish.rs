@@ -15,6 +15,7 @@ fn package(name: &str, version: &str) -> PlanPackage {
         sdist_url: format!("https://files.test/{name}-{version}.tar.gz"),
         sdist_sha256: "0".repeat(64),
         requires: Vec::new(),
+        target: None,
     }
 }
 
@@ -24,6 +25,7 @@ fn stage_plan(work: &Path, packages: Vec<PlanPackage>) {
         variant: "cpu".to_owned(),
         mode: PlanMode::PerPackage,
         packages,
+        targets: Vec::new(),
     };
     write_plan(&plan, &work.join("plan.lock")).unwrap();
 }
