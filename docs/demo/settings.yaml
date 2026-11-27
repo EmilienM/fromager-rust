@@ -1,0 +1,5 @@
+# Global settings for the demo: build every package for two Pythons.
+# cp312 is primary and required; cp314 is an extra target.
+targets:
+  - cp312
+  - cp314
