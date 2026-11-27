@@ -85,47 +85,138 @@ pub struct Plan {
     pub variant: String,
     /// Resolution mode.
     pub mode: PlanMode,
-    /// Declared Python targets, primary first.
+    /// Declared Python targets, primary first, with their requiredness.
     ///
-    /// Serialized as tag strings such as `cp312` and `cp314t`. A plan written
-    /// before the multi-target axis existed has no list and reads as the
-    /// legacy single `cp312` target.
-    #[serde(default = "legacy_targets", with = "target_list")]
-    pub targets: Vec<PyTarget>,
+    /// Serialized as `{ tag, required }` tables such as
+    /// `{ tag = "cp314", required = false }`. A plan written before the
+    /// multi-target axis existed has no list and reads as the legacy single
+    /// required `cp312` target; a bare tag string in an older list reads with
+    /// the first target required and later ones optional. An optional target
+    /// that resolution could not satisfy carries a `skipped` reason and
+    /// contributes no packages.
+    #[serde(default = "legacy_targets", with = "plan_targets")]
+    pub targets: Vec<PlanTarget>,
     /// Planned packages, in resolution order.
     pub packages: Vec<PlanPackage>,
 }
 
-/// The target list of a plan written before the multi-target axis existed.
-fn legacy_targets() -> Vec<PyTarget> {
-    vec![PyTarget {
-        version: (3, 12),
-        free_threaded: false,
-    }]
+/// One declared Python target in a plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlanTarget {
+    /// The CPython target, serialized as its tag such as `cp314`.
+    #[serde(with = "py_target_string")]
+    pub tag: PyTarget,
+    /// Whether a build failure for this target hard-fails the run.
+    ///
+    /// The primary target is always required; a later target defaults to
+    /// optional.
+    pub required: bool,
+    /// Why resolution could not satisfy this optional target, if it could not.
+    ///
+    /// A skipped target contributes no packages; its resolution failure is a
+    /// recorded skip and the build exits 3 instead of failing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
 }
 
-/// Serialize the plan's targets as their tag strings.
-mod target_list {
+impl PlanTarget {
+    /// A required target.
+    pub fn required(tag: PyTarget) -> Self {
+        Self {
+            tag,
+            required: true,
+            skipped: None,
+        }
+    }
+
+    /// An optional target.
+    pub fn optional(tag: PyTarget) -> Self {
+        Self {
+            tag,
+            required: false,
+            skipped: None,
+        }
+    }
+}
+
+/// The target list of a plan written before the multi-target axis existed.
+fn legacy_targets() -> Vec<PlanTarget> {
+    vec![PlanTarget::required(PyTarget {
+        version: (3, 12),
+        free_threaded: false,
+    })]
+}
+
+/// Serialize a [`PyTarget`] as its tag string.
+mod py_target_string {
     use super::PyTarget;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+    pub fn serialize<S: Serializer>(target: &PyTarget, serializer: S) -> Result<S::Ok, S::Error> {
+        target.to_string().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PyTarget, D::Error> {
+        let tag = String::deserialize(deserializer)?;
+        PyTarget::parse(&tag).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Serialize plan targets as tables and deserialize legacy bare tag strings.
+///
+/// The write shape is `{ tag, required[, skipped] }`. The read shape also
+/// accepts a plain tag string, so a plan written before requiredness was
+/// carried still loads: the first entry stays required and later entries
+/// default to optional.
+mod plan_targets {
+    use super::{PlanTarget, PyTarget};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Tag(String),
+        Table(Table),
+    }
+
+    #[derive(Deserialize)]
+    struct Table {
+        #[serde(with = "super::py_target_string")]
+        tag: PyTarget,
+        #[serde(default)]
+        required: bool,
+        #[serde(default)]
+        skipped: Option<String>,
+    }
+
     pub fn serialize<S: Serializer>(
-        targets: &[PyTarget],
+        targets: &[PlanTarget],
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        targets
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .serialize(serializer)
+        targets.serialize(serializer)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Vec<PyTarget>, D::Error> {
-        let tags = Vec::<String>::deserialize(deserializer)?;
-        tags.iter()
-            .map(|tag| PyTarget::parse(tag).map_err(serde::de::Error::custom))
+    ) -> Result<Vec<PlanTarget>, D::Error> {
+        let representations = Vec::<Repr>::deserialize(deserializer)?;
+        representations
+            .into_iter()
+            .enumerate()
+            .map(|(index, representation)| match representation {
+                Repr::Tag(tag) => Ok(PlanTarget {
+                    tag: PyTarget::parse(&tag).map_err(serde::de::Error::custom)?,
+                    // A legacy list marks only its primary target required.
+                    required: index == 0,
+                    skipped: None,
+                }),
+                Repr::Table(table) => Ok(PlanTarget {
+                    tag: table.tag,
+                    // The primary target is always required.
+                    required: index == 0 || table.required,
+                    skipped: table.skipped,
+                }),
+            })
             .collect()
     }
 }
@@ -208,7 +299,7 @@ pub fn graph_key(package: &PlanPackage) -> String {
 /// `Requires-Python` never serve another's build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TargetSet {
-    targets: Vec<PyTarget>,
+    targets: Vec<PlanTarget>,
 }
 
 impl TargetSet {
@@ -224,15 +315,61 @@ impl TargetSet {
 
     /// The primary target: the first declared one.
     pub(crate) fn primary(&self) -> PyTarget {
-        *self
-            .targets
+        self.targets
             .first()
             .expect("a target set always has a primary target")
+            .tag
     }
 
     /// Whether the plan declares more than one target.
     pub(crate) fn is_multi_target(&self) -> bool {
         self.targets.len() > 1
+    }
+
+    /// The declared targets, primary first.
+    pub(crate) fn targets(&self) -> impl Iterator<Item = PyTarget> + '_ {
+        self.targets.iter().map(|target| target.tag)
+    }
+
+    /// Whether `target` is required (a target absent from the list counts as
+    /// required, since only declared optional targets are skippable).
+    pub(crate) fn required(&self, target: PyTarget) -> bool {
+        self.targets
+            .iter()
+            .find(|declared| declared.tag == target)
+            .is_none_or(|declared| declared.required)
+    }
+
+    /// Whether a package's build failure is a skip rather than a hard failure.
+    ///
+    /// A target-shared package builds in the primary target's environment, and
+    /// the primary target is always required, so only a target-specific entry
+    /// of an optional target is optional.
+    pub(crate) fn is_optional_package(&self, package: &PlanPackage) -> bool {
+        package.target.is_some_and(|target| !self.required(target))
+    }
+
+    /// The declaration order of a package's target (0 for the primary).
+    pub(crate) fn rank(&self, package: &PlanPackage) -> usize {
+        let target = self.target_for(package);
+        self.targets
+            .iter()
+            .position(|declared| declared.tag == target)
+            .unwrap_or(0)
+    }
+
+    /// The optional targets resolution skipped, with their reasons.
+    pub(crate) fn skipped_targets(&self) -> impl Iterator<Item = (&PlanTarget, &str)> + '_ {
+        self.targets
+            .iter()
+            .filter_map(|target| target.skipped.as_deref().map(|reason| (target, reason)))
+    }
+
+    /// Whether `target` was skipped during resolution.
+    pub(crate) fn is_skipped(&self, target: PyTarget) -> bool {
+        self.targets
+            .iter()
+            .any(|declared| declared.tag == target && declared.skipped.is_some())
     }
 
     /// The target a package builds for: its own target, or the primary target
@@ -309,6 +446,12 @@ impl TargetSet {
 /// keys as `name==version@cp314`. Provider-resolved pins do not depend on the
 /// target, so they resolve once and are shared.
 ///
+/// A target that cannot satisfy every pin is an error only when it is required.
+/// An optional target records the failure in its own [`PlanTarget::skipped`]
+/// field and contributes no packages; the build reports the skip and exits 3.
+/// The `Requires-Python` exclusion of a pin from a later target is this case,
+/// not a hard failure.
+///
 /// Cooldown and version-listing remain display paths and are target-agnostic.
 pub async fn resolve(
     pins: &[Pin],
@@ -336,7 +479,15 @@ pub async fn resolve(
     }
     let declared =
         parse_targets(&settings.targets).context("validating the declared Python targets")?;
-    let targets: Vec<PyTarget> = declared.iter().map(|declared| declared.target).collect();
+    let mut plan_targets: Vec<PlanTarget> = declared
+        .iter()
+        .map(|declared| PlanTarget {
+            tag: declared.target,
+            required: declared.required,
+            skipped: None,
+        })
+        .collect();
+    let targets: Vec<PyTarget> = plan_targets.iter().map(|target| target.tag).collect();
     let multi_target = targets.len() > 1;
 
     let cache_dir = work_dir.join(UV_CACHE_DIR);
@@ -394,7 +545,11 @@ pub async fn resolve(
             uv_verified = true;
         }
         for (target_index, target) in targets.iter().enumerate() {
-            let sub_plan = resolve_pin(
+            // A target already recorded as skipped contributes no packages.
+            if plan_targets[target_index].skipped.is_some() {
+                continue;
+            }
+            let resolved = resolve_pin(
                 pin,
                 index,
                 *target,
@@ -411,13 +566,27 @@ pub async fn resolve(
                     "resolving pin {}=={} for target {target}",
                     pin.name, pin.version
                 )
-            })?;
-            uv_sub_plans[target_index].push((SubPlanOrigin::Uv, sub_plan));
+            });
+            match resolve_target_outcome(&mut plan_targets[target_index], resolved) {
+                Ok(Some(sub_plan)) => {
+                    uv_sub_plans[target_index].push((SubPlanOrigin::Uv, sub_plan));
+                }
+                Ok(None) => {
+                    // An optional target that cannot satisfy every pin is
+                    // skipped, not failed: drop whatever its earlier pins
+                    // resolved. The build reports the skip and exits 3.
+                    uv_sub_plans[target_index].clear();
+                }
+                Err(err) => return Err(err),
+            }
         }
     }
 
     let mut per_target = Vec::with_capacity(targets.len());
-    for (target, mut sub_plans) in targets.iter().zip(uv_sub_plans) {
+    for ((target, mut sub_plans), declared) in targets.iter().zip(uv_sub_plans).zip(&plan_targets) {
+        if declared.skipped.is_some() {
+            continue;
+        }
         // Provider entries participate in every target's merge so a provider
         // pin outranks a uv-closure entry of the same distribution, exactly as
         // in a single-target plan.
@@ -433,9 +602,27 @@ pub async fn resolve(
     Ok(Plan {
         variant: settings.variant.clone(),
         mode: PlanMode::PerPackage,
-        targets,
+        targets: plan_targets,
         packages: merge_targets(per_target),
     })
+}
+
+/// Decide what one target's pin resolution contributes to the plan.
+///
+/// A required target propagates its error, hard-failing resolution. An
+/// optional target records the reason it could not be satisfied and is
+/// skipped: it contributes no packages, and the build reports the skip and
+/// exits 3 instead of failing. This is the Requires-Python exclusion case,
+/// where a pin the primary target resolves is rejected for a later target.
+fn resolve_target_outcome<T>(declared: &mut PlanTarget, resolved: Result<T>) -> Result<Option<T>> {
+    match resolved {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if declared.required => Err(err),
+        Err(err) => {
+            declared.skipped = Some(format!("{err:#}"));
+            Ok(None)
+        }
+    }
 }
 
 /// Build the PEP 508 requirement a strict pin represents.
@@ -1653,7 +1840,7 @@ mod tests {
         let plan = Plan {
             variant: "cpu".to_owned(),
             mode: PlanMode::PerPackage,
-            targets: vec![target("cp312")],
+            targets: vec![PlanTarget::required(target("cp312"))],
             packages: merge_packages(sub_plans),
         };
         let pins = vec![
@@ -2008,14 +2195,18 @@ sdist = { url = "https://files.test/bar-1.0.tar.gz", hash = "sha256:cc" }
     }
 
     #[test]
-    fn test_plan_roundtrip_serializes_targets_as_tag_strings() {
-        // Arrange: a plan with two targets and one target-specific entry.
+    fn test_plan_roundtrip_carries_target_requiredness() {
+        // Arrange: a plan with a required primary and an optional cp314, and
+        // one cp314-specific entry.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("plan.lock");
         let mut plan = Plan {
             variant: "cpu".to_owned(),
             mode: PlanMode::PerPackage,
-            targets: vec![target("cp312"), target("cp314")],
+            targets: vec![
+                PlanTarget::required(target("cp312")),
+                PlanTarget::optional(target("cp314")),
+            ],
             packages: vec![package_at("demo", "1.0", &[])],
         };
         plan.packages[0].target = Some(target("cp314"));
@@ -2025,8 +2216,10 @@ sdist = { url = "https://files.test/bar-1.0.tar.gz", hash = "sha256:cc" }
         let text = fs::read_to_string(&path).unwrap();
         let read = read_plan(&path).unwrap();
 
-        // Assert: the tag strings appear in the file and round-trip.
+        // Assert: each target is a table carrying its requiredness and the
+        // plan round-trips.
         assert!(text.contains("cp314"), "got:\n{text}");
+        assert!(text.contains("required = false"), "got:\n{text}");
         assert_eq!(read, plan);
     }
 
@@ -2052,7 +2245,15 @@ sdist = { url = "https://files.test/bar-1.0.tar.gz", hash = "sha256:cc" }
             mode: PlanMode::PerPackage,
             targets: targets
                 .iter()
-                .map(|tag| PyTarget::parse(tag).unwrap())
+                .enumerate()
+                .map(|(index, tag)| {
+                    let tag = PyTarget::parse(tag).unwrap();
+                    if index == 0 {
+                        PlanTarget::required(tag)
+                    } else {
+                        PlanTarget::optional(tag)
+                    }
+                })
                 .collect(),
             packages: vec![PlanPackage {
                 name: "demo".to_owned(),
@@ -2112,5 +2313,120 @@ sdist = { url = "https://files.test/bar-1.0.tar.gz", hash = "sha256:cc" }
         assert_eq!(targets.primary(), PyTarget::parse("cp312").unwrap());
         assert!(!targets.is_multi_target());
         assert_eq!(targets.work_id(&plan.packages[0]), "demo-1.0.0");
+    }
+
+    #[test]
+    fn test_read_plan_accepts_legacy_tag_strings_with_primary_required() {
+        // Arrange: a plan written before requiredness was carried.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan.lock");
+        fs::write(
+            &path,
+            "variant = \"cpu\"\nmode = \"per-package\"\ntargets = [\"cp312\", \"cp314\"]\npackages = []\n",
+        )
+        .unwrap();
+
+        // Act
+        let plan = read_plan(&path).unwrap();
+
+        // Assert: the first target is required and later ones optional.
+        assert_eq!(
+            plan.targets,
+            vec![
+                PlanTarget::required(target("cp312")),
+                PlanTarget::optional(target("cp314")),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_read_plan_forces_the_primary_target_required() {
+        // Arrange: a table that wrongly marks the primary target optional.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan.lock");
+        fs::write(
+            &path,
+            "variant = \"cpu\"\nmode = \"per-package\"\npackages = []\n\n\
+             [[targets]]\ntag = \"cp312\"\nrequired = false\n",
+        )
+        .unwrap();
+
+        // Act
+        let plan = read_plan(&path).unwrap();
+
+        // Assert: the primary target is always required.
+        assert!(plan.targets[0].required);
+    }
+
+    #[test]
+    fn test_resolve_target_outcome_skips_an_optional_target() {
+        // Arrange: an optional target whose pin resolution failed.
+        let mut declared = PlanTarget::optional(target("cp314"));
+
+        // Act
+        let outcome: Result<Option<u8>> = resolve_target_outcome(
+            &mut declared,
+            Err(anyhow::anyhow!("requires-python excludes cp314")),
+        );
+
+        // Assert: the failure is recorded as a skip, not propagated.
+        assert!(outcome.unwrap().is_none());
+        let reason = declared.skipped.as_deref().unwrap();
+        assert!(reason.contains("requires-python"), "got: {reason}");
+    }
+
+    #[test]
+    fn test_resolve_target_outcome_propagates_a_required_target_failure() {
+        // Arrange: a required target whose pin resolution failed.
+        let mut declared = PlanTarget::required(target("cp312"));
+
+        // Act
+        let err = resolve_target_outcome::<u8>(
+            &mut declared,
+            Err(anyhow::anyhow!("no matching distribution")),
+        )
+        .unwrap_err();
+
+        // Assert: the error is returned and nothing is recorded as skipped.
+        assert!(format!("{err:#}").contains("no matching distribution"));
+        assert!(declared.skipped.is_none());
+    }
+
+    #[test]
+    fn test_target_set_reports_requiredness_and_skips() {
+        // Arrange: a required primary, an optional cp314, and cp314 skipped.
+        let mut plan = plan_with_targets(&["cp312", "cp314"]);
+        plan.targets[1].skipped = Some("excluded by Requires-Python".to_owned());
+        let targets = TargetSet::from_plan(&plan);
+
+        // Act and assert
+        assert!(targets.required(target("cp312")));
+        assert!(!targets.required(target("cp314")));
+        assert!(targets.is_skipped(target("cp314")));
+        let skipped: Vec<&PlanTarget> = targets
+            .skipped_targets()
+            .map(|(declared, _)| declared)
+            .collect();
+        assert_eq!(skipped, vec![&plan.targets[1]]);
+    }
+
+    #[test]
+    fn test_target_set_marks_only_optional_target_packages_optional() {
+        // Arrange: one target-specific package, retargeted between cp312 and
+        // cp314, and one shared package.
+        let mut plan = plan_with_targets(&["cp312", "cp314"]);
+        let targets = TargetSet::from_plan(&plan);
+
+        // A cp314-specific package is optional; a cp312-specific one and a
+        // shared one are not.
+        plan.packages[0].target = Some(target("cp314"));
+        assert!(targets.is_optional_package(&plan.packages[0]));
+        assert_eq!(targets.rank(&plan.packages[0]), 1);
+        plan.packages[0].target = Some(target("cp312"));
+        assert!(!targets.is_optional_package(&plan.packages[0]));
+        assert_eq!(targets.rank(&plan.packages[0]), 0);
+        plan.packages[0].target = None;
+        assert!(!targets.is_optional_package(&plan.packages[0]));
+        assert_eq!(targets.rank(&plan.packages[0]), 0);
     }
 }

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{IndexConfig, is_plain_file_name};
 use crate::cooldown::{self, Cooldown};
 use crate::netrc::Netrc;
-use crate::pytarget::{PyTarget, WheelTag, default_platforms, serves_with_platforms};
+use crate::pytarget::{PyTarget, WheelTag, default_platforms, serves, serves_with_platforms};
 use crate::requirements::canonicalize;
 use crate::wheel::parse_wheel_filename;
 
@@ -290,21 +290,25 @@ pub fn select_sdist(body: &str, canonical_name: &str, version: &Version) -> Resu
 }
 
 /// Select the wheel for `canonical_name` at exactly `version` whose build tag
-/// equals `build_tag` from a PEP 691 response.
+/// equals `build_tag` and whose tags serve `target` from a PEP 691 response.
 ///
 /// The match uses the same rules as the local flat-index gate: the
 /// distribution name is canonicalized, the version is compared as a parsed
-/// PEP 440 value (never by substring), and the build tag must be present and
-/// equal. A file whose name cannot be parsed as a wheel is skipped rather than
-/// failing the lookup, so an unrelated malformed file on the cache cannot
-/// break a build. The wheel's `sha256` digest must be published; without one
-/// the file cannot be verified and is skipped. Returns `None` when nothing
-/// matches, which the caller treats as a cache miss.
+/// PEP 440 value (never by substring), the build tag must be present and
+/// equal, and the wheel's tags must serve the target being built. Build tags
+/// are target-independent, so without the tag check a cached `cp312`-specific
+/// wheel would be adopted for a `cp314` build. A pure or `abi3` wheel serves
+/// every later target and is adopted. A file whose name cannot be parsed as a
+/// wheel is skipped rather than failing the lookup, so an unrelated malformed
+/// file on the cache cannot break a build. The wheel's `sha256` digest must be
+/// published; without one the file cannot be verified and is skipped. Returns
+/// `None` when nothing matches, which the caller treats as a cache miss.
 pub fn select_cached_wheel(
     body: &str,
     canonical_name: &str,
     version: &Version,
     build_tag: &str,
+    target: PyTarget,
 ) -> Result<Option<CachedWheel>> {
     let index: SimpleIndex = serde_json::from_str(body)
         .with_context(|| format!("parsing simple index response for {canonical_name}"))?;
@@ -324,6 +328,13 @@ pub fn select_cached_wheel(
             || parsed.version != *version
             || parsed.build_tag.as_deref() != Some(build_tag)
         {
+            continue;
+        }
+        let Ok(tags) = WheelTag::from_filename_fields(&parsed.tags) else {
+            continue;
+        };
+        if !serves(target, &tags) {
+            // A wheel built for another target must not satisfy this build.
             continue;
         }
         let Some(sha256) = file.hashes.get("sha256") else {

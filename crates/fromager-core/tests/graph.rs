@@ -189,11 +189,27 @@ fn test_graph_json_written() {
 // Multi-target plans: a target-specific entry gets the additive
 // `name==version@cp314` key, while a shared entry keeps `name==version`.
 
+use fromager_core::plan::PlanTarget;
 use fromager_core::pytarget::PyTarget;
 use fromager_core::requirements::Pin;
 
 fn target(text: &str) -> PyTarget {
     PyTarget::parse(text).unwrap()
+}
+
+/// Declare `targets` primary first: the first required, later ones optional.
+fn declared(targets: &[PyTarget]) -> Vec<PlanTarget> {
+    targets
+        .iter()
+        .enumerate()
+        .map(|(index, tag)| {
+            if index == 0 {
+                PlanTarget::required(*tag)
+            } else {
+                PlanTarget::optional(*tag)
+            }
+        })
+        .collect()
 }
 
 fn package_for(
@@ -230,7 +246,7 @@ fn divergent_plan() -> Plan {
     Plan {
         variant: "cpu".to_owned(),
         mode: PlanMode::PerPackage,
-        targets: vec![cp312, cp314],
+        targets: declared(&[cp312, cp314]),
         packages: vec![
             package_for("root", "1.0", &["foo==1.0"], Some(cp312)),
             package_for("foo", "1.0", &[], Some(cp312)),
@@ -267,7 +283,7 @@ fn test_from_plan_links_a_shared_dependency_from_target_specific_parents() {
     let plan = Plan {
         variant: "cpu".to_owned(),
         mode: PlanMode::PerPackage,
-        targets: vec![cp312, cp314],
+        targets: declared(&[cp312, cp314]),
         packages: vec![
             package_for("root", "1.0", &["dep==1.0"], Some(cp312)),
             package_for("root", "1.0", &["dep==1.0"], Some(cp314)),
@@ -323,7 +339,7 @@ fn test_record_requirements_links_the_parents_target_variant() {
     let plan = Plan {
         variant: "cpu".to_owned(),
         mode: PlanMode::PerPackage,
-        targets: vec![cp312, cp314],
+        targets: declared(&[cp312, cp314]),
         packages: vec![
             package_for("parent", "1.0", &[], Some(cp314)),
             package_for("child", "1.0", &[], Some(cp312)),
@@ -365,7 +381,7 @@ fn test_record_requirements_evaluates_markers_for_the_target() {
     let plan = Plan {
         variant: "cpu".to_owned(),
         mode: PlanMode::PerPackage,
-        targets: vec![cp312, cp314],
+        targets: declared(&[cp312, cp314]),
         packages: vec![
             package_for("parent", "1.0", &[], None),
             package_for("dep", "1.0", &[], None),

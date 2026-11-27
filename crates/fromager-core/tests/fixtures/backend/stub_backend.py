@@ -29,6 +29,9 @@ INTERVAL_FILE = "interval.txt"
 # Marker the tests pre-create: each hook overwrites it with the interpreter the
 # hook was launched with, proving which build venv served the package.
 PYTHON_PATH_FILE = "python_path.txt"
+# Marker the tests write: the wheel tag the backend emits, such as
+# `cp312-cp312-linux_x86_64`. Absent means a pure `py3-none-any` wheel.
+WHEEL_TAG_FILE = "wheel_tag.txt"
 
 # Distinct requirement sets so tests can tell which hook supplied which set.
 WHEEL_REQUIREMENTS = ["stub-dep>=1"]
@@ -140,6 +143,16 @@ def _record_config_settings(directory, hook, config_settings):
         json.dump({"hook": hook, "config_settings": config_settings}, fh)
 
 
+def _wheel_tag():
+    """Return the wheel tag named in wheel_tag.txt, or the pure default."""
+    try:
+        with open(WHEEL_TAG_FILE, encoding="utf-8") as fh:
+            tag = fh.read().strip()
+    except FileNotFoundError:
+        return "py3-none-any"
+    return tag or "py3-none-any"
+
+
 def get_requires_for_build_wheel(config_settings=None):
     _record_start("get-requires-for-build-wheel")
     _record_python()
@@ -164,7 +177,8 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     _record_interval()
     name, version = _project_metadata()
     dist = _dist_name(name)
-    filename = os.environ.get(RETURN_ENV) or f"{dist}-{version}-py3-none-any.whl"
+    tag = _wheel_tag()
+    filename = os.environ.get(RETURN_ENV) or f"{dist}-{version}-{tag}.whl"
     if RETURN_ENV not in os.environ:
         # A valid zip wheel: the build stage unpacks and repacks it to add the
         # build tag, so the archive and its .dist-info must be well formed.
@@ -184,7 +198,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
             archive.writestr(
                 f"{dist}-{version}.dist-info/WHEEL",
                 "Wheel-Version: 1.0\nGenerator: stub\nRoot-Is-Purelib: true\n"
-                "Tag: py3-none-any\n",
+                f"Tag: {tag}\n",
             )
             archive.writestr(f"{dist}-{version}.dist-info/RECORD", "")
     return filename

@@ -21,6 +21,7 @@ use reqwest::StatusCode;
 use crate::finish::finish_into;
 use crate::index::{CachedWheel, IndexClient, select_cached_wheel};
 use crate::netrc::Netrc;
+use crate::pytarget::PyTarget;
 
 /// Directory, relative to the output root, receiving the built wheels.
 pub const WHEELS_DOWNLOADS_DIR: &str = "wheels-repo/downloads";
@@ -72,7 +73,7 @@ impl WheelCache {
     }
 
     /// Find a wheel matching `canonical_name`, exactly `version`, and
-    /// `build_tag`.
+    /// `build_tag` whose tags serve `target`.
     ///
     /// Returns `None` on a miss, a 404, or an unreadable cache response. Every
     /// failure is logged and treated as a miss so a cache problem only costs
@@ -82,6 +83,7 @@ impl WheelCache {
         canonical_name: &str,
         version: &Version,
         build_tag: &str,
+        target: PyTarget,
     ) -> Result<Option<CachedWheel>> {
         let body = match self
             .client
@@ -103,7 +105,7 @@ impl WheelCache {
                 return Ok(None);
             }
         };
-        match select_cached_wheel(&body, canonical_name, version, build_tag) {
+        match select_cached_wheel(&body, canonical_name, version, build_tag, target) {
             Ok(hit) => Ok(hit),
             Err(err) => {
                 eprintln!(

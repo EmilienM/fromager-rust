@@ -15,6 +15,7 @@ use crate::graph::{BuildGraph, GRAPH_FILE, read_graph};
 use crate::plan::{Plan, PlanPackage, TargetSet, read_plan};
 use crate::prepare::read_existing_build_metadata;
 use crate::provenance::{PROVENANCE_FILE, ProvenanceIndex};
+use crate::pytarget::{PyTarget, serves, wheel_tags_from_filename};
 use crate::requirements::canonicalize;
 
 /// Name of the plan file read by the stage.
@@ -168,7 +169,7 @@ pub async fn finish_into(work_dir: &Path, wheels_dir: &Path, sdists_dir: &Path) 
     let sdists = work_dir.join(SDISTS_DIR);
     let built_sdists = work_dir.join(BUILT_SDISTS_DIR);
     for package in &plan.packages {
-        copy_wheels(&index, &wheels_dir, package)?;
+        copy_wheels(&index, &wheels_dir, package, targets.target_for(package))?;
         // The rebuilt archive is copied first and the downloaded one last, so
         // a name without separators (whose downloaded and rebuilt file names
         // are identical) keeps the digest-verified download.
@@ -199,14 +200,28 @@ fn recorded_sdist_name(
         .filter(|name| is_plain_file_name(name)))
 }
 
-/// Copy every wheel of `package` from `index` into `artifact_dir`.
+/// Copy every wheel of `package` serving `target` from `index` into
+/// `artifact_dir`.
 ///
-/// Fails when the package has no wheel, so an incomplete build never produces
-/// a partial artifact directory silently.
-fn copy_wheels(index: &Path, artifact_dir: &Path, package: &PlanPackage) -> Result<()> {
+/// A multi-target run keeps one wheel per target in the shared flat index,
+/// distinguished by their file-name tags. A package entry collects exactly the
+/// wheels whose tags serve its target, so a `cp312` entry never picks up the
+/// `cp314` wheel of the same distribution and version; a pure wheel serves
+/// every target and is collected by each of them. Fails when the package has no
+/// serving wheel, so an incomplete build never produces a partial artifact
+/// directory silently.
+fn copy_wheels(
+    index: &Path,
+    artifact_dir: &Path,
+    package: &PlanPackage,
+    target: PyTarget,
+) -> Result<()> {
     let wheels: Vec<PathBuf> = matching_files(index, |name| {
         suffix_after_version(name, package).is_some_and(is_wheel)
-    })?;
+    })?
+    .into_iter()
+    .filter(|wheel| wheel_tags_from_filename(wheel).is_ok_and(|tags| serves(target, &tags)))
+    .collect();
     if wheels.is_empty() {
         bail!(
             "no built wheel for {} {} in {}",

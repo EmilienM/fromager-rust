@@ -4,7 +4,8 @@ use std::fs;
 use std::path::Path;
 
 use fromager_core::finish::{constraints_skip_reason, finish};
-use fromager_core::plan::{Plan, PlanMode, PlanPackage, read_plan, write_plan};
+use fromager_core::plan::{Plan, PlanMode, PlanPackage, PlanTarget, read_plan, write_plan};
+use fromager_core::pytarget::{PyTarget, default_platforms};
 use pep440_rs::Version;
 use tempfile::TempDir;
 
@@ -402,4 +403,91 @@ async fn test_finish_does_not_create_a_provenance_index_without_one() {
 
     // Assert: finish does not invent an index for a work dir without one.
     assert!(!artifact.join("provenance-index.json").exists());
+}
+
+#[tokio::test]
+async fn test_finish_collects_each_targets_wheel_into_one_directory() {
+    // Arrange: one distribution built for two targets, each with its own
+    // interpreter-specific wheel in the shared flat index.
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    let artifact = root.path().join("artifact");
+    fs::create_dir_all(work.join("index")).unwrap();
+    let cp312 = PyTarget::parse("cp312").unwrap();
+    let cp314 = PyTarget::parse("cp314").unwrap();
+    let mut for_cp312 = package("stub-pkg", "1.0.0");
+    for_cp312.target = Some(cp312);
+    let mut for_cp314 = package("stub-pkg", "1.0.0");
+    for_cp314.target = Some(cp314);
+    write_plan(
+        &Plan {
+            variant: "cpu".to_owned(),
+            mode: PlanMode::PerPackage,
+            packages: vec![for_cp312, for_cp314],
+            targets: vec![PlanTarget::required(cp312), PlanTarget::optional(cp314)],
+        },
+        &work.join("plan.lock"),
+    )
+    .unwrap();
+    // Use the host's default platform tag so the test is architecture-neutral.
+    let platform = &default_platforms()[0];
+    let cp312_wheel = format!("stub_pkg-1.0.0-0-cp312-cp312-{platform}.whl");
+    let cp314_wheel = format!("stub_pkg-1.0.0-0-cp314-cp314-{platform}.whl");
+    fs::write(work.join("index").join(&cp312_wheel), b"cp312 wheel").unwrap();
+    fs::write(work.join("index").join(&cp314_wheel), b"cp314 wheel").unwrap();
+    fs::write(work.join("build-order.json"), b"[]").unwrap();
+
+    // Act
+    finish(&work, &artifact).await.unwrap();
+
+    // Assert: both targets' wheels land in the one artifact directory, told
+    // apart by their file-name tags.
+    assert_eq!(
+        fs::read(artifact.join(&cp312_wheel)).unwrap(),
+        b"cp312 wheel"
+    );
+    assert_eq!(
+        fs::read(artifact.join(&cp314_wheel)).unwrap(),
+        b"cp314 wheel"
+    );
+}
+
+#[tokio::test]
+async fn test_finish_rejects_a_wheel_that_does_not_serve_the_target() {
+    // Arrange: the plan's package is cp312-specific, but the index holds only a
+    // cp314 wheel. Collecting it would ship a wheel no cp312 runtime accepts.
+    let root = TempDir::new().unwrap();
+    let work = root.path().join("work");
+    let artifact = root.path().join("artifact");
+    fs::create_dir_all(work.join("index")).unwrap();
+    let cp312 = PyTarget::parse("cp312").unwrap();
+    let mut for_cp312 = package("stub-pkg", "1.0.0");
+    for_cp312.target = Some(cp312);
+    write_plan(
+        &Plan {
+            variant: "cpu".to_owned(),
+            mode: PlanMode::PerPackage,
+            packages: vec![for_cp312],
+            targets: vec![PlanTarget::required(cp312)],
+        },
+        &work.join("plan.lock"),
+    )
+    .unwrap();
+    let platform = &default_platforms()[0];
+    fs::write(
+        work.join("index")
+            .join(format!("stub_pkg-1.0.0-0-cp314-cp314-{platform}.whl")),
+        b"cp314 wheel",
+    )
+    .unwrap();
+    fs::write(work.join("build-order.json"), b"[]").unwrap();
+
+    // Act
+    let err = finish(&work, &artifact).await.unwrap_err();
+
+    // Assert: a wheel that does not serve the target is not a substitute.
+    assert!(
+        format!("{err:#}").contains("no built wheel for stub-pkg"),
+        "got: {err:#}"
+    );
 }

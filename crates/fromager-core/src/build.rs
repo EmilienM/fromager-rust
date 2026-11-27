@@ -44,6 +44,7 @@ use crate::prepare::{
 use crate::provenance::{
     CACHE_REUSE, Lineage, PROVENANCE_FILE, ProvenanceIndex, UpstreamIdentity, hash_file,
 };
+use crate::pytarget::{PyTarget, serves, wheel_tags_from_filename};
 use crate::requirements::{Constraints, canonicalize};
 use crate::source::{BuildSdist, SourceKind, effective_source};
 use crate::uv::{
@@ -51,7 +52,7 @@ use crate::uv::{
     uv_env_for_python,
 };
 use crate::wheel::{
-    add_dist_info_file, matching_wheels_in, parse_wheel_filename, remove_stale_wheels,
+    add_dist_info_file, matching_wheels_in, parse_wheel_filename, remove_stale_wheels_for_target,
     repack_wheel, unpack_wheel,
 };
 
@@ -632,15 +633,19 @@ pub(crate) async fn build_package(
     // so, and the wheel is already in the flat index finish collects from.
     let source = effective_source(&package_settings, &settings.variant);
     if source.source_kind() == Some(SourceKind::PrebuiltWheel) {
-        let staged = matching_wheels_in(&index, &canonical, &package.version)?;
-        let wheel = staged.first().with_context(|| {
+        // Several targets may have staged a wheel for one distribution/version;
+        // adopt the one whose tags serve this package's target.
+        let staged = matching_wheels_in(&index, &canonical, &package.version)?
+            .into_iter()
+            .find(|path| wheel_tags_from_filename(path).is_ok_and(|tags| serves(target, &tags)));
+        let wheel = staged.with_context(|| {
             format!(
-                "no prebuilt wheel for {canonical} {} in {}; run prepare first",
+                "no prebuilt wheel for {canonical} {} serving {target} in {}; run prepare first",
                 package.version,
                 index.display()
             )
         })?;
-        let wheel_sha256 = hash_file(wheel)?;
+        let wheel_sha256 = hash_file(&wheel)?;
         with_state(state, |state| {
             state.graph.mark_prebuilt(&key, None)?;
             // A prebuilt wheel is adopted, never built: its own digest is both
@@ -674,10 +679,12 @@ pub(crate) async fn build_package(
 
     let expected_tag = build_tag(settings, &package_settings, &package.version)
         .with_context(|| format!("computing the build tag for {canonical}"))?;
-    if let Some(wheel) = reusable_wheel(&index, &canonical, &package.version, &expected_tag)? {
+    if let Some(wheel) =
+        reusable_wheel(&index, &canonical, &package.version, &expected_tag, target)?
+    {
         println!(
-            "found existing wheel for {} {} with build tag {}",
-            canonical, package.version, expected_tag
+            "found existing wheel for {} {} with build tag {} serving {}",
+            canonical, package.version, expected_tag, target
         );
         let wheel_sha256 = hash_file(&wheel)?;
         let metadata = read_existing_build_metadata(work_dir, &id)?;
@@ -707,15 +714,17 @@ pub(crate) async fn build_package(
     }
 
     // The remote cache gate: a wheel published under this exact name, version,
-    // and build tag is adopted instead of rebuilt. A digest mismatch is fatal;
-    // a transport failure falls through to a real build, so a cache outage
-    // only costs build time.
+    // and build tag whose tags serve this target is adopted instead of rebuilt.
+    // Build tags are target-independent, so the tag check alone would adopt a
+    // cached cp312 wheel for a cp314 build. A digest mismatch is fatal; a
+    // transport failure falls through to a real build, so a cache outage only
+    // costs build time.
     if let Some(cache) = &context.cache
         && let Some(cached) = cache
-            .find(&canonical, &package.version, &expected_tag)
+            .find(&canonical, &package.version, &expected_tag, target)
             .await?
     {
-        remove_stale_wheels(&index, &canonical, &package.version)?;
+        remove_stale_wheels_for_target(&index, &canonical, &package.version, target)?;
         // The cache publishes bare file names; joining only the file name keeps
         // a hostile entry from writing outside the flat index.
         let cached_name = Path::new(&cached.filename)
@@ -725,8 +734,8 @@ pub(crate) async fn build_package(
         match download_checked(&cached.url, &cached.sha256, &destination).await {
             Ok(_) => {
                 println!(
-                    "found cached wheel for {} {} with build tag {}",
-                    canonical, package.version, expected_tag
+                    "found cached wheel for {} {} with build tag {} serving {}",
+                    canonical, package.version, expected_tag, target
                 );
                 let wheel_sha256 = hash_file(&destination)?;
                 let metadata = read_existing_build_metadata(work_dir, &id)?;
@@ -981,7 +990,13 @@ pub(crate) async fn build_package(
                 target,
             )?;
         }
-        publish_wheel(&tagged, &canonical, &package.version, &state.index_dir)?;
+        publish_wheel(
+            &tagged,
+            &canonical,
+            &package.version,
+            &state.index_dir,
+            target,
+        )?;
         let (upstream, prepared_tree_sha256) =
             reused_identity(Some(&build_metadata), package, &state.graph);
         state.provenance.record(
@@ -1344,20 +1359,30 @@ fn build_order_entry(
         source_provider: None,
         why: why(graph, package),
         reused,
+        target: package.target.map(|target| target.to_string()),
         artifact_sha256,
     }
 }
 
 /// The wheel of `canonical` at `version` in the flat index whose parsed build
-/// tag equals `expected_tag`, if the index already holds one.
+/// tag equals `expected_tag` and whose tags serve `target`, if any.
+///
+/// A wheel built for another target is never reused: a `cp312`-specific wheel
+/// does not serve `cp314`. A pure or `abi3` wheel does, so an additional
+/// target reuses a compatible wheel instead of rebuilding it.
 fn reusable_wheel(
     index: &Path,
     canonical: &str,
     version: &Version,
     expected_tag: &str,
+    target: PyTarget,
 ) -> Result<Option<PathBuf>> {
     for path in matching_wheels_in(index, canonical, version)? {
-        if parse_wheel_filename(&path)?.build_tag.as_deref() == Some(expected_tag) {
+        if parse_wheel_filename(&path)?.build_tag.as_deref() != Some(expected_tag) {
+            continue;
+        }
+        let tags = wheel_tags_from_filename(&path)?;
+        if serves(target, &tags) {
             return Ok(Some(path));
         }
     }
@@ -1450,9 +1475,16 @@ async fn install_requires(
 ///
 /// The distribution name is compared in canonical form, because a backend may
 /// preserve the project's case in the wheel file name. Wheels of the same
-/// package and version carrying an older build tag are removed now that the new
-/// build has succeeded.
-fn publish_wheel(artifact: &Path, canonical: &str, version: &Version, index: &Path) -> Result<()> {
+/// package and version that serve this target but carry an older build tag are
+/// removed now that the new build has succeeded; wheels serving another target
+/// stay, so a multi-target run keeps one wheel per target.
+fn publish_wheel(
+    artifact: &Path,
+    canonical: &str,
+    version: &Version,
+    index: &Path,
+    target: PyTarget,
+) -> Result<()> {
     let file_name = artifact
         .file_name()
         .and_then(OsStr::to_str)
@@ -1464,7 +1496,7 @@ fn publish_wheel(artifact: &Path, canonical: &str, version: &Version, index: &Pa
         "built wheel {file_name} is for {}, not the canonical package name {canonical}",
         parsed.dist_name
     );
-    remove_stale_wheels(index, canonical, version)?;
+    remove_stale_wheels_for_target(index, canonical, version, target)?;
     let destination = index.join(file_name);
     fs::rename(artifact, &destination)
         .with_context(|| format!("moving {} to {}", artifact.display(), destination.display()))
@@ -1527,6 +1559,12 @@ struct BuildOrderEntry {
     why: String,
     /// Whether the wheel was reused from the flat index instead of built.
     reused: bool,
+    /// Target the build or reuse served, as a tag such as `cp314`.
+    ///
+    /// Absent for a target-shared package: one wheel serves every declared
+    /// target, so only a target-specific entry records a single target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
     /// Hex-encoded SHA-256 of the wheel this entry records.
     artifact_sha256: String,
 }

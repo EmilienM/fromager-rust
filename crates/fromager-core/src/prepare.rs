@@ -30,7 +30,7 @@ use crate::uv::{
     UV_CACHE_DIR, filtered_parent_env, index_args_with_cache, installed_versions, uv_env_for_python,
 };
 use crate::vendor::vendor_rust;
-use crate::wheel::{remove_stale_wheels, validate_wheel_metadata};
+use crate::wheel::{remove_stale_wheels_for_target, validate_wheel_metadata};
 
 /// Name of the plan file read by the stage.
 const PLAN_FILE: &str = "plan.lock";
@@ -734,7 +734,9 @@ async fn stage_prebuilt_wheel(
             )
         });
     }
-    remove_stale_wheels(&index, &canonical, &package.version)?;
+    // Keep another target's staged prebuilt wheel: only this target's earlier
+    // wheel is stale.
+    remove_stale_wheels_for_target(&index, &canonical, &package.version, target)?;
     let destination = index.join(&wheel.filename);
     fs::rename(&staged, &destination)
         .with_context(|| format!("moving {} to {}", staged.display(), destination.display()))?;

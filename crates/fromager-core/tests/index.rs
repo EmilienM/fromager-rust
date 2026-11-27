@@ -17,6 +17,11 @@ fn version(text: &str) -> Version {
     text.parse().unwrap()
 }
 
+/// A plain CPython 3.12 target for the target-aware selection tests.
+fn cp312() -> PyTarget {
+    PyTarget::parse("cp312").unwrap()
+}
+
 fn fixture(name: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/pypi")
@@ -321,9 +326,15 @@ fn test_select_cached_wheel_matches_exact_name_version_and_tag() {
     ]);
 
     // Act
-    let wheel = select_cached_wheel(&body, &canonicalize("stub_pkg"), &version("1.0.0"), "0")
-        .unwrap()
-        .expect("the build-tag-0 wheel must match");
+    let wheel = select_cached_wheel(
+        &body,
+        &canonicalize("stub_pkg"),
+        &version("1.0.0"),
+        "0",
+        cp312(),
+    )
+    .unwrap()
+    .expect("the build-tag-0 wheel must match");
 
     // Assert
     assert_eq!(wheel.filename, "stub_pkg-1.0.0-0-py3-none-any.whl");
@@ -340,8 +351,14 @@ fn test_select_cached_wheel_rejects_wrong_tag() {
     let body = cache_body(&[("stub_pkg-1.0.0-9-py3-none-any.whl", "bb")]);
 
     // Act
-    let wheel =
-        select_cached_wheel(&body, &canonicalize("stub_pkg"), &version("1.0.0"), "0").unwrap();
+    let wheel = select_cached_wheel(
+        &body,
+        &canonicalize("stub_pkg"),
+        &version("1.0.0"),
+        "0",
+        cp312(),
+    )
+    .unwrap();
 
     // Assert
     assert!(wheel.is_none(), "a wrong build tag must not be reused");
@@ -356,8 +373,14 @@ fn test_select_cached_wheel_rejects_wrong_version() {
     ]);
 
     // Act
-    let wheel =
-        select_cached_wheel(&body, &canonicalize("stub_pkg"), &version("1.0.0"), "0").unwrap();
+    let wheel = select_cached_wheel(
+        &body,
+        &canonicalize("stub_pkg"),
+        &version("1.0.0"),
+        "0",
+        cp312(),
+    )
+    .unwrap();
 
     // Assert: neither a later patch nor a prerelease of the same text matches.
     assert!(wheel.is_none(), "the version must match exactly");
@@ -369,8 +392,14 @@ fn test_select_cached_wheel_rejects_similarly_named_package() {
     let body = cache_body(&[("stub_pkg_extra-1.0.0-0-py3-none-any.whl", "aa")]);
 
     // Act
-    let wheel =
-        select_cached_wheel(&body, &canonicalize("stub-pkg"), &version("1.0.0"), "0").unwrap();
+    let wheel = select_cached_wheel(
+        &body,
+        &canonicalize("stub-pkg"),
+        &version("1.0.0"),
+        "0",
+        cp312(),
+    )
+    .unwrap();
 
     // Assert
     assert!(wheel.is_none(), "the canonical name must match exactly");
@@ -382,8 +411,14 @@ fn test_select_cached_wheel_requires_a_sha256_digest() {
     let body = "{\"meta\": {\"api-version\": \"1.0\"}, \"files\": [{\"filename\": \"stub_pkg-1.0.0-0-py3-none-any.whl\", \"url\": \"https://cache.test/files/w.whl\"}]}";
 
     // Act
-    let wheel =
-        select_cached_wheel(body, &canonicalize("stub-pkg"), &version("1.0.0"), "0").unwrap();
+    let wheel = select_cached_wheel(
+        body,
+        &canonicalize("stub-pkg"),
+        &version("1.0.0"),
+        "0",
+        cp312(),
+    )
+    .unwrap();
 
     // Assert: without a digest the download could not be verified.
     assert!(wheel.is_none());
@@ -395,7 +430,8 @@ fn test_select_cached_wheel_rejects_a_filename_with_a_path() {
     let body = cache_body(&[("../x-1.0.0-0-py3-none-any.whl", "aa")]);
 
     // Act
-    let wheel = select_cached_wheel(&body, &canonicalize("x"), &version("1.0.0"), "0").unwrap();
+    let wheel =
+        select_cached_wheel(&body, &canonicalize("x"), &version("1.0.0"), "0", cp312()).unwrap();
 
     // Assert: a published cache filename is a bare file name, never a path.
     assert!(
@@ -413,8 +449,14 @@ fn test_select_cached_wheel_skips_malformed_file_names() {
     ]);
 
     // Act
-    let wheel =
-        select_cached_wheel(&body, &canonicalize("stub_pkg"), &version("1.0.0"), "0").unwrap();
+    let wheel = select_cached_wheel(
+        &body,
+        &canonicalize("stub_pkg"),
+        &version("1.0.0"),
+        "0",
+        cp312(),
+    )
+    .unwrap();
 
     // Assert: the malformed entry is skipped, not fatal.
     assert_eq!(
@@ -919,5 +961,53 @@ fn test_select_prebuilt_wheel_for_a_free_threaded_target_prefers_abi3t() {
     assert_eq!(
         wheel.filename,
         "demo-1.0.0-cp314-abi3t-manylinux_2_17_x86_64.whl"
+    );
+}
+
+#[test]
+fn test_select_cached_wheel_rejects_a_wheel_that_does_not_serve_the_target() {
+    // Arrange: the cache holds only a cp312-specific wheel, but the build is
+    // for cp314. Build tags are target-independent, so the tag match alone
+    // must not allow the adoption.
+    let body = cache_body(&[("stub_pkg-1.0.0-0-cp312-cp312-linux_x86_64.whl", "aa")]);
+
+    // Act
+    let wheel = select_cached_wheel(
+        &body,
+        &canonicalize("stub-pkg"),
+        &version("1.0.0"),
+        "0",
+        PyTarget::parse("cp314").unwrap(),
+    )
+    .unwrap();
+
+    // Assert: a cp312 wheel is a cache miss for a cp314 build.
+    assert!(
+        wheel.is_none(),
+        "a cp312-specific wheel must not serve cp314"
+    );
+}
+
+#[test]
+fn test_select_cached_wheel_accepts_a_pure_wheel_for_a_later_target() {
+    // Arrange: the cache holds a pure wheel under the expected build tag.
+    let body = cache_body(&[("stub_pkg-1.0.0-0-py3-none-any.whl", "cc")]);
+
+    // Act
+    let wheel = select_cached_wheel(
+        &body,
+        &canonicalize("stub-pkg"),
+        &version("1.0.0"),
+        "0",
+        PyTarget::parse("cp314").unwrap(),
+    )
+    .unwrap();
+
+    // Assert: a pure wheel serves every target and is adopted.
+    assert_eq!(
+        wheel
+            .expect("a pure cached wheel must serve cp314")
+            .filename,
+        "stub_pkg-1.0.0-0-py3-none-any.whl"
     );
 }

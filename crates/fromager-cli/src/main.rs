@@ -806,15 +806,16 @@ fn ensure_targets_match_plan(work_dir: &Path, targets: &[String]) -> Result<()> 
         return Ok(());
     }
     let plan = read_plan(&work_dir.join("plan.lock"))?;
-    let declared: Vec<_> = parse_targets(targets)?
+    let declared: Vec<PyTarget> = parse_targets(targets)?
         .into_iter()
         .map(|declaration| declaration.target)
         .collect();
+    let planned: Vec<PyTarget> = plan.targets.iter().map(|target| target.tag).collect();
     ensure!(
-        declared == plan.targets,
+        declared == planned,
         "the --target flags declare [{}] but plan.lock was resolved for [{}]; re-run plan with the same targets",
         render_targets(&declared),
-        render_targets(&plan.targets)
+        render_targets(&planned)
     );
     Ok(())
 }

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use fromager_core::config::Settings;
 use fromager_core::graph::{ReqType, read_graph};
-use fromager_core::plan::{Plan, PlanMode, PlanPackage, write_plan};
+use fromager_core::plan::{Plan, PlanMode, PlanPackage, PlanTarget, write_plan};
 use fromager_core::prepare::{download_with_digest, prepare, read_build_system, stage_source};
 use fromager_core::pytarget::PyTarget;
 use fromager_core::source::{SourceKind, SourceRequest};
@@ -1093,7 +1093,7 @@ async fn test_prepare_resume_keeps_target_aware_build_edges() {
     let plan = Plan {
         variant: "cpu".to_owned(),
         mode: PlanMode::PerPackage,
-        targets: vec![cp312, cp314],
+        targets: vec![PlanTarget::required(cp312), PlanTarget::optional(cp314)],
         packages: vec![
             PlanPackage {
                 name: "parent".to_owned(),

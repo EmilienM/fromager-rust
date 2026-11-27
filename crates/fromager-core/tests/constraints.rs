@@ -73,6 +73,41 @@ fn build_requirement(graph: &mut BuildGraph, parent: &str, target: &str, req: &s
         .unwrap();
 }
 
+/// A planned package node that is specific to `target`.
+fn targeted_node(name: &str, version: &str, target: &str) -> GraphNode {
+    let mut node = node(name, version);
+    node.target = Some(target.to_owned());
+    node
+}
+
+/// Record `key` as a top-level pin.
+fn pin_key(graph: &mut BuildGraph, key: &str) {
+    graph
+        .add_edge(
+            "",
+            GraphEdge {
+                key: key.to_owned(),
+                req_type: ReqType::Toplevel,
+                req: key.to_owned(),
+            },
+        )
+        .unwrap();
+}
+
+/// Record an install requirement from the node keyed `parent` on `target`.
+fn install_from_key(graph: &mut BuildGraph, parent: &str, target: &str, req: &str) {
+    graph
+        .add_edge(
+            parent,
+            GraphEdge {
+                key: target.to_owned(),
+                req_type: ReqType::Install,
+                req: req.to_owned(),
+            },
+        )
+        .unwrap();
+}
+
 /// Write a minimal plan for `packages` under `work`.
 fn stage_plan(work: &Path, packages: Vec<PlanPackage>) {
     let plan = Plan {
@@ -443,5 +478,45 @@ async fn test_build_order_fields() {
     assert!(
         entry.get("source_provider").is_none(),
         "source_provider is only written when a source resolver is configured"
+    );
+}
+
+#[test]
+fn test_constraints_match_consumers_of_divergent_target_nodes() {
+    // Arrange: two cp314 parents require `dep<2`, which only version 1.0.0
+    // satisfies, while version 2.0.0 is a top-level pin. Every node is keyed
+    // with the target suffix, so the consumers must still be visible to the
+    // unsuffixed `dep==version` lookup.
+    let mut graph = BuildGraph::new();
+    graph.add_node(targeted_node("root-a", "1.0.0", "cp314"));
+    graph.add_node(targeted_node("root-b", "1.0.0", "cp314"));
+    graph.add_node(targeted_node("dep", "1.0.0", "cp314"));
+    graph.add_node(targeted_node("dep", "2.0.0", "cp314"));
+    pin_key(&mut graph, "root-a==1.0.0@cp314");
+    pin_key(&mut graph, "root-b==1.0.0@cp314");
+    pin_key(&mut graph, "dep==2.0.0@cp314");
+    for parent in ["root-a==1.0.0@cp314", "root-b==1.0.0@cp314"] {
+        install_from_key(&mut graph, parent, "dep==1.0.0@cp314", "dep<2");
+    }
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("constraints.txt");
+
+    // Act
+    let resolved = write_constraints_file(&graph, &path).unwrap();
+
+    // Assert: both target-specific consumers constrain the choice, so 1.0.0 is
+    // selected. Losing them would make each version look unused and conflict.
+    let contents = fs::read_to_string(&path).unwrap();
+    assert!(
+        resolved,
+        "the targeted consumers must resolve to version 1.0.0, got:\n{contents}"
+    );
+    assert!(
+        contents.contains("dep==1.0.0"),
+        "dep must be pinned to 1.0.0, got:\n{contents}"
+    );
+    assert!(
+        !contents.contains("dep==2.0.0"),
+        "the top-level pin's version must not win, got:\n{contents}"
     );
 }

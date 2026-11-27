@@ -19,8 +19,10 @@ use fromager_core::finish::finish;
 use fromager_core::fndcompat::WheelCache;
 use fromager_core::graph::{BuildGraph, ReqType, read_graph};
 use fromager_core::netrc::Netrc;
-use fromager_core::plan::{Plan, PlanMode, PlanPackage, read_plan, resolved_versions, write_plan};
-use fromager_core::pytarget::PyTarget;
+use fromager_core::plan::{
+    Plan, PlanMode, PlanPackage, PlanTarget, read_plan, resolved_versions, write_plan,
+};
+use fromager_core::pytarget::{PyTarget, default_platforms};
 use fromager_core::requirements::{Constraints, load_constraints};
 use pep440_rs::Version;
 use sha2::{Digest, Sha256};
@@ -175,7 +177,15 @@ fn setup_targeted(targets: &[&str], specs: &[TargetedSpec<'_>]) -> Fixture {
             .collect(),
         targets: targets
             .iter()
-            .map(|tag| PyTarget::parse(tag).unwrap())
+            .enumerate()
+            .map(|(index, tag)| {
+                let tag = PyTarget::parse(tag).unwrap();
+                if index == 0 {
+                    PlanTarget::required(tag)
+                } else {
+                    PlanTarget::optional(tag)
+                }
+            })
             .collect(),
     };
     write_plan(&plan, &work.join("plan.lock")).unwrap();
@@ -211,6 +221,47 @@ fn read_python_path(work: &Path, id: &str) -> String {
         .unwrap()
         .trim()
         .to_owned()
+}
+
+/// Make the stub backend emit the wheel tag `tag` for the staging `id`.
+fn write_wheel_tag(work: &Path, id: &str, tag: &str) {
+    fs::write(work.join("sources").join(id).join("wheel_tag.txt"), tag).unwrap();
+}
+
+/// Make the stub backend sleep for `seconds` while building the staging `id`.
+fn write_sleep_id(work: &Path, id: &str, seconds: f64) {
+    fs::write(
+        work.join("sources").join(id).join("sleep.txt"),
+        seconds.to_string(),
+    )
+    .unwrap();
+}
+
+/// Rewrite the plan so the target at `index` is required.
+fn require_plan_target(work: &Path, index: usize) {
+    let path = work.join("plan.lock");
+    let mut plan = read_plan(&path).unwrap();
+    plan.targets[index].required = true;
+    write_plan(&plan, &path).unwrap();
+}
+
+/// Rewrite the plan so the target at `index` is a skipped optional target.
+fn skip_plan_target(work: &Path, index: usize, reason: &str) {
+    let path = work.join("plan.lock");
+    let mut plan = read_plan(&path).unwrap();
+    plan.targets[index].skipped = Some(reason.to_owned());
+    write_plan(&plan, &path).unwrap();
+}
+
+/// The file names in `index` whose name starts with `prefix`, sorted.
+fn wheel_names(work: &Path, prefix: &str) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(work.join("index"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(prefix) && name.ends_with(".whl"))
+        .collect();
+    names.sort();
+    names
 }
 
 /// The expected per-target venv interpreter path of the staging `id`.
@@ -594,7 +645,7 @@ fn write_graph_with_build_edges(work: &Path, edges: &[(&str, &str)]) {
     let target = plan
         .targets
         .first()
-        .copied()
+        .map(|target| target.tag)
         .unwrap_or_else(|| PyTarget::parse("cp312").unwrap());
     for (parent, dependency) in edges {
         graph
@@ -618,7 +669,7 @@ fn write_graph_with_build_edges_keys(work: &Path, edges: &[(&str, &str)]) {
     let primary = plan
         .targets
         .first()
-        .copied()
+        .map(|target| target.tag)
         .unwrap_or_else(|| PyTarget::parse("cp312").unwrap());
     for (parent_key, dependency_key) in edges {
         let target = parent_key
@@ -1562,6 +1613,360 @@ async fn test_shared_parent_orders_both_variants_of_a_divergent_dependency() {
     assert!(position("child==1.0.0@cp314") < position("parent==1.0.0"));
 }
 
+/// Read the `reused` and `target` fields of each build-order entry, in order.
+fn reuse_and_target(work: &Path) -> Vec<(String, bool, Option<String>)> {
+    read_build_order(work)
+        .iter()
+        .map(|entry| {
+            (
+                entry["req"].as_str().unwrap().to_owned(),
+                entry["reused"].as_bool().unwrap(),
+                entry["target"].as_str().map(ToOwned::to_owned),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn test_multi_target_reuses_a_pure_wheel_for_the_second_target() {
+    // Arrange: the same distribution resolved per target, with a pure wheel.
+    // The primary target builds it; the second target must adopt that wheel
+    // rather than run its own build.
+    let fixture = setup_targeted(
+        &["cp312", "cp314"],
+        &[
+            TargetedSpec {
+                name: "stub-pkg",
+                target: Some("cp312"),
+                requires: &[],
+            },
+            TargetedSpec {
+                name: "stub-pkg",
+                target: Some("cp314"),
+                requires: &[],
+            },
+        ],
+    );
+    let work = fixture.work();
+    write_python_path_marker(work, "stub-pkg-1.0.0-cp312");
+    write_python_path_marker(work, "stub-pkg-1.0.0-cp314");
+
+    // Act
+    build_with_options(
+        work,
+        &multi_target_settings(&["cp312", "cp314"]),
+        None,
+        false,
+        &options(1),
+    )
+    .await
+    .unwrap();
+
+    // Assert: the primary built and the second target reused its wheel.
+    assert_eq!(
+        read_python_path(work, "stub-pkg-1.0.0-cp312"),
+        venv_python_path(work, "stub-pkg-1.0.0-cp312"),
+        "the primary target must build"
+    );
+    assert_eq!(
+        read_python_path(work, "stub-pkg-1.0.0-cp314"),
+        "",
+        "the second target must not rebuild a wheel the primary already serves"
+    );
+    assert_eq!(
+        reuse_and_target(work),
+        vec![
+            (
+                "stub-pkg==1.0.0@cp312".to_owned(),
+                false,
+                Some("cp312".to_owned())
+            ),
+            (
+                "stub-pkg==1.0.0@cp314".to_owned(),
+                true,
+                Some("cp314".to_owned())
+            ),
+        ]
+    );
+    assert_eq!(
+        wheel_names(work, "stub_pkg-1.0.0"),
+        vec!["stub_pkg-1.0.0-0-py3-none-any.whl".to_owned()],
+        "a reused pure wheel must not be duplicated"
+    );
+}
+
+#[tokio::test]
+async fn test_multi_target_rebuilds_when_the_primary_wheel_does_not_serve() {
+    // Arrange: each target's backend emits its own interpreter-specific wheel,
+    // so the primary's cp312 wheel cannot serve cp314.
+    let fixture = setup_targeted(
+        &["cp312", "cp314"],
+        &[
+            TargetedSpec {
+                name: "stub-pkg",
+                target: Some("cp312"),
+                requires: &[],
+            },
+            TargetedSpec {
+                name: "stub-pkg",
+                target: Some("cp314"),
+                requires: &[],
+            },
+        ],
+    );
+    let work = fixture.work();
+    write_wheel_tag(work, "stub-pkg-1.0.0-cp312", "cp312-cp312-linux_x86_64");
+    write_wheel_tag(work, "stub-pkg-1.0.0-cp314", "cp314-cp314-linux_x86_64");
+    write_python_path_marker(work, "stub-pkg-1.0.0-cp312");
+    write_python_path_marker(work, "stub-pkg-1.0.0-cp314");
+
+    // Act
+    build_with_options(
+        work,
+        &multi_target_settings(&["cp312", "cp314"]),
+        None,
+        false,
+        &options(1),
+    )
+    .await
+    .unwrap();
+
+    // Assert: the cp312 wheel did not serve cp314, so the second target built.
+    assert_eq!(
+        read_python_path(work, "stub-pkg-1.0.0-cp314"),
+        venv_python_path(work, "stub-pkg-1.0.0-cp314"),
+        "a cp312-specific wheel must never serve a cp314 build"
+    );
+    assert_eq!(
+        reuse_and_target(work),
+        vec![
+            (
+                "stub-pkg==1.0.0@cp312".to_owned(),
+                false,
+                Some("cp312".to_owned())
+            ),
+            (
+                "stub-pkg==1.0.0@cp314".to_owned(),
+                false,
+                Some("cp314".to_owned())
+            ),
+        ]
+    );
+    // Both per-target wheels stay in the shared index: publishing the cp314
+    // wheel must not delete the cp312 one.
+    assert_eq!(
+        wheel_names(work, "stub_pkg-1.0.0"),
+        vec![
+            "stub_pkg-1.0.0-0-cp312-cp312-linux_x86_64.whl".to_owned(),
+            "stub_pkg-1.0.0-0-cp314-cp314-linux_x86_64.whl".to_owned(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_multi_target_primary_builds_fully_before_the_next_target() {
+    // Arrange: two independent, target-specific packages. The cp312 package's
+    // backend sleeps, so without the primary-first barrier the fast cp314
+    // package would finish first even with free workers.
+    let fixture = setup_targeted(
+        &["cp312", "cp314"],
+        &[
+            TargetedSpec {
+                name: "stub-slow",
+                target: Some("cp312"),
+                requires: &[],
+            },
+            TargetedSpec {
+                name: "stub-fast",
+                target: Some("cp314"),
+                requires: &[],
+            },
+        ],
+    );
+    let work = fixture.work();
+    write_sleep_id(work, "stub-slow-1.0.0-cp312", 0.3);
+
+    // Act: two workers, so only the barrier keeps the phases apart.
+    build_with_options(
+        work,
+        &multi_target_settings(&["cp312", "cp314"]),
+        None,
+        false,
+        &options(2),
+    )
+    .await
+    .unwrap();
+
+    // Assert: the primary target finished before the cp314 build started.
+    let reqs: Vec<String> = read_build_order(work)
+        .iter()
+        .map(|entry| entry["req"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        reqs,
+        vec!["stub-slow==1.0.0@cp312", "stub-fast==1.0.0@cp314"]
+    );
+}
+
+#[tokio::test]
+async fn test_optional_target_build_failure_skips_dependents_and_exits_three() {
+    // Arrange: a cp314 package that fails to build, and a cp314 package that
+    // install-depends on it. cp314 is the optional second target.
+    let fixture = setup_targeted(
+        &["cp312", "cp314"],
+        &[
+            TargetedSpec {
+                name: "stub-bad",
+                target: Some("cp314"),
+                requires: &[],
+            },
+            TargetedSpec {
+                name: "stub-dep",
+                target: Some("cp314"),
+                requires: &["stub-bad==1.0.0"],
+            },
+        ],
+    );
+    let work = fixture.work();
+    write_python_path_marker(work, "stub-dep-1.0.0-cp314");
+    let settings = fail_settings("stub-bad", "optional target cannot build");
+
+    // Act
+    let outcome = build_with_options(
+        work,
+        &multi_target_settings(&["cp312", "cp314"]),
+        Some(settings.path()),
+        false,
+        &options(1),
+    )
+    .await
+    .unwrap();
+
+    // Assert: the run completed best-effort with both packages recorded as
+    // skipped, and the dependent never started.
+    let BuildOutcome::PartialFailures(failures) = outcome else {
+        panic!("an optional target failure must exit 3, got {outcome:?}");
+    };
+    let recorded: Vec<(&str, &str)> = failures
+        .iter()
+        .map(|failure| (failure.name.as_str(), failure.error_type.as_str()))
+        .collect();
+    assert!(
+        recorded.contains(&("stub-bad==1.0.0@cp314", "skipped-optional-target-build")),
+        "got: {recorded:?}"
+    );
+    assert!(
+        recorded.contains(&("stub-dep==1.0.0@cp314", "skipped-optional-target-build")),
+        "the dependent of a skipped optional package must skip too, got: {recorded:?}"
+    );
+    assert_eq!(
+        read_python_path(work, "stub-dep-1.0.0-cp314"),
+        "",
+        "a skipped dependent must not run its build"
+    );
+}
+
+#[tokio::test]
+async fn test_required_target_build_failure_hard_fails() {
+    // Arrange: the same failing cp314 package, but cp314 is declared required.
+    let fixture = setup_targeted(
+        &["cp312", "cp314"],
+        &[TargetedSpec {
+            name: "stub-bad",
+            target: Some("cp314"),
+            requires: &[],
+        }],
+    );
+    let work = fixture.work();
+    require_plan_target(work, 1);
+    let settings = fail_settings("stub-bad", "required target must build");
+
+    // Act
+    let err = build_with_options(
+        work,
+        &multi_target_settings(&["cp312", "cp314:required"]),
+        Some(settings.path()),
+        false,
+        &options(1),
+    )
+    .await
+    .unwrap_err();
+
+    // Assert: a required target's failure stops the run.
+    assert!(
+        format!("{err:#}").contains("required target must build"),
+        "got: {err:#}"
+    );
+}
+
+#[tokio::test]
+async fn test_resolution_skipped_optional_target_is_recorded_and_exits_three() {
+    // Arrange: the plan records that optional cp314 was skipped at resolution
+    // (the Requires-Python exclusion case). A shared primary package exists,
+    // and a cp314-specific package is present but must never be dispatched.
+    let fixture = setup_targeted(
+        &["cp312", "cp314"],
+        &[
+            TargetedSpec {
+                name: "stub-pkg",
+                target: None,
+                requires: &[],
+            },
+            TargetedSpec {
+                name: "stub-extra",
+                target: Some("cp314"),
+                requires: &[],
+            },
+        ],
+    );
+    let work = fixture.work();
+    write_python_path_marker(work, "stub-pkg-1.0.0-cp312");
+    write_python_path_marker(work, "stub-extra-1.0.0-cp314");
+    skip_plan_target(work, 1, "requires-python >= 3.14 excludes cp314");
+
+    // Act
+    let outcome = build_with_options(
+        work,
+        &multi_target_settings(&["cp312", "cp314"]),
+        None,
+        false,
+        &options(1),
+    )
+    .await
+    .unwrap();
+
+    // Assert: the skipped target is a named best-effort row, and the primary
+    // package still built.
+    let BuildOutcome::PartialFailures(failures) = outcome else {
+        panic!("a skipped optional target must exit 3, got {outcome:?}");
+    };
+    assert_eq!(failures.len(), 1, "got: {failures:?}");
+    assert_eq!(failures[0].name, "cp314");
+    assert_eq!(failures[0].error_type, "skipped-optional-target");
+    assert!(
+        failures[0].message.contains("requires-python >= 3.14"),
+        "got: {}",
+        failures[0].message
+    );
+    assert_eq!(
+        read_python_path(work, "stub-pkg-1.0.0-cp312"),
+        venv_python_path(work, "stub-pkg-1.0.0-cp312")
+    );
+    // A package present in the plan for the skipped target is never dispatched.
+    assert_eq!(
+        read_python_path(work, "stub-extra-1.0.0-cp314"),
+        "",
+        "a skipped target's package must not run its build"
+    );
+    let built: Vec<String> = read_build_order(work)
+        .iter()
+        .map(|entry| entry["req"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(built, vec!["stub-pkg==1.0.0"]);
+    let report = read_failure_report(work);
+    assert_eq!(report["failures"][0]["name"], "cp314");
+}
+
 #[tokio::test]
 async fn test_build_case_preserved_wheel() {
     // Arrange: a backend that preserves the project's case, as plain
@@ -2316,11 +2721,18 @@ async fn test_build_prebuilt_wheel_skips_the_build() {
 
 /// Serve a PEP 691 page for `name` and a wheel payload for the cache gate.
 ///
-/// The cache URL is also layered onto build-requirement installs as an extra
-/// index, so every other path answers 404 with a content type uv accepts.
-fn serve_wheel_cache(name: &str, page: String, payload: Vec<u8>) -> String {
+/// `page` receives the server's base URL so it can publish absolute file URLs
+/// that the gate can actually download. The cache URL is also layered onto
+/// build-requirement installs as an extra index, so every other path answers
+/// 404 with a content type uv accepts.
+fn serve_wheel_cache<F>(name: &str, page: F, payload: Vec<u8>) -> String
+where
+    F: FnOnce(&str) -> String,
+{
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let page = page(&base);
     let page_path = format!("/{name}/");
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
@@ -2358,7 +2770,7 @@ fn serve_wheel_cache(name: &str, page: String, payload: Vec<u8>) -> String {
             let _ = stream.write_all(body);
         }
     });
-    format!("http://{address}")
+    base
 }
 
 #[tokio::test]
@@ -2377,7 +2789,7 @@ async fn test_build_cache_gate_ignores_a_filename_with_a_path() {
         "{{\"meta\": {{\"api-version\": \"1.0\"}}, \"name\": \"stub-pkg\", \"files\": [{{\"filename\": \"../stub_pkg-1.0.0-0-py3-none-any.whl\", \"url\": \"https://cache.test/files/stub_pkg-1.0.0-0-py3-none-any.whl\", \"hashes\": {{\"sha256\": \"{digest}\"}}}}]}}"
     );
     let cache = WheelCache::with_netrc(
-        serve_wheel_cache("stub-pkg", page, payload),
+        serve_wheel_cache("stub-pkg", move |_| page, payload),
         Netrc::default(),
     );
 
@@ -2405,6 +2817,135 @@ async fn test_build_cache_gate_ignores_a_filename_with_a_path() {
         work.join("index/stub_pkg-1.0.0-0-py3-none-any.whl")
             .is_file(),
         "the build must publish the wheel into the flat index"
+    );
+}
+
+#[tokio::test]
+async fn test_build_cache_gate_rejects_a_wheel_that_does_not_serve_the_target() {
+    // Arrange: a cp314-specific package and a cache holding only a
+    // cp312-specific wheel under the same (target-independent) build tag.
+    let fixture = setup_targeted(
+        &["cp312", "cp314"],
+        &[TargetedSpec {
+            name: "stub-pkg",
+            target: Some("cp314"),
+            requires: &[],
+        }],
+    );
+    let work = fixture.work();
+    write_python_path_marker(work, "stub-pkg-1.0.0-cp314");
+    let payload = b"cached cp312 wheel".to_vec();
+    let digest = sha256_hex(&payload);
+    let platform = &default_platforms()[0];
+    let cached_filename = format!("stub_pkg-1.0.0-0-cp312-cp312-{platform}.whl");
+    let cache = WheelCache::with_netrc(
+        serve_wheel_cache(
+            "stub-pkg",
+            |base| {
+                format!(
+                    "{{\"meta\": {{\"api-version\": \"1.0\"}}, \"name\": \"stub-pkg\", \"files\": [{{\"filename\": \"{cached_filename}\", \"url\": \"{base}/files/{cached_filename}\", \"hashes\": {{\"sha256\": \"{digest}\"}}}}]}}"
+                )
+            },
+            payload,
+        ),
+        Netrc::default(),
+    );
+
+    // Act
+    let outcome = build_with_cache(
+        work,
+        &multi_target_settings(&["cp312", "cp314"]),
+        None,
+        false,
+        &options(1),
+        Some(cache),
+        &Constraints::default(),
+    )
+    .await
+    .unwrap();
+
+    // Assert: the cache hit is rejected for cp314, so the build runs and only
+    // its own wheel lands in the flat index.
+    assert_eq!(outcome, BuildOutcome::Complete);
+    assert_eq!(
+        read_python_path(work, "stub-pkg-1.0.0-cp314"),
+        venv_python_path(work, "stub-pkg-1.0.0-cp314"),
+        "a cp312-specific cached wheel must not satisfy a cp314 build"
+    );
+    assert!(
+        !work.join("index").join(&cached_filename).exists(),
+        "the non-serving cached wheel must not be adopted"
+    );
+    assert!(
+        work.join("index/stub_pkg-1.0.0-0-py3-none-any.whl")
+            .is_file(),
+        "the cp314 build must publish its own wheel"
+    );
+}
+
+#[tokio::test]
+async fn test_build_cache_gate_adopts_a_pure_wheel_for_the_target() {
+    // Arrange: a cp314-specific package and a cache holding a pure wheel under
+    // the expected build tag.
+    let fixture = setup_targeted(
+        &["cp312", "cp314"],
+        &[TargetedSpec {
+            name: "stub-pkg",
+            target: Some("cp314"),
+            requires: &[],
+        }],
+    );
+    let work = fixture.work();
+    write_python_path_marker(work, "stub-pkg-1.0.0-cp314");
+    let payload = b"cached pure wheel".to_vec();
+    let digest = sha256_hex(&payload);
+    let cached_filename = "stub_pkg-1.0.0-0-py3-none-any.whl";
+    let cache = WheelCache::with_netrc(
+        serve_wheel_cache(
+            "stub-pkg",
+            |base| {
+                format!(
+                    "{{\"meta\": {{\"api-version\": \"1.0\"}}, \"name\": \"stub-pkg\", \"files\": [{{\"filename\": \"{cached_filename}\", \"url\": \"{base}/files/{cached_filename}\", \"hashes\": {{\"sha256\": \"{digest}\"}}}}]}}"
+                )
+            },
+            payload.clone(),
+        ),
+        Netrc::default(),
+    );
+
+    // Act
+    let outcome = build_with_cache(
+        work,
+        &multi_target_settings(&["cp312", "cp314"]),
+        None,
+        false,
+        &options(1),
+        Some(cache),
+        &Constraints::default(),
+    )
+    .await
+    .unwrap();
+
+    // Assert: a pure wheel serves cp314, so it is adopted without a build.
+    assert_eq!(outcome, BuildOutcome::Complete);
+    assert_eq!(
+        read_python_path(work, "stub-pkg-1.0.0-cp314"),
+        "",
+        "adopting a cached wheel must skip the build hooks"
+    );
+    assert_eq!(
+        fs::read(work.join("index").join(cached_filename)).unwrap(),
+        payload,
+        "the adopted wheel must land in the flat index"
+    );
+    assert_eq!(
+        reuse_and_target(work),
+        vec![(
+            "stub-pkg==1.0.0@cp314".to_owned(),
+            true,
+            Some("cp314".to_owned())
+        )],
+        "the reuse must be recorded for the cp314 target"
     );
 }
 

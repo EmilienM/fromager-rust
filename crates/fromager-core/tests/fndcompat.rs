@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use fromager_core::fndcompat::WheelCache;
 use fromager_core::netrc::Netrc;
+use fromager_core::pytarget::PyTarget;
 use pep440_rs::Version;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -80,7 +81,12 @@ async fn test_cache_gate_sends_netrc_basic_auth() {
 
     // Act
     let found = cache
-        .find("stub-pkg", &version("1.0.0"), "0")
+        .find(
+            "stub-pkg",
+            &version("1.0.0"),
+            "0",
+            PyTarget::parse("cp312").unwrap(),
+        )
         .await
         .unwrap();
 
@@ -111,7 +117,12 @@ async fn test_cache_gate_sends_no_auth_without_netrc() {
 
     // Act
     let found = cache
-        .find("stub-pkg", &version("1.0.0"), "0")
+        .find(
+            "stub-pkg",
+            &version("1.0.0"),
+            "0",
+            PyTarget::parse("cp312").unwrap(),
+        )
         .await
         .unwrap();
 

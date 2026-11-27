@@ -119,7 +119,7 @@ pub fn write_constraints_file(graph: &BuildGraph, path: &Path) -> Result<bool> {
                 _ => VersionSpecifiers::empty(),
             };
             consumers
-                .entry(edge.key.clone())
+                .entry(unsuffixed_key(graph, &edge.key))
                 .or_default()
                 .push(Consumer {
                     parent_name: node.canonicalized_name.clone(),
@@ -252,6 +252,22 @@ pub fn write_constraints_file(graph: &BuildGraph, path: &Path) -> Result<bool> {
         );
     }
     Ok(conflicts.is_empty())
+}
+
+/// The `name==version` key of an edge target, without its target suffix.
+///
+/// A pip constraints file holds one pin per distribution, so candidates and
+/// consumer lookups are keyed by name and version only. A divergent-target
+/// graph records the edge as `name==version@cp314`; stripping the target keeps
+/// that consumer visible to the unsuffixed lookup instead of making it look
+/// like a top-level node with no consumers.
+fn unsuffixed_key(graph: &BuildGraph, edge_key: &str) -> String {
+    if let Some(node) = graph.node(edge_key) {
+        return format!("{}=={}", node.canonicalized_name, node.version);
+    }
+    edge_key
+        .rsplit_once('@')
+        .map_or_else(|| edge_key.to_owned(), |(base, _)| base.to_owned())
 }
 
 /// Whether a specifier set accepts prerelease candidates.

@@ -9,7 +9,7 @@ use fromager_core::config::{Settings, load_package_settings};
 use fromager_core::cooldown::Cooldown;
 use fromager_core::index::UploadTime;
 use fromager_core::plan::{
-    Plan, PlanMode, PlanPackage, parse_uv_lock, parse_uv_lock_with_prebuilt, read_plan,
+    Plan, PlanMode, PlanPackage, PlanTarget, parse_uv_lock, parse_uv_lock_with_prebuilt, read_plan,
     requirements_not_resolved_note, resolve, resolve_provider_pin, write_plan,
 };
 use fromager_core::pytarget::PyTarget;
@@ -45,7 +45,7 @@ fn sample_plan() -> Plan {
             requires: vec!["packaging>=20".to_owned()],
             target: None,
         }],
-        targets: vec![PyTarget::parse("cp312").unwrap()],
+        targets: vec![PlanTarget::required(PyTarget::parse("cp312").unwrap())],
     }
 }
 
@@ -274,11 +274,11 @@ fn test_plan_roundtrip() {
     let text = fs::read_to_string(&path).unwrap();
     let read = read_plan(&path).unwrap();
 
-    // Assert: the plan round-trips and carries its targets as tag strings.
+    // Assert: the plan round-trips and carries each target's requiredness.
     assert_eq!(read, plan);
     assert!(
-        text.contains("targets = [\"cp312\"]"),
-        "targets must serialize as tag strings, got:\n{text}"
+        text.contains("tag = \"cp312\"") && text.contains("required = true"),
+        "targets must serialize as tables carrying requiredness, got:\n{text}"
     );
 }
 
@@ -307,7 +307,10 @@ requires = []
 
     // Assert: the missing list reads as the legacy cp312 target, and the
     // package is target-shared.
-    assert_eq!(plan.targets, vec![PyTarget::parse("cp312").unwrap()]);
+    assert_eq!(
+        plan.targets,
+        vec![PlanTarget::required(PyTarget::parse("cp312").unwrap())]
+    );
     assert_eq!(plan.packages[0].target, None);
 }
 
@@ -338,7 +341,10 @@ requires = []
     let plan = read_plan(&path).unwrap();
 
     // Assert
-    assert_eq!(plan.targets, vec![PyTarget::parse("cp312").unwrap()]);
+    assert_eq!(
+        plan.targets,
+        vec![PlanTarget::required(PyTarget::parse("cp312").unwrap())]
+    );
 }
 
 #[tokio::test]

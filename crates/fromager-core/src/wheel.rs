@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
+use crate::pytarget::{PyTarget, serves, wheel_tags_from_filename};
 use crate::requirements::canonicalize;
 use crate::unpack::{
     create_directories_within, create_parent_within, remove_existing, remove_symlink_if_present,
@@ -199,14 +200,25 @@ pub(crate) fn matching_wheels_in(
     Ok(wheels)
 }
 
-/// Remove every wheel in `index` belonging to `canonical` at `version`.
+/// Remove the wheels of `canonical` at `version` whose tags serve `target`.
 ///
-/// The match covers any build tag or distribution-name casing, so it removes
-/// the wheels of every earlier build of this package version.
-pub(crate) fn remove_stale_wheels(index: &Path, canonical: &str, version: &Version) -> Result<()> {
+/// A multi-target run keeps one wheel per target in the shared flat index, so
+/// publishing (or staging) one target's wheel must not delete another target's.
+/// Only wheels that serve the target being handled are stale: an earlier build
+/// of the same target. A pure wheel serves every target and is replaced in
+/// place, while a `cp312`-specific wheel survives a `cp314` publish.
+pub(crate) fn remove_stale_wheels_for_target(
+    index: &Path,
+    canonical: &str,
+    version: &Version,
+    target: PyTarget,
+) -> Result<()> {
     for path in matching_wheels_in(index, canonical, version)? {
-        fs::remove_file(&path)
-            .with_context(|| format!("removing stale wheel {}", path.display()))?;
+        let tags = wheel_tags_from_filename(&path)?;
+        if serves(target, &tags) {
+            fs::remove_file(&path)
+                .with_context(|| format!("removing stale wheel {}", path.display()))?;
+        }
     }
     Ok(())
 }
