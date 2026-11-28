@@ -21,6 +21,27 @@ cargo build --release -p fromager-cli
 vhs docs/demo/demo.tape
 ```
 
+## Benchmark: building from source against fromager
+
+Two comparisons with [fromager](https://github.com/python-wheel-build/fromager) 0.105.0 on one 16-core x86_64 machine (Fedora, gcc 16), cp312, cold caches, runs taken one at a time. fromager discovers and builds the full closure from top-level pins; fromager-rust receives the closure as explicit pins, since it builds exactly what is pinned.
+
+A Fondue-style set: 15 packages drawn from Fondue's universal set and settings corpus (certifi, cloudpickle, flit_core, packaging, setuptools, six, webencodings, wheel, omegaconf, hydra-core, macholib, supervisor, userpath, lintrunner, pyvers), expanding to a 34-package build closure with compiled content in it: maturin, cython, and setuptools-rust.
+
+| | fromager `bootstrap` | fromager `bootstrap-parallel` | fromager-rust |
+| --- | --- | --- | --- |
+| Total wall clock | 2m 40.2s | 2m 53.2s | 1m 48.5s |
+| Resolve / plan | ~15s | ~15s | 6.3s |
+| Download, unpack, build envs | interleaved with builds | interleaved with builds | 18.4s, all 34 up front |
+| Build the 34 wheels | ~2m 25s, one at a time | serial sdist pass, then parallel wheels | 1m 23.8s, parallel scheduler |
+| Peak RSS | 1.17 GiB | 1.17 GiB | 1.16 GiB |
+| Result | 34 wheels | identical | identical |
+
+fromager-rust finishes 32% faster than fromager's best mode on this set. fromager's parallel mode does not help here: its two-phase flow builds the compiled build-dependency chain (maturin, cython) serially in the first phase, and the remaining pure wheels are too quick for the second phase to win back the extra pass. fromager-rust overlaps everything the dependency graph allows, including the build environments, in one pass. fromager's parallel mode also rejected tlparse's metadata in its pre-scan (serial mode builds it fine), which is why tlparse is not in the set.
+
+The numpy closure (numpy 2.5.5 plus its 22-package build chain, cmake through meson-python) shows the other side: that workload is compile-bound around one serial chain, so the wall clocks converge (9m 08.8s versus 8m 52.0s, identical wheels). Where the rewrite pulls ahead is sets of independent packages and repeated work against a warm flat index; where it cannot is a single long compile chain, which is the same work under any scheduler.
+
+Completing these benchmarks required three fromager-parity fixes to the build stage, included here: the build venv's `bin` on `PATH` with `VIRTUAL_ENV` set for PEP 517 hooks, the default parallel-job environment (`MAKEFLAGS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `MAX_JOBS`) that fromager injects into every build, and tag compression when repacking a wheel under a build tag (`py2.py3-none-any`, not the expanded `Tag:` entries joined with dashes). A few Fondue corpus packages (wirerope, html5lib, model_index) were left out of the set: their setup files predate the `pkg_resources` removal in setuptools 84 and Fondue handles them with its per-package plugin layer, so they cannot build under either tool's default settings.
+
 ## How it works
 
 One binary, four resumable stages, a composite, and package inspection commands:
