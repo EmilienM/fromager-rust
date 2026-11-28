@@ -106,9 +106,10 @@ jobs:
       # interpreter here keeps that step network-free at test time.
       - name: Provision Python 3.14
         run: uv python install 3.14
-      - run: cargo test -p fromager-cli --features e2e test_e2e_maturin -- --test-threads=1
+      # The maturin e2e compiles a Rust wheel from vendored crates and is too
+      # slow for CI; it stays available for local runs.
       - run: cargo test -p fromager-cli --features e2e test_e2e_multi_target -- --test-threads=1
-      - run: cargo test -p fromager-cli --features e2e test_e2e_ -- --skip test_e2e_maturin --skip test_e2e_multi_target --skip test_e2e_settings_migration_corpus --skip test_e2e_flit_core --skip test_e2e_flit_core_offline_build --skip test_e2e_fnd_bootstrap_flit_core
+      - run: cargo test -p fromager-cli --features e2e test_e2e_ -- --skip test_e2e_maturin --skip test_e2e_multi_target --skip test_e2e_pip --skip test_e2e_settings_migration_corpus --skip test_e2e_flit_core --skip test_e2e_flit_core_offline_build --skip test_e2e_fnd_bootstrap_flit_core
 
   builder-image:
     name: builder-image

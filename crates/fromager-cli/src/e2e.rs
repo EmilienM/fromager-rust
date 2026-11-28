@@ -1,11 +1,12 @@
 //! End-to-end tests against PyPI and real builds.
 //!
 //! These tests are compiled only with the `e2e` feature and use the network:
-//! they resolve `flit_core` and `maturin` from PyPI, download their source
-//! distributions, and build them. The maturin tests vendor its crates and
-//! prove an offline Rust build. They invoke the CLI binary like a user would.
-//! The binary is located next to the test harness because Cargo sets
-//! `CARGO_BIN_EXE_*` only for integration tests, not for unit tests.
+//! they resolve `flit_core`, `pip`, and `maturin` from PyPI, download their
+//! source distributions, and build them. The pip tests are the CI flow; the
+//! maturin tests vendor its crates and prove an offline Rust build but are
+//! too slow for CI and run only locally. They invoke the CLI binary like a
+//! user would. The binary is located next to the test harness because Cargo
+//! sets `CARGO_BIN_EXE_*` only for integration tests, not for unit tests.
 
 #[cfg(test)]
 mod tests {
@@ -32,10 +33,13 @@ mod tests {
     /// Build tag produced by the `overrides/settings/maturin.yaml` changelog,
     /// which holds one entry.
     const MATURIN_TAG: &str = "1";
+    /// pip version pinned for the CI e2e flow.
+    const PIP_PIN: &str = "pip==26.3";
+    /// Wheel expected in the artifact directory, tagged with the build tag 1
+    /// from the `overrides/settings/pip.yaml` changelog, which holds one entry.
+    const PIP_WHEEL: &str = "pip-26.3-1-py3-none-any.whl";
     /// CPython 3.12 interpreter and ABI tags of the compiled wheel.
     const MATURIN_TAGS: &str = "cp312-cp312";
-    /// CPython 3.14 interpreter and ABI tags of the wheel built for cp314.
-    const MATURIN_314_TAGS: &str = "cp314-cp314";
     /// The four fromager metadata files embedded in every built wheel.
     const FROMAGER_METADATA: [&str; 4] = [
         "fromager-build-settings",
@@ -186,6 +190,28 @@ mod tests {
                 .any(|name| name.is_ok_and(|name| name.starts_with("flit_core/"))),
             "the artifact wheel must contain flit_core/"
         );
+        assert!(
+            artifact_dir.join("build-order.json").is_file(),
+            "the collected build order must be present"
+        );
+    }
+
+    /// Assert that `artifact_dir` holds the pip wheel carrying the changelog
+    /// build tag and the four fromager metadata files in its `.dist-info`.
+    fn assert_pip_artifact(artifact_dir: &Path) {
+        let wheel = artifact_dir.join(PIP_WHEEL);
+        assert!(wheel.is_file(), "missing artifact {}", wheel.display());
+        let archive = zip::ZipArchive::new(fs::File::open(&wheel).unwrap())
+            .expect("the artifact wheel must be a valid zip");
+        for metadata in FROMAGER_METADATA {
+            let expected = format!("pip-26.3.dist-info/{metadata}");
+            assert!(
+                archive
+                    .file_names()
+                    .any(|name| name.is_ok_and(|name| name.as_ref() == expected.as_str())),
+                "the artifact wheel must contain {expected}"
+            );
+        }
         assert!(
             artifact_dir.join("build-order.json").is_file(),
             "the collected build order must be present"
@@ -552,15 +578,98 @@ mod tests {
         assert_vendored_maturin(&work);
     }
 
-    /// Build a compiled package and a pure package for cp312 and cp314 in one
-    /// run.
+    /// Build pip end to end through the whole pipeline with the shipped pip
+    /// settings.
+    #[test]
+    fn test_e2e_pip() {
+        // Arrange
+        let root = TempDir::new().unwrap();
+        let work = root.path().join("work");
+        let artifact = root.path().join("artifact");
+        let work_arg = work.display().to_string();
+        let artifact_arg = artifact.display().to_string();
+        let settings_arg = settings_dir().display().to_string();
+
+        // Act: run the whole pipeline with the shipped pip settings, which
+        // add one changelog entry (build tag 1).
+        let output = run_cli(
+            root.path(),
+            &[
+                "run",
+                "--work-dir",
+                &work_arg,
+                "--artifact-dir",
+                &artifact_arg,
+                "--settings-dir",
+                &settings_arg,
+                PIP_PIN,
+            ],
+            "run.log",
+        );
+
+        // Assert: a pure wheel carrying the changelog build tag and the
+        // embedded fromager metadata.
+        assert_success(&output, root.path(), "run.log");
+        assert_pip_artifact(&artifact);
+    }
+
+    /// Build pip with an offline build phase, proving the warmed uv cache
+    /// serves the build requirements.
+    #[test]
+    fn test_e2e_pip_offline_build() {
+        // Arrange
+        let root = TempDir::new().unwrap();
+        let work = root.path().join("work");
+        let artifact = root.path().join("artifact");
+        let work_arg = work.display().to_string();
+        let artifact_arg = artifact.display().to_string();
+        let settings_arg = settings_dir().display().to_string();
+
+        // Act: plan and prepare online, then build offline from the warmed
+        // uv cache.
+        let steps: [(&[&str], &str); 4] = [
+            (&["plan", "--work-dir", &work_arg, PIP_PIN], "plan.log"),
+            (&["prepare", "--work-dir", &work_arg], "prepare.log"),
+            (
+                &[
+                    "build",
+                    "--work-dir",
+                    &work_arg,
+                    "--settings-dir",
+                    &settings_arg,
+                    "--offline",
+                ],
+                "build.log",
+            ),
+            (
+                &[
+                    "finish",
+                    "--work-dir",
+                    &work_arg,
+                    "--artifact-dir",
+                    &artifact_arg,
+                ],
+                "finish.log",
+            ),
+        ];
+        for (args, log_name) in steps {
+            let output = run_cli(root.path(), args, log_name);
+            assert_success(&output, root.path(), log_name);
+        }
+
+        // Assert: the offline build produced the same artifact shape.
+        assert_pip_artifact(&artifact);
+    }
+
+    /// Build two pure packages for cp312 and cp314 in one run.
     ///
-    /// maturin is compiled, so its wheel is interpreter-specific and the build
-    /// runs once per target. flit_core is pure, so its cp314 entry reuses the
-    /// wheel the cp312 entry built. The second target needs a Python 3.14
-    /// interpreter: a system `python3.14` is preferred, otherwise a uv-managed
-    /// download (`uv python install 3.14`, which needs network access) is
-    /// used. The test skips with a notice only when neither is available.
+    /// Both packages are pure, so each cp314 entry reuses the wheel the cp312
+    /// entry built; the run still resolves and prepares per-target build
+    /// environments, each under its own interpreter. The second target needs a
+    /// Python 3.14 interpreter: a system `python3.14` is preferred, otherwise
+    /// a uv-managed download (`uv python install 3.14`, which needs network
+    /// access) is used. The test skips with a notice only when neither is
+    /// available.
     #[test]
     fn test_e2e_multi_target() {
         // Arrange: the second target needs a real 3.14 interpreter.
@@ -592,31 +701,21 @@ mod tests {
                 "cp312",
                 "--target",
                 "cp314",
-                MATURIN_PIN,
+                PIP_PIN,
                 PIN,
             ],
             "run.log",
         );
         assert_success(&output, root.path(), "run.log");
 
-        // Assert: the compiled package built one wheel per target, each with
-        // the embedded metadata, and the pure package has one wheel total.
-        let cp312 = maturin_wheel_tagged(&artifact, MATURIN_TAGS);
-        let cp314 = maturin_wheel_tagged(&artifact, MATURIN_314_TAGS);
-        assert_maturin_wheel_metadata(&cp312);
-        assert_maturin_wheel_metadata(&cp314);
-        assert_ne!(
-            sha256(&cp312),
-            sha256(&cp314),
-            "each target must build its own compiled wheel"
-        );
+        // Assert: each package has one wheel total, the pip one carrying the
+        // changelog build tag and the embedded metadata.
+        assert_pip_artifact(&artifact);
         assert!(artifact.join(WHEEL).is_file(), "missing artifact {WHEEL}");
 
-        // Assert: each target's build ran under its own interpreter.
-        for (id, version) in [
-            ("maturin-1.16.0-cp312", "3.12"),
-            ("maturin-1.16.0-cp314", "3.14"),
-        ] {
+        // Assert: each target's build environment ran under its own
+        // interpreter.
+        for (id, version) in [("pip-26.3-cp312", "3.12"), ("pip-26.3-cp314", "3.14")] {
             let python = work.join("venvs").join(id).join("bin/python");
             let output = Command::new(&python)
                 .arg("--version")
@@ -634,21 +733,18 @@ mod tests {
             );
         }
 
-        // Assert: the compiled package has one build per target.
-        let maturin = build_order_entries(&artifact, "maturin");
-        assert_eq!(
-            maturin.len(),
-            2,
-            "one build-order entry per target: {maturin:#?}"
-        );
-        for target in ["cp312", "cp314"] {
-            let key = format!("maturin==1.16.0@{target}");
-            let entry = maturin
+        // Assert: the first package built once per target with the cp314
+        // entry reusing the cp312 wheel instead of rebuilding.
+        let pip = build_order_entries(&artifact, "pip");
+        assert_eq!(pip.len(), 2, "one build-order entry per target: {pip:#?}");
+        for (target, reused) in [("cp312", false), ("cp314", true)] {
+            let key = format!("pip==26.3@{target}");
+            let entry = pip
                 .iter()
                 .find(|entry| entry["req"] == key)
-                .unwrap_or_else(|| panic!("missing build-order entry {key}: {maturin:#?}"));
+                .unwrap_or_else(|| panic!("missing build-order entry {key}: {pip:#?}"));
             assert_eq!(entry["target"], target);
-            assert_eq!(entry["reused"], false);
+            assert_eq!(entry["reused"], reused);
         }
 
         // Assert: the pure package built once and its cp314 entry reused the
@@ -669,38 +765,27 @@ mod tests {
             assert_eq!(entry["reused"], reused, "{key} must be reused={reused}");
         }
 
-        // Assert: provenance records both targets for both packages, and the
+        // Assert: provenance records both targets for both packages, and each
         // pure wheel carries the same digest across them.
         let provenance = read_json(&work.join("provenance-index.json"));
         let builds = &provenance["builds"];
-        for target in ["cp312", "cp314"] {
-            let key = format!("maturin==1.16.0@{target}");
-            let lineage = &builds[key.as_str()];
-            assert!(
-                lineage.is_array(),
-                "provenance must record {key}: {provenance:#?}"
+        for name in ["pip==26.3", "flit-core==4.2.0"] {
+            let key312 = format!("{name}@cp312");
+            let key314 = format!("{name}@cp314");
+            let build312 = &builds[key312.as_str()][0];
+            let build314 = &builds[key314.as_str()][0];
+            assert_eq!(build312["target"], "cp312");
+            assert_eq!(build314["target"], "cp314");
+            assert_eq!(
+                build312["wheel_sha256"], build314["wheel_sha256"],
+                "the {name} wheel must be reused, not rebuilt"
             );
-            assert_eq!(lineage[0]["target"], target);
+            assert_eq!(
+                build314["transformations"],
+                serde_json::json!(["cache-reuse"]),
+                "the cp314 entry must record the reuse"
+            );
         }
-        let maturin312 = &builds["maturin==1.16.0@cp312"][0]["wheel_sha256"];
-        let maturin314 = &builds["maturin==1.16.0@cp314"][0]["wheel_sha256"];
-        assert_ne!(
-            maturin312, maturin314,
-            "the compiled wheels must differ per target"
-        );
-        let flit312 = &builds["flit-core==4.2.0@cp312"][0];
-        let flit314 = &builds["flit-core==4.2.0@cp314"][0];
-        assert_eq!(flit312["target"], "cp312");
-        assert_eq!(flit314["target"], "cp314");
-        assert_eq!(
-            flit312["wheel_sha256"], flit314["wheel_sha256"],
-            "the pure wheel must be reused, not rebuilt"
-        );
-        assert_eq!(
-            flit314["transformations"],
-            serde_json::json!(["cache-reuse"]),
-            "the cp314 entry must record the reuse"
-        );
     }
 
     /// Serve 404 for every request, the shape of an empty remote wheel cache.

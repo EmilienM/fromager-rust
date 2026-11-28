@@ -1,0 +1,7 @@
+# Build settings for the pip e2e, the CI build flow.
+#
+# One changelog entry gives the wheel build tag 1, which the e2e asserts in
+# the artifact file name.
+changelog:
+  "26.3":
+    - Prove the changelog build tag on a pure wheel.
