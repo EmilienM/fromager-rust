@@ -331,12 +331,18 @@ pub struct PackageBuildOptions {
     /// Legacy per-job core count accepted for corpus compatibility.
     ///
     /// The Rust scheduler sizes concurrency differently and never consumes it;
-    /// the value is kept untyped and ignored.
+    /// the value is kept untyped and ignored. The build environment's
+    /// parallel-job defaults assume one core per job, so set `env` entries
+    /// (`MAKEFLAGS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `MAX_JOBS`) to throttle a
+    /// package instead.
     pub cpu_cores_per_job: Option<serde_yaml_ng::Value>,
     /// Legacy per-job memory budget accepted for corpus compatibility.
     ///
     /// The Rust scheduler sizes concurrency differently and never consumes it;
-    /// the value is kept untyped and ignored.
+    /// the value is kept untyped and ignored. The build environment's
+    /// parallel-job defaults assume one GiB of memory per job, so set `env`
+    /// entries (`MAKEFLAGS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `MAX_JOBS`) to
+    /// throttle a package instead.
     pub memory_per_job_gb: Option<serde_yaml_ng::Value>,
 }
 
@@ -472,7 +478,7 @@ impl PackageSettings {
             || self.build_options.memory_per_job_gb.is_some()
         {
             warnings.push(
-                "`build_options.build_ext_parallel`, `cpu_cores_per_job`, and `memory_per_job_gb` are accepted for corpus compatibility but are never consumed"
+                "`build_options.build_ext_parallel`, `cpu_cores_per_job`, and `memory_per_job_gb` are accepted for corpus compatibility but are never consumed; the build environment's parallel-job defaults are fixed at one core and one GiB per job, overridable per package through `env`"
                     .to_owned(),
             );
         }

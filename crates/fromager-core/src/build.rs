@@ -435,10 +435,13 @@ impl Default for BuildOptions {
 }
 
 /// The number of available CPUs, or one when the count is unknown.
+fn cpu_count() -> usize {
+    std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
+}
+
+/// The scheduler's default worker count: one worker per CPU.
 fn default_max_workers() -> usize {
-    std::thread::available_parallelism()
-        .map(NonZeroUsize::get)
-        .unwrap_or(1)
+    cpu_count()
 }
 
 /// Immutable inputs shared by every package build of one run.
@@ -1457,6 +1460,12 @@ fn reusable_wheel(
 /// package's target selector, so `UV_PYTHON` never carries another target's
 /// interpreter into the hooks.
 ///
+/// The parallel-job defaults (`MAKEFLAGS`, `CMAKE_BUILD_PARALLEL_LEVEL`,
+/// `MAX_JOBS`) are injected first, so a package or variant env entry still
+/// overrides them, as in fromager. Each package gets the full
+/// [`parallel_jobs`] budget regardless of how many packages the scheduler
+/// builds concurrently, so a run with several heavy packages ready at once can
+/// oversubscribe the machine the same way fromager's parallel mode does.
 fn package_env(
     work_dir: &Path,
     settings: &Settings,
@@ -1465,6 +1474,10 @@ fn package_env(
     python: &str,
 ) -> BTreeMap<String, String> {
     let mut env = uv_env_for_python(work_dir, offline, python);
+    let jobs = parallel_jobs().to_string();
+    env.insert("MAKEFLAGS".to_owned(), format!("-j{jobs}"));
+    env.insert("CMAKE_BUILD_PARALLEL_LEVEL".to_owned(), jobs.clone());
+    env.insert("MAX_JOBS".to_owned(), jobs);
     env.extend(
         package
             .env
@@ -1480,6 +1493,31 @@ fn package_env(
         );
     }
     env
+}
+
+/// The number of parallel build jobs one package may use, mirroring fromager's
+/// default build options: one core and one GiB of memory per job, so the
+/// smaller of the CPU count and the available memory wins. When the available
+/// memory is unknown, the CPU count stands on its own.
+fn parallel_jobs() -> usize {
+    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    parallel_jobs_from(cpu_count(), &meminfo)
+}
+
+/// The job count of [`parallel_jobs`] as a pure function of the CPU count and
+/// the contents of `/proc/meminfo`, floored at one.
+fn parallel_jobs_from(cpus: usize, meminfo: &str) -> usize {
+    let memory = available_memory_gib(meminfo).unwrap_or(usize::MAX);
+    cpus.min(memory).max(1)
+}
+
+/// The `MemAvailable` line of `/proc/meminfo`, converted to whole GiB.
+fn available_memory_gib(meminfo: &str) -> Option<usize> {
+    let line = meminfo
+        .lines()
+        .find(|line| line.starts_with("MemAvailable:"))?;
+    let kib: usize = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib / (1024 * 1024))
 }
 
 /// Install `requires` into the build venv, from the flat index first and then
@@ -1720,6 +1758,55 @@ mod tests {
         assert!(env["PATH"].starts_with("/work/venvs/pkg-1.0/bin:"));
         assert!(env["PATH"].ends_with(":/usr/bin"));
         assert_eq!(env["VIRTUAL_ENV"], "/work/venvs/pkg-1.0");
+    }
+
+    #[test]
+    fn test_package_env_injects_default_parallel_jobs() {
+        // Arrange: a package that overrides one of the job variables.
+        let dir = tempfile::tempdir().unwrap();
+        let package = PackageSettings {
+            env: BTreeMap::from([("MAX_JOBS".to_owned(), "2".to_owned())]),
+            ..PackageSettings::default()
+        };
+
+        // Act
+        let env = package_env(dir.path(), &Settings::default(), &package, false, "3.12");
+
+        // Assert: the variables the package does not override agree on one
+        // job count, and the package env still wins over the one it does. The
+        // count itself is machine-dependent, so only the internal consistency
+        // is asserted here; the sizing rules are covered by
+        // test_parallel_jobs_from.
+        let jobs: usize = env["CMAKE_BUILD_PARALLEL_LEVEL"].parse().unwrap();
+        assert!(jobs >= 1);
+        assert_eq!(env["MAKEFLAGS"], format!("-j{jobs}"));
+        assert_eq!(env["MAX_JOBS"], "2");
+    }
+
+    #[test]
+    fn test_parallel_jobs_from_sizes_by_the_smaller_budget() {
+        // Arrange: ample memory, tight memory, and no memory line at all.
+        let ample = "MemAvailable: 64000000 kB\n"; // about 61 GiB
+        let tight = "MemAvailable: 3145728 kB\n"; // exactly 3 GiB
+
+        // Act and assert: the CPU count, the memory, and the floor of one.
+        assert_eq!(parallel_jobs_from(16, ample), 16);
+        assert_eq!(parallel_jobs_from(16, tight), 3);
+        assert_eq!(parallel_jobs_from(16, ""), 16);
+        assert_eq!(parallel_jobs_from(16, "MemAvailable: 500000 kB\n"), 1);
+    }
+
+    #[test]
+    fn test_available_memory_gib_parses_memavailable() {
+        // Arrange: a trimmed /proc/meminfo with 8000000 kB available.
+        let meminfo = "MemTotal:       16000000 kB\nMemAvailable:    8000000 kB\n";
+
+        // Act and assert: the value converts to whole GiB, floor division,
+        // and anything unparsable yields no cap.
+        assert_eq!(available_memory_gib(meminfo), Some(7));
+        assert_eq!(available_memory_gib(""), None);
+        assert_eq!(available_memory_gib("MemTotal: 1 kB\n"), None);
+        assert_eq!(available_memory_gib("MemAvailable: junk kB\n"), None);
     }
 
     #[test]
