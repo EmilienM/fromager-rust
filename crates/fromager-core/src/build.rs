@@ -143,9 +143,10 @@ pub enum ShimOutput {
 
 /// Run one PEP 517 hook through the shim.
 ///
-/// The subprocess inherits only the filtered parent environment; [`build`] adds
-/// the per-package environment on top through its internal helper. The hook is
-/// bounded by [`DEFAULT_SHIM_TIMEOUT`].
+/// The subprocess inherits the filtered parent environment with the build
+/// venv's script directory prepended to `PATH`; [`build`] adds the per-package
+/// environment on top through its internal helper. The hook is bounded by
+/// [`DEFAULT_SHIM_TIMEOUT`].
 ///
 /// `config_settings` entries are forwarded as `--config-setting KEY=VALUE`
 /// flags on the build hooks. The get-requires hooks never receive them, and an
@@ -167,6 +168,36 @@ pub async fn run_shim(
         DEFAULT_SHIM_TIMEOUT,
     )
     .await
+}
+
+/// The filtered parent environment with `extra_env` layered on top, the build
+/// venv's script directory prepended to `PATH`, and `VIRTUAL_ENV` pointing at
+/// the venv root.
+///
+/// PEP 517 backends shell out to console scripts installed as build
+/// requirements (`ninja`, `meson`, `cython`), which they expect on `PATH` the
+/// way an activated venv provides it, and some look for `VIRTUAL_ENV` to find
+/// the environment (maturin). The venv bin leads whatever `PATH` the layering
+/// produced, matching fromager's build environment.
+fn shim_env(extra_env: &BTreeMap<String, String>, venv_python: &Path) -> BTreeMap<String, String> {
+    let mut env = subprocess_env(extra_env);
+    if let Some(venv_bin) = venv_python.parent() {
+        match env.get_mut("PATH") {
+            Some(path) => {
+                path.insert_str(0, &format!("{}:", venv_bin.display()));
+            }
+            None => {
+                env.insert(
+                    "PATH".to_owned(),
+                    format!("{}:/usr/bin", venv_bin.display()),
+                );
+            }
+        }
+        if let Some(venv_root) = venv_bin.parent() {
+            env.insert("VIRTUAL_ENV".to_owned(), venv_root.display().to_string());
+        }
+    }
+    env
 }
 
 /// Run one PEP 517 hook with `extra_env` layered over the filtered environment.
@@ -213,7 +244,7 @@ async fn run_shim_with_env(
                 .arg(format!("{key}={value}"));
         }
     }
-    let env = subprocess_env(extra_env);
+    let env = shim_env(extra_env, venv_python);
     command
         .env_clear()
         .envs(&env)
@@ -1425,6 +1456,7 @@ fn reusable_wheel(
 /// is applied after the package one so it wins, as in fromager. `python` is the
 /// package's target selector, so `UV_PYTHON` never carries another target's
 /// interpreter into the hooks.
+///
 fn package_env(
     work_dir: &Path,
     settings: &Settings,
@@ -1672,6 +1704,34 @@ mod tests {
             offline["UV_CACHE_DIR"],
             dir.path().join("uv-cache").display().to_string()
         );
+    }
+
+    #[test]
+    fn test_shim_env_puts_the_venv_bin_first_on_path() {
+        // Arrange: a PATH override layered over the parent environment, and
+        // the interpreter of a package build venv.
+        let extra = BTreeMap::from([("PATH".to_owned(), "/usr/bin".to_owned())]);
+
+        // Act
+        let env = shim_env(&extra, Path::new("/work/venvs/pkg-1.0/bin/python"));
+
+        // Assert: the venv's script directory leads PATH, ahead of every
+        // other entry, and the venv root is announced to backends.
+        assert!(env["PATH"].starts_with("/work/venvs/pkg-1.0/bin:"));
+        assert!(env["PATH"].ends_with(":/usr/bin"));
+        assert_eq!(env["VIRTUAL_ENV"], "/work/venvs/pkg-1.0");
+    }
+
+    #[test]
+    fn test_shim_env_leads_path_without_overrides() {
+        // Arrange: no overrides, so the parent PATH survives underneath.
+        let env = shim_env(
+            &BTreeMap::new(),
+            Path::new("/work/venvs/pkg-1.0/bin/python"),
+        );
+
+        // Assert: the venv bin still leads whatever the parent provided.
+        assert!(env["PATH"].starts_with("/work/venvs/pkg-1.0/bin:"));
     }
 
     #[test]
