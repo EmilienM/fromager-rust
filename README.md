@@ -21,6 +21,25 @@ cargo build --release -p fromager-cli
 vhs docs/demo/demo.tape
 ```
 
+## Benchmark: building from source against fromager
+
+Two comparisons with [fromager](https://github.com/python-wheel-build/fromager) 0.105.0 on one 16-core x86_64 machine (Fedora, gcc 16), cp312, cold caches, runs taken one at a time. fromager discovers and builds the full closure from top-level pins; fromager-rust receives the closure as explicit pins, since it builds exactly what is pinned.
+
+A Fondue-style set: 16 packages drawn from Fondue's universal set and settings corpus (certifi, cloudpickle, flit_core, packaging, setuptools, six, webencodings, wheel, omegaconf, hydra-core, macholib, supervisor, userpath, lintrunner, pyvers, tlparse), expanding to a 36-package build closure with compiled content in it: two maturin versions, cython, and setuptools-rust.
+
+| | fromager 0.105.0 | fromager-rust 0.1.0 |
+| --- | --- | --- |
+| Total wall clock | 3m 53.9s | 2m 39.8s |
+| Resolve / plan | ~15s | 7.1s |
+| Download, unpack, build envs | interleaved with builds | 26.0s, all 36 up front |
+| Build the 36 wheels | ~3m 39s, one package at a time | 2m 06.6s, parallel scheduler |
+| Peak RSS | 1.12 GiB | 1.17 GiB |
+| Result | 36 wheels | identical set |
+
+The numpy closure (numpy 2.5.5 plus its 22-package build chain, cmake through meson-python) shows the other side: that workload is compile-bound around one serial chain, so the wall clocks converge (9m 08.8s versus 8m 52.0s, identical wheels). Independent packages are where the rewrite's parallel scheduler pays, and the 36-package set above runs 32% faster.
+
+Completing these benchmarks required three fromager-parity fixes to the build stage, included here: the build venv's `bin` on `PATH` with `VIRTUAL_ENV` set for PEP 517 hooks, the default parallel-job environment (`MAKEFLAGS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `MAX_JOBS`) that fromager injects into every build, and tag compression when repacking a wheel under a build tag (`py2.py3-none-any`, not the expanded `Tag:` entries joined with dashes). A few Fondue corpus packages (wirerope, html5lib, model_index) were left out of the set: their setup files predate the `pkg_resources` removal in setuptools 84 and Fondue handles them with its per-package plugin layer, so they cannot build under either tool's default settings.
+
 ## How it works
 
 One binary, four resumable stages, a composite, and package inspection commands:
@@ -52,7 +71,7 @@ cargo run -p fromager-cli -- run --settings-dir overrides/settings maturin==1.16
 cargo run -p fromager-cli -- run --target cp312 --target cp314 --settings-dir overrides/settings maturin==1.16.0
 ```
 
-Both flows are exercised by the e2e suite (`cargo test -p fromager-cli --features e2e`), online and with an offline build phase. The maturin flow needs about 5 GB of temporary space; when `/tmp` is a small tmpfs, point `TMPDIR` at a larger filesystem first, for example `TMPDIR=$HOME/tmp cargo test -p fromager-cli --features e2e`. The multi-target e2e (`test_e2e_multi_target`) builds for cp312 and cp314; it uses a system `python3.14` when present and otherwise downloads a uv-managed interpreter with `uv python install 3.14`, which needs network access.
+The flit_core and pip flows are exercised by the e2e suite (`cargo test -p fromager-cli --features e2e`), online and with an offline build phase, and run in CI. The maturin flow is kept for local runs: it compiles a Rust wheel from vendored crates, needs about 5 GB of temporary space, and when `/tmp` is a small tmpfs, point `TMPDIR` at a larger filesystem first, for example `TMPDIR=$HOME/tmp cargo test -p fromager-cli --features e2e test_e2e_maturin`. The multi-target e2e (`test_e2e_multi_target`) builds for cp312 and cp314; it uses a system `python3.14` when present and otherwise downloads a uv-managed interpreter with `uv python install 3.14`, which needs network access.
 
 ## What is proven so far
 

@@ -143,9 +143,10 @@ pub enum ShimOutput {
 
 /// Run one PEP 517 hook through the shim.
 ///
-/// The subprocess inherits only the filtered parent environment; [`build`] adds
-/// the per-package environment on top through its internal helper. The hook is
-/// bounded by [`DEFAULT_SHIM_TIMEOUT`].
+/// The subprocess inherits the filtered parent environment with the build
+/// venv's script directory prepended to `PATH`; [`build`] adds the per-package
+/// environment on top through its internal helper. The hook is bounded by
+/// [`DEFAULT_SHIM_TIMEOUT`].
 ///
 /// `config_settings` entries are forwarded as `--config-setting KEY=VALUE`
 /// flags on the build hooks. The get-requires hooks never receive them, and an
@@ -167,6 +168,36 @@ pub async fn run_shim(
         DEFAULT_SHIM_TIMEOUT,
     )
     .await
+}
+
+/// The filtered parent environment with `extra_env` layered on top, the build
+/// venv's script directory prepended to `PATH`, and `VIRTUAL_ENV` pointing at
+/// the venv root.
+///
+/// PEP 517 backends shell out to console scripts installed as build
+/// requirements (`ninja`, `meson`, `cython`), which they expect on `PATH` the
+/// way an activated venv provides it, and some look for `VIRTUAL_ENV` to find
+/// the environment (maturin). The venv bin leads whatever `PATH` the layering
+/// produced, matching fromager's build environment.
+fn shim_env(extra_env: &BTreeMap<String, String>, venv_python: &Path) -> BTreeMap<String, String> {
+    let mut env = subprocess_env(extra_env);
+    if let Some(venv_bin) = venv_python.parent() {
+        match env.get_mut("PATH") {
+            Some(path) => {
+                path.insert_str(0, &format!("{}:", venv_bin.display()));
+            }
+            None => {
+                env.insert(
+                    "PATH".to_owned(),
+                    format!("{}:/usr/bin", venv_bin.display()),
+                );
+            }
+        }
+        if let Some(venv_root) = venv_bin.parent() {
+            env.insert("VIRTUAL_ENV".to_owned(), venv_root.display().to_string());
+        }
+    }
+    env
 }
 
 /// Run one PEP 517 hook with `extra_env` layered over the filtered environment.
@@ -213,7 +244,7 @@ async fn run_shim_with_env(
                 .arg(format!("{key}={value}"));
         }
     }
-    let env = subprocess_env(extra_env);
+    let env = shim_env(extra_env, venv_python);
     command
         .env_clear()
         .envs(&env)
@@ -404,10 +435,13 @@ impl Default for BuildOptions {
 }
 
 /// The number of available CPUs, or one when the count is unknown.
+fn cpu_count() -> usize {
+    std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
+}
+
+/// The scheduler's default worker count: one worker per CPU.
 fn default_max_workers() -> usize {
-    std::thread::available_parallelism()
-        .map(NonZeroUsize::get)
-        .unwrap_or(1)
+    cpu_count()
 }
 
 /// Immutable inputs shared by every package build of one run.
@@ -1425,6 +1459,13 @@ fn reusable_wheel(
 /// is applied after the package one so it wins, as in fromager. `python` is the
 /// package's target selector, so `UV_PYTHON` never carries another target's
 /// interpreter into the hooks.
+///
+/// The parallel-job defaults (`MAKEFLAGS`, `CMAKE_BUILD_PARALLEL_LEVEL`,
+/// `MAX_JOBS`) are injected first, so a package or variant env entry still
+/// overrides them, as in fromager. Each package gets the full
+/// [`parallel_jobs`] budget regardless of how many packages the scheduler
+/// builds concurrently, so a run with several heavy packages ready at once can
+/// oversubscribe the machine the same way fromager's parallel mode does.
 fn package_env(
     work_dir: &Path,
     settings: &Settings,
@@ -1433,6 +1474,10 @@ fn package_env(
     python: &str,
 ) -> BTreeMap<String, String> {
     let mut env = uv_env_for_python(work_dir, offline, python);
+    let jobs = parallel_jobs().to_string();
+    env.insert("MAKEFLAGS".to_owned(), format!("-j{jobs}"));
+    env.insert("CMAKE_BUILD_PARALLEL_LEVEL".to_owned(), jobs.clone());
+    env.insert("MAX_JOBS".to_owned(), jobs);
     env.extend(
         package
             .env
@@ -1448,6 +1493,31 @@ fn package_env(
         );
     }
     env
+}
+
+/// The number of parallel build jobs one package may use, mirroring fromager's
+/// default build options: one core and one GiB of memory per job, so the
+/// smaller of the CPU count and the available memory wins. When the available
+/// memory is unknown, the CPU count stands on its own.
+fn parallel_jobs() -> usize {
+    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    parallel_jobs_from(cpu_count(), &meminfo)
+}
+
+/// The job count of [`parallel_jobs`] as a pure function of the CPU count and
+/// the contents of `/proc/meminfo`, floored at one.
+fn parallel_jobs_from(cpus: usize, meminfo: &str) -> usize {
+    let memory = available_memory_gib(meminfo).unwrap_or(usize::MAX);
+    cpus.min(memory).max(1)
+}
+
+/// The `MemAvailable` line of `/proc/meminfo`, converted to whole GiB.
+fn available_memory_gib(meminfo: &str) -> Option<usize> {
+    let line = meminfo
+        .lines()
+        .find(|line| line.starts_with("MemAvailable:"))?;
+    let kib: usize = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib / (1024 * 1024))
 }
 
 /// Install `requires` into the build venv, from the flat index first and then
@@ -1672,6 +1742,83 @@ mod tests {
             offline["UV_CACHE_DIR"],
             dir.path().join("uv-cache").display().to_string()
         );
+    }
+
+    #[test]
+    fn test_shim_env_puts_the_venv_bin_first_on_path() {
+        // Arrange: a PATH override layered over the parent environment, and
+        // the interpreter of a package build venv.
+        let extra = BTreeMap::from([("PATH".to_owned(), "/usr/bin".to_owned())]);
+
+        // Act
+        let env = shim_env(&extra, Path::new("/work/venvs/pkg-1.0/bin/python"));
+
+        // Assert: the venv's script directory leads PATH, ahead of every
+        // other entry, and the venv root is announced to backends.
+        assert!(env["PATH"].starts_with("/work/venvs/pkg-1.0/bin:"));
+        assert!(env["PATH"].ends_with(":/usr/bin"));
+        assert_eq!(env["VIRTUAL_ENV"], "/work/venvs/pkg-1.0");
+    }
+
+    #[test]
+    fn test_package_env_injects_default_parallel_jobs() {
+        // Arrange: a package that overrides one of the job variables.
+        let dir = tempfile::tempdir().unwrap();
+        let package = PackageSettings {
+            env: BTreeMap::from([("MAX_JOBS".to_owned(), "2".to_owned())]),
+            ..PackageSettings::default()
+        };
+
+        // Act
+        let env = package_env(dir.path(), &Settings::default(), &package, false, "3.12");
+
+        // Assert: the variables the package does not override agree on one
+        // job count, and the package env still wins over the one it does. The
+        // count itself is machine-dependent, so only the internal consistency
+        // is asserted here; the sizing rules are covered by
+        // test_parallel_jobs_from.
+        let jobs: usize = env["CMAKE_BUILD_PARALLEL_LEVEL"].parse().unwrap();
+        assert!(jobs >= 1);
+        assert_eq!(env["MAKEFLAGS"], format!("-j{jobs}"));
+        assert_eq!(env["MAX_JOBS"], "2");
+    }
+
+    #[test]
+    fn test_parallel_jobs_from_sizes_by_the_smaller_budget() {
+        // Arrange: ample memory, tight memory, and no memory line at all.
+        let ample = "MemAvailable: 64000000 kB\n"; // about 61 GiB
+        let tight = "MemAvailable: 3145728 kB\n"; // exactly 3 GiB
+
+        // Act and assert: the CPU count, the memory, and the floor of one.
+        assert_eq!(parallel_jobs_from(16, ample), 16);
+        assert_eq!(parallel_jobs_from(16, tight), 3);
+        assert_eq!(parallel_jobs_from(16, ""), 16);
+        assert_eq!(parallel_jobs_from(16, "MemAvailable: 500000 kB\n"), 1);
+    }
+
+    #[test]
+    fn test_available_memory_gib_parses_memavailable() {
+        // Arrange: a trimmed /proc/meminfo with 8000000 kB available.
+        let meminfo = "MemTotal:       16000000 kB\nMemAvailable:    8000000 kB\n";
+
+        // Act and assert: the value converts to whole GiB, floor division,
+        // and anything unparsable yields no cap.
+        assert_eq!(available_memory_gib(meminfo), Some(7));
+        assert_eq!(available_memory_gib(""), None);
+        assert_eq!(available_memory_gib("MemTotal: 1 kB\n"), None);
+        assert_eq!(available_memory_gib("MemAvailable: junk kB\n"), None);
+    }
+
+    #[test]
+    fn test_shim_env_leads_path_without_overrides() {
+        // Arrange: no overrides, so the parent PATH survives underneath.
+        let env = shim_env(
+            &BTreeMap::new(),
+            Path::new("/work/venvs/pkg-1.0/bin/python"),
+        );
+
+        // Assert: the venv bin still leads whatever the parent provided.
+        assert!(env["PATH"].starts_with("/work/venvs/pkg-1.0/bin:"));
     }
 
     #[test]

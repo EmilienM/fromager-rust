@@ -104,6 +104,22 @@ fn fixture(temp: &TempDir) -> PathBuf {
     wheel
 }
 
+/// A wheel whose `WHEEL` metadata declares the expanded tag combinations of
+/// `py2.py3-none-any`, as setuptools writes them.
+fn multi_tag_fixture(temp: &TempDir) -> PathBuf {
+    let wheel_metadata: &[u8] =
+        b"Wheel-Version: 1.0\nGenerator: stub\nRoot-Is-Purelib: true\nTag: py2-none-any\nTag: py3-none-any\n";
+    let mut entries = fixture_entries();
+    for entry in &mut entries {
+        if entry.name == "Stub_Pkg-1.0.0.dist-info/WHEEL" {
+            entry.data = wheel_metadata;
+        }
+    }
+    let wheel = temp.path().join(ORIGINAL_WHEEL);
+    write_wheel(&wheel, &entries);
+    wheel
+}
+
 fn mode_of(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -488,6 +504,29 @@ fn test_repack_renames_with_build_number() {
         "Stub_Pkg-1.0.0-42-py3-none-any.whl"
     );
     assert!(repacked.is_file());
+}
+
+/// Repacking a wheel whose `WHEEL` metadata declares expanded tag
+/// combinations must compress them into the file-name form, or the repacked
+/// name is unparseable.
+#[test]
+fn test_repack_compresses_expanded_tag_combinations() {
+    // Arrange
+    let temp = TempDir::new().unwrap();
+    let wheel = multi_tag_fixture(&temp);
+    let (root, _) = unpack_wheel(&wheel, &temp.path().join("unpacked")).unwrap();
+
+    // Act
+    let repacked = repack_wheel(&root, &temp.path().join("repacked"), "1").unwrap();
+
+    // Assert: the file name carries the compressed cross product and parses
+    // back as a wheel file name.
+    assert_eq!(
+        repacked.file_name().unwrap(),
+        "Stub_Pkg-1.0.0-1-py2.py3-none-any.whl"
+    );
+    let parsed = parse_wheel_filename(&repacked).unwrap();
+    assert_eq!(parsed.build_tag.as_deref(), Some("1"));
 }
 
 #[test]
