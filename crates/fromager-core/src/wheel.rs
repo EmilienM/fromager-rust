@@ -8,6 +8,7 @@
 //! `Stub_Pkg`, not `stub-pkg`) because the `.dist-info` directory inside
 //! the wheel preserves the original casing.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -312,7 +313,8 @@ pub fn unpack_wheel(whl: &Path, dest: &Path) -> Result<(PathBuf, WheelFileName)>
 /// entries are written in sorted order with `RECORD` last, and the file is
 /// named `{dist}-{version}-{build_number}-{tags}.whl` using the verbatim
 /// distribution name and version from the `.dist-info` directory name and
-/// the tags from the wheel's `WHEEL` metadata.
+/// the compressed tag line computed from the `Tag:` entries of the wheel's
+/// `WHEEL` metadata.
 pub fn repack_wheel(root: &Path, dest_dir: &Path, build_number: &str) -> Result<PathBuf> {
     let root = root
         .canonicalize()
@@ -350,7 +352,7 @@ pub fn repack_wheel(root: &Path, dest_dir: &Path, build_number: &str) -> Result<
         file_name.push_str(build_number);
     }
     file_name.push('-');
-    file_name.push_str(&tags.join("-"));
+    file_name.push_str(&compressed_tag_line(&tags)?);
     file_name.push_str(WHEEL_SUFFIX);
 
     fs::create_dir_all(dest_dir).with_context(|| format!("creating {}", dest_dir.display()))?;
@@ -381,6 +383,37 @@ pub fn repack_wheel(root: &Path, dest_dir: &Path, build_number: &str) -> Result<
         .with_context(|| format!("finishing {}", output_path.display()))?;
 
     Ok(output_path)
+}
+
+/// Compress the `Tag:` entries of a `.dist-info/WHEEL` file into the tag line
+/// of a wheel file name, as `wheel pack` computes it: the sorted union of the
+/// interpreters, ABIs, and platforms, each joined with dots.
+///
+/// Backends declare expanded combinations (`Tag: py2-none-any` plus
+/// `Tag: py3-none-any` for `py2.py3-none-any`), and joining those with dashes
+/// would produce an invalid file name; a wheel file name carries the
+/// cross-product form.
+fn compressed_tag_line(tags: &[String]) -> Result<String> {
+    ensure!(!tags.is_empty(), "a wheel must declare at least one tag");
+    let mut interpreters: BTreeSet<&str> = BTreeSet::new();
+    let mut abis: BTreeSet<&str> = BTreeSet::new();
+    let mut platforms: BTreeSet<&str> = BTreeSet::new();
+    for tag in tags {
+        let parts: Vec<&str> = tag.split('-').collect();
+        ensure!(
+            parts.len() == 3,
+            "wheel tag `{tag}` must have three dash-separated parts"
+        );
+        interpreters.insert(parts[0]);
+        abis.insert(parts[1]);
+        platforms.insert(parts[2]);
+    }
+    Ok(format!(
+        "{}-{}-{}",
+        interpreters.into_iter().collect::<Vec<_>>().join("."),
+        abis.into_iter().collect::<Vec<_>>().join("."),
+        platforms.into_iter().collect::<Vec<_>>().join(".")
+    ))
 }
 
 /// Write `contents` to `dist_info/name`, creating the `.dist-info` directory
@@ -558,4 +591,62 @@ fn base64_url_nopad(input: &[u8]) -> String {
         }
     }
     encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compressed_tag_line_merges_expanded_combinations() {
+        // Arrange: setuptools expands `py2.py3-none-any` into two Tag entries,
+        // possibly out of order and with duplicates.
+        let tags = vec![
+            "py3-none-any".to_owned(),
+            "py3-none-any".to_owned(),
+            "py2-none-any".to_owned(),
+        ];
+
+        // Act
+        let line = compressed_tag_line(&tags).unwrap();
+
+        // Assert: the file-name form carries the sorted, deduplicated cross
+        // product, as `wheel pack` computes it.
+        assert_eq!(line, "py2.py3-none-any");
+    }
+
+    #[test]
+    fn test_compressed_tag_line_keeps_a_single_tag() {
+        // Arrange
+        let tags = vec!["cp312-cp312-linux_x86_64".to_owned()];
+
+        // Act and assert
+        assert_eq!(
+            compressed_tag_line(&tags).unwrap(),
+            "cp312-cp312-linux_x86_64"
+        );
+    }
+
+    #[test]
+    fn test_compressed_tag_line_rejects_malformed_tags() {
+        // Arrange: a tag with too few parts, one with too many, and no tags
+        // at all.
+        let short = vec!["py2-none".to_owned()];
+        let long = vec!["py2-none-any-x".to_owned()];
+        let none = Vec::new();
+
+        // Act and assert: the error names the malformed tag.
+        let short = compressed_tag_line(&short).unwrap_err().to_string();
+        assert!(
+            short.contains("must have three dash-separated parts"),
+            "unexpected error: {short}"
+        );
+        assert!(
+            compressed_tag_line(&long)
+                .unwrap_err()
+                .to_string()
+                .contains("must have three dash-separated parts")
+        );
+        assert!(compressed_tag_line(&none).is_err());
+    }
 }
