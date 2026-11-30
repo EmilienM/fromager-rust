@@ -89,6 +89,9 @@ Global `settings.yaml` selects the variant, Python version, and package indexes.
 
 ## Documentation
 
+- Installation: [docs/installation.md](docs/installation.md)
+- Configuration: [docs/configuration.md](docs/configuration.md)
+- Usage: [docs/usage.md](docs/usage.md)
 - Design: [docs/superpowers/specs/2026-11-25-fromager-rust-design.md](docs/superpowers/specs/2026-11-25-fromager-rust-design.md)
 - Roadmap: [ROADMAP.md](ROADMAP.md)
 - Decisions: [docs/adr/](docs/adr/)
