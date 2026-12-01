@@ -40,6 +40,8 @@ The numpy closure (numpy 2.5.5 plus its 22-package build chain, cmake through me
 
 Completing these benchmarks required three fromager-parity fixes to the build stage, included here: the build venv's `bin` on `PATH` with `VIRTUAL_ENV` set for PEP 517 hooks, the default parallel-job environment (`MAKEFLAGS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `MAX_JOBS`) that fromager injects into every build, and tag compression when repacking a wheel under a build tag (`py2.py3-none-any`, not the expanded `Tag:` entries joined with dashes). A few Fondue corpus packages (wirerope, html5lib, model_index) were left out of the set: their setup files predate the `pkg_resources` removal in setuptools 84 and Fondue handles them with its per-package plugin layer, so they cannot build under either tool's default settings.
 
+[Performance](docs/performance.md) breaks down where the gap comes from, including fromager's parallel mode and its parallel-scheduling proposal.
+
 ## How it works
 
 One binary, four resumable stages, a composite, and package inspection commands:
@@ -89,9 +91,12 @@ Global `settings.yaml` selects the variant, Python version, and package indexes.
 
 ## Documentation
 
+The full index lives in [docs/README.md](docs/README.md). Highlights:
+
 - Installation: [docs/installation.md](docs/installation.md)
 - Configuration: [docs/configuration.md](docs/configuration.md)
 - Usage: [docs/usage.md](docs/usage.md)
+- Performance: [docs/performance.md](docs/performance.md)
 - Design: [docs/superpowers/specs/2026-11-25-fromager-rust-design.md](docs/superpowers/specs/2026-11-25-fromager-rust-design.md)
 - Roadmap: [ROADMAP.md](ROADMAP.md)
 - Decisions: [docs/adr/](docs/adr/)
