@@ -4,6 +4,9 @@
 
 # fromager-rust
 
+> [!WARNING]
+> **THIS IS A PROTOTYPE.** fromager-rust is an experiment in rewriting fromager's builder role in Rust. It is not production-ready and not supported: do not use it for real builds, and expect behavior to change without notice. It does not replace [fromager](https://github.com/python-wheel-build/fromager) today. See the [roadmap](ROADMAP.md) for what works and what is left.
+
 A fast, simple, reliable Rust tool that builds Python wheels from source. It replaces [fromager](https://github.com/python-wheel-build/fromager)'s builder role, is optimized for Konflux/Lightwell as the primary build environment, and is driven by the Fondue catalog model.
 
 This is a rewrite, not a port: fromager's architecture is not carried over where it does not fit. The resolver plans with a real solver before anything compiles, all customization is config-driven rather than plugin code, and supply-chain security (digest verification, index authority, environment filtering) is built into the core.
